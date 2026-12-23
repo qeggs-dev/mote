@@ -9,7 +9,7 @@ mote 只有一个可执行文件。`--role` 选择要加载的模块，默认 `s
 | Starter | 读参数、只读预检、生成令牌、拉起 Host 与 Client、监督并在结束时清理 |
 | Host | 独占 SQLite 数据库；监听本机 HTTP；运行 Agent 循环与文件工具；保存会话 |
 | CLI Client | 终端交互；配置、会话管理与自然语言对话 |
-| WebUI Client | 内嵌页面的本机 HTTP 服务；当前展示 Host 状态 |
+| WebUI Client | 内嵌页面的完整聊天客户端；会话、消息、工具活动与配置；同源 cookie 鉴权 |
 
 一次运行中 Starter、Host 各一个；Client 可有零到多个。`mote --client cli,web` 会同时拉起两个内置 Client。
 
@@ -63,6 +63,10 @@ Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
 
 Host 以进程 cwd 为 root 构造 `internal/tools/files.Toolkit`，只暴露四个工具：`list_dir`、`read_file`、`write_file`、`edit_file`。它们拒绝 `..` 越界、root 外绝对路径与指向 root 外的符号链接；写入使用同目录临时文件 + rename，并保留既有权限位。详见 [tools.md](tools.md)。
 
+### WebUI Client
+
+`internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面支持会话列表/新建/切换、消息历史、工具调用与结果展示、LLM 配置表单；`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。详见 [webui.md](webui.md)。
+
 ### 配置与存储
 
 - `settings` 表（key/value）：`llm.base_url`、`llm.model`、`llm.api_key`。API Key 和其他数据一样按设计明文存 SQLite；`GET /api/v1/config` 只返回 `api_key_set` 布尔值。
@@ -84,7 +88,7 @@ Host 以进程 cwd 为 root 构造 `internal/tools/files.Toolkit`，只暴露四
 - Host 只监听 `127.0.0.1` 的随机端口。
 - `/version` 免鉴权；其余 `/api/v1/*` 同时要求 Bearer 令牌与 `X-Mote-Protocol` 头。
 - WebUI 浏览器只与 WebUI Client 的回环端口通信，Host 令牌不离开服务端进程。
-- 当前未实现：向已经在运行的 Host 追加 Client、外部自定义 Client 命令、WebUI 对话界面、MCP 接入 Host。
+- 当前未实现：向已经在运行的 Host 追加 Client、外部自定义 Client 命令、MCP 接入 Host。
 
 ## 模块与目录
 
@@ -94,7 +98,7 @@ internal/app/        --role 分发与参数解析
 internal/starter/    预检、子进程启动、监督、环境分发
 internal/host/       HTTP API、就绪握手、数据库所有权、Agent 装配
 internal/clientcli/  CLI Client
-internal/clientweb/  WebUI Client 与内嵌页面
+internal/clientweb/  WebUI Client：浏览器 API、内嵌页面与 JS/CSS 资源
 internal/apiclient/  Host HTTP 客户端
 internal/store/      SQLite 所有权、元数据、schema v2、会话/消息/设置
 internal/preflight/  Starter 的只读预检包装

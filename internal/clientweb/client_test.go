@@ -14,39 +14,13 @@ import (
 	"time"
 
 	"github.com/qeggs-dev/mote/internal/apiclient"
+	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/version"
-	"github.com/qeggs-dev/mote/internal/wire"
 )
-
-const (
-	hostSecret  = "host-secret-token"
-	browserKey  = "browser-key-0123456789"
-	fakeHostVer = "0.1.0-test"
-	fakeHostPID = 4242
-)
-
-func fakeHost(t *testing.T) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/version":
-			_ = json.NewEncoder(w).Encode(wire.VersionResponse{Version: fakeHostVer, Protocol: version.Current})
-		case "/api/v1/status":
-			if r.Header.Get("Authorization") != "Bearer "+hostSecret || r.Header.Get(wire.ProtocolHeader) != version.Current.String() {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			_ = json.NewEncoder(w).Encode(wire.StatusResponse{Status: "ok", PID: fakeHostPID, Version: fakeHostVer, Protocol: version.Current, SchemaVersion: 1, StartedAt: "2026-01-02T03:04:05Z"})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-}
 
 func TestHandlerRequiresBrowserKeyAndHidesHostToken(t *testing.T) {
-	srv := fakeHost(t)
-	defer srv.Close()
-	h := newHandler(browserKey, apiclient.New(srv.URL, hostSecret))
+	host := newFakeHost(t)
+	h := newHandler(browserKey, apiclient.New(host.srv.URL, hostSecret))
 
 	get := func(target string, cookie *http.Cookie) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodGet, target, nil)
@@ -74,27 +48,72 @@ func TestHandlerRequiresBrowserKeyAndHidesHostToken(t *testing.T) {
 			cookie = c
 		}
 	}
-	if cookie == nil || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
+	if cookie == nil || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/" {
 		t.Fatalf("cookie = %+v", cookie)
 	}
+	requireNoHostSecret(t, "key exchange response", w.Body.String())
 
 	w = get("/", cookie)
 	if w.Code != http.StatusOK {
 		t.Fatalf("authed GET = %d: %s", w.Code, w.Body.String())
 	}
 	body := w.Body.String()
-	for _, want := range []string{fakeHostVer, "Host 已连接", "4242", "Schema 版本", "2026-01-02T03:04:05Z"} {
+	for _, want := range []string{
+		fakeHostVer, "Host 已连接", "4242", "Schema 版本", "2026-01-02T03:04:05Z",
+		"Host 版本", "协议版本", "Host PID", "WebUI 版本", "配置",
+		"新建会话", "会话", "发送", "消息输入框", "LLM 配置",
+		"Base URL", "模型", "API Key", "保存配置", "会话列表", "消息区",
+	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body missing %q", want)
 		}
 	}
-	for _, secret := range []string{hostSecret, "MOTE_HOST_TOKEN"} {
-		if strings.Contains(body, secret) {
-			t.Fatalf("WebUI page leaked Host token material %q", secret)
+	requireNoHostSecret(t, "WebUI page", body)
+	if strings.Contains(body, host.srv.URL) {
+		t.Errorf("WebUI page should not expose the Host URL")
+	}
+	// The shell must load only same-origin embedded assets and contain no inline
+	// script or style declarations that CSP would have to weaken for.
+	if strings.Count(body, "<script") != 1 || !strings.Contains(body, `<script defer src="/assets/app.js"></script>`) {
+		t.Errorf("page should load exactly one external same-origin script")
+	}
+	if !strings.Contains(body, `<link rel="stylesheet" href="/assets/app.css">`) {
+		t.Errorf("page should load the same-origin stylesheet")
+	}
+	for _, inline := range []string{"style=", "onclick=", "onerror=", "javascript:"} {
+		if strings.Contains(body, inline) {
+			t.Errorf("page must not contain inline %q", inline)
 		}
 	}
-	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") {
-		t.Fatalf("CSP = %q", csp)
+	if strings.Contains(body, "innerHTML") {
+		t.Errorf("page must not rely on innerHTML")
+	}
+
+	csp := w.Header().Get("Content-Security-Policy")
+	for _, want := range []string{
+		"default-src 'none'", "script-src 'self'", "style-src 'self'",
+		"connect-src 'self'", "img-src 'self' data:", "base-uri 'none'",
+		"form-action 'none'", "frame-ancestors 'none'",
+	} {
+		if !strings.Contains(csp, want) {
+			t.Errorf("CSP %q missing %q", csp, want)
+		}
+	}
+	for _, weak := range []string{"unsafe-inline", "unsafe-eval"} {
+		if strings.Contains(csp, weak) {
+			t.Errorf("CSP must not contain %q: %q", weak, csp)
+		}
+	}
+	for header, want := range map[string]string{
+		"X-Content-Type-Options":     "nosniff",
+		"X-Frame-Options":            "DENY",
+		"Referrer-Policy":            "no-referrer",
+		"Cache-Control":              "no-store",
+		"Cross-Origin-Opener-Policy": "same-origin",
+	} {
+		if got := w.Header().Get(header); got != want {
+			t.Errorf("header %s = %q, want %q", header, got, want)
+		}
 	}
 
 	r := httptest.NewRequest(http.MethodGet, "/other", nil)
@@ -109,19 +128,104 @@ func TestHandlerRequiresBrowserKeyAndHidesHostToken(t *testing.T) {
 	rw = httptest.NewRecorder()
 	h.ServeHTTP(rw, r)
 	if rw.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("POST = %d", rw.Code)
+		t.Fatalf("POST / = %d", rw.Code)
+	}
+	if allow := rw.Header().Get("Allow"); allow != http.MethodGet {
+		t.Errorf("POST / Allow = %q", allow)
+	}
+
+	// Static assets are cookie-protected like every other route.
+	for _, asset := range []string{"/assets/app.js", "/assets/app.css"} {
+		if w := get(asset, nil); w.Code != http.StatusForbidden {
+			t.Errorf("anonymous %s = %d, want 403", asset, w.Code)
+		}
+	}
+	if w := get("/assets/missing.js", cookie); w.Code != http.StatusNotFound {
+		t.Errorf("missing asset = %d", w.Code)
+	}
+}
+
+func TestStaticAssetsReachableAndSafe(t *testing.T) {
+	host := newFakeHost(t)
+	h := newHandler(browserKey, apiclient.New(host.srv.URL, hostSecret))
+	c := newWebClient(t, h)
+
+	jsResp := c.get("/assets/app.js")
+	if jsResp.Code != http.StatusOK {
+		t.Fatalf("app.js = %d", jsResp.Code)
+	}
+	if ct := jsResp.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
+		t.Errorf("app.js content-type = %q", ct)
+	}
+	if jsResp.Body.String() != appJS {
+		t.Error("served app.js differs from embedded asset")
+	}
+	requireNoHostSecret(t, "app.js", jsResp.Body.String())
+	if csp := jsResp.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") {
+		t.Errorf("asset response missing CSP: %q", csp)
+	}
+
+	cssResp := c.get("/assets/app.css")
+	if cssResp.Code != http.StatusOK {
+		t.Fatalf("app.css = %d", cssResp.Code)
+	}
+	if ct := cssResp.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/css") {
+		t.Errorf("app.css content-type = %q", ct)
+	}
+	if cssResp.Body.String() != appCSS {
+		t.Error("served app.css differs from embedded asset")
+	}
+
+	if appJS == "" || appCSS == "" {
+		t.Fatal("embedded assets are empty")
+	}
+	// No HTML injection sinks, no timers/polling, no eval-like dynamic code.
+	for _, banned := range []string{
+		"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
+		"setInterval", "setTimeout", "eval(", "new Function", "localStorage",
+		"sessionStorage", "<script", "document.cookie",
+	} {
+		if strings.Contains(appJS, banned) {
+			t.Errorf("app.js must not contain %q", banned)
+		}
+	}
+	// Required browser behaviour: same-origin API, custom write header, safe DOM
+	// text insertion, Enter/Shift+Enter, Esc, auto-growing textarea, config flow.
+	for _, want := range []string{
+		"X-Mote-Web", "/api/ui/status", "/api/ui/config", "/api/ui/sessions",
+		"textContent", "createElement", "scrollHeight", "shiftKey", "Escape",
+		"isComposing", "disabled", "encodeURIComponent", "tool_calls",
+		"api_key_set", "config-api-key",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Errorf("app.js missing %q", want)
+		}
+	}
+	// The API key input is rendered as a password field and never prefilled.
+	if !strings.Contains(pageHTML, `type="password" id="config-api-key" name="api_key" value=""`) {
+		t.Error("page must contain an empty, non-prefilled password API key input")
+	}
+	// No external resources are referenced from embedded assets.
+	for _, banned := range []string{"@import", "url(", "http://", "https://"} {
+		if strings.Contains(appCSS, banned) {
+			t.Errorf("app.css must not contain %q", banned)
+		}
+	}
+	for _, banned := range []string{"http://", "https://", "XMLHttpRequest", "WebSocket"} {
+		if strings.Contains(appJS, banned) {
+			t.Errorf("app.js must not reference external endpoints (%q)", banned)
+		}
 	}
 }
 
 func TestRunPrintsLoopbackURLAndServesPage(t *testing.T) {
-	srv := fakeHost(t)
-	defer srv.Close()
+	host := newFakeHost(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	pr, pw := io.Pipe()
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- Run(ctx, Options{HostURL: srv.URL, Token: hostSecret, Out: pw})
+		errCh <- Run(ctx, Options{HostURL: host.srv.URL, Token: hostSecret, Out: pw})
 	}()
 	lineCh := make(chan string, 1)
 	go func() {
@@ -156,14 +260,42 @@ func TestRunPrintsLoopbackURLAndServesPage(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), fakeHostVer) {
 		t.Fatalf("page = %d: %s", resp.StatusCode, string(body))
 	}
-	if strings.Contains(string(body), hostSecret) {
-		t.Fatal("WebUI page leaked Host token")
-	}
+	requireNoHostSecret(t, "Run page", string(body))
 	if len(jar.Cookies(u)) == 0 {
 		t.Fatal("browser session cookie was not stored")
 	}
 	if resp.Request.URL.String() != "http://"+u.Host+"/" {
 		t.Fatalf("browser was not redirected to clean URL: %s", resp.Request.URL)
+	}
+
+	// The running server exposes the same browser API and assets to the cookie.
+	for _, tc := range []struct{ path, want string }{
+		{"/api/ui/status", fakeHostVer},
+		{"/api/ui/config", "api_key_set"},
+		{"/api/ui/sessions", "sessions"},
+		{"/assets/app.js", "X-Mote-Web"},
+		{"/assets/app.css", "prefers-color-scheme"},
+	} {
+		r, err := client.Get("http://" + u.Host + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK || !strings.Contains(string(b), tc.want) {
+			t.Errorf("GET %s = %d, body missing %q", tc.path, r.StatusCode, tc.want)
+		}
+		requireNoHostSecret(t, "Run "+tc.path, string(b))
+	}
+	var statusBody statusAPIResponse
+	r, err := client.Get("http://" + u.Host + "/api/ui/status")
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	_ = json.NewDecoder(r.Body).Decode(&statusBody)
+	_ = r.Body.Close()
+	if statusBody.Version != fakeHostVer || statusBody.Protocol != version.Current.String() {
+		t.Errorf("Run status = %+v", statusBody)
 	}
 
 	cancel()
@@ -183,5 +315,24 @@ func TestRunMissingEnvironment(t *testing.T) {
 	err := Run(context.Background(), Options{Out: io.Discard})
 	if err == nil || !strings.Contains(err.Error(), "MOTE_HOST_URL") {
 		t.Fatalf("missing env error = %v", err)
+	}
+}
+
+func TestPageEscapesHostErrorText(t *testing.T) {
+	host := newFakeHost(t)
+	host.failRoute("GET", "/api/v1/status", failure.New(failure.Internal, "<script>alert(1)</script> "+hostSecret))
+	h := newHandler(browserKey, apiclient.New(host.srv.URL, hostSecret))
+	c := newWebClient(t, h)
+	w := c.get("/")
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("page with Host error = %d, want 502", w.Code)
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Fatal("Host error HTML was not escaped in the template")
+	}
+	requireNoHostSecret(t, "error page", body)
+	if !strings.Contains(body, "[redacted]") {
+		t.Error("error page should show redacted Host error text")
 	}
 }

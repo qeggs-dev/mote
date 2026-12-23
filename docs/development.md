@@ -32,8 +32,8 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 | `internal/app` | flag 解析与 `--role` 模块分发 |
 | `internal/starter` | 预检编排、令牌、环境净化、Host/Client 监督与关停 |
 | `internal/host` | Host 生命周期、就绪消息、HTTP API、配置/会话/对话路由、Agent 装配 |
-| `internal/clientcli` | CLI Client：配置、会话、聊天、状态命令 |
-| `internal/clientweb` | WebUI Client：回环服务、浏览器 key、内嵌页面模板 |
+| `internal/clientcli` | CLI Client：启动配置摘要、命令解析/渲染、配置/会话/聊天/状态命令 |
+| `internal/clientweb` | WebUI Client：回环服务、cookie/CSRF 校验、浏览器 API、内嵌 HTML/JS/CSS |
 | `internal/apiclient` | Host HTTP 客户端：握手、状态、配置、会话、对话、错误映射 |
 | `internal/store` | SQLite 独占打开、schema v1→v2 迁移、会话/消息/设置存取 |
 | `internal/preflight` | Starter 的只读数据库检查包装 |
@@ -58,7 +58,9 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 - `internal/agent` 用 fake Provider + fake Store + fake tool 覆盖纯文本、工具调用、错误恢复、MaxSteps 与 usage。
 - `internal/mcp` 用 helper 子进程模拟 MCP server；不访问网络。
 - `internal/host` 的 `TestAgentSessionEditsWorkspaceFile` 用 `httptest` 假 OpenAI 服务驱动完整 Host API 并实际修改临时目录中的文件。
-- `internal/e2e` 的 `TestMain` 在 Go 临时目录编译一次 `./cmd/mote`；现有测试含 CLI 全链路、预检失败、锁竞争、同 cwd 多数据库，以及 `TestAgentEditsWorkspaceFileThroughCLI`（真实二进制 + CLI + 假 Provider → `edit_file` 成功改写文件并持久化四条消息）。
+- `internal/clientweb`：cookie 登录/CSRF/XSS、浏览器 API 全流程、静态资源、`Run` 的 URL 打印与停止。
+- `internal/e2e` 的 `TestMain` 在 Go 临时目录编译一次 `./cmd/mote`；现有测试含 CLI 全链路、预检失败、锁竞争、同 cwd 多数据库，`TestAgentEditsWorkspaceFileThroughCLI`（真实二进制 + CLI + 假 Provider → `edit_file` 改写文件并持久化四条消息）和 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`（真实 Host 进程 + WebUI 浏览器 API + 假 Provider → 编辑文件）。
+- 可选真实浏览器冒烟：设置 `MOTE_EDGE_PATH`（以及可选的 `MOTE_WEBUI_SCREENSHOT`）后只跑该测试；默认测试不依赖浏览器，未设置时该分支不执行。
 - 测试里的错误码断言用 `failure.CodeOf`；不要匹配 message 文本。
 
 ## 加入新的角色模块

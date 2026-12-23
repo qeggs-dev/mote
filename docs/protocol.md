@@ -134,3 +134,7 @@ Host 启动并开始提供 HTTP 服务后，在 stdout 输出恰好一行 JSON�
 - Host 只监听 IPv4 回环地址 `127.0.0.1`。Starter 会拒绝非回环/无端口的 ready URL。
 - 临时令牌只通过环境变量传给子进程，不进命令行参数、不写数据库、不出现在状态响应中。
 - WebUI 浏览器拿不到 Host 令牌；浏览器与 WebUI Client 之间使用独立的随机会话 key（首次访问后换成 HttpOnly、SameSite=Strict 的 Cookie）。
+
+## WebUI 的浏览器 API
+
+WebUI Client 另有一组自有同源接口 `/api/ui/*`（cookie 鉴权，写请求要求 `X-Mote-Web: 1` 与同源检查），只用于浏览器与 WebUI Client 间交互，不代替本章的 Host bearer 协议。详见 [webui.md](webui.md)。

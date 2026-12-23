@@ -1,0 +1,289 @@
+package e2e_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/qeggs-dev/mote/internal/apiclient"
+	"github.com/qeggs-dev/mote/internal/childenv"
+	"github.com/qeggs-dev/mote/internal/clientweb"
+	"github.com/qeggs-dev/mote/internal/wire"
+)
+
+// TestWebUIBrowserAPIDrivesRealHostAndEditsFile exercises the complete third
+// client path: WebUI cookie auth -> same-origin browser API -> real Host
+// binary -> Agent loop -> file tool edit -> persisted session.
+func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "greeting.txt")
+	if err := os.WriteFile(target, []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	toolCall := `{"id":"chatcmpl-web-tool","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_web_edit","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"greeting.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello webui\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+	final := `{"id":"chatcmpl-web-final","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"WebUI 已编辑 greeting.txt。"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}`
+	var mu sync.Mutex
+	var bodies []map[string]any
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var decoded map[string]any
+		_ = json.Unmarshal(body, &decoded)
+		mu.Lock()
+		bodies = append(bodies, decoded)
+		n := len(bodies)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = io.WriteString(w, toolCall)
+		} else {
+			_, _ = io.WriteString(w, final)
+		}
+	}))
+	defer llmSrv.Close()
+
+	// Start the real compiled Host process directly, using a known temporary token.
+	const hostToken = "web-e2e-host-token"
+	hostCtx, cancelHost := context.WithCancel(context.Background())
+	defer cancelHost()
+	host := exec.CommandContext(hostCtx, moteBin, "--role", "host", "--db", filepath.Join(dir, "webui.db"))
+	host.Dir = dir
+	host.Env = childenv.Sanitized(os.Environ(), map[string]string{"MOTE_HOST_TOKEN": hostToken})
+	stdout, err := host.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hostErr bytes.Buffer
+	host.Stderr = &hostErr
+	if err := host.Start(); err != nil {
+		t.Fatal(err)
+	}
+	hostExited := make(chan error, 1)
+	go func() { hostExited <- host.Wait() }()
+	hostStopped := false
+	defer func() {
+		_ = host.Process.Kill()
+		if !hostStopped {
+			select {
+			case <-hostExited:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
+
+	readyLine := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(stdout).ReadString('\n')
+		readyLine <- strings.TrimSpace(line)
+	}()
+	var line string
+	select {
+	case line = <-readyLine:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Host never became ready; stderr=%s", hostErr.String())
+	}
+	var ready wire.ReadyMessage
+	if err := json.Unmarshal([]byte(line), &ready); err != nil {
+		t.Fatalf("ready line %q: %v", line, err)
+	}
+	if ready.Type != "ready" || ready.URL == "" {
+		t.Fatalf("ready = %+v", ready)
+	}
+
+	// Run the real WebUI Client in-process against that Host.
+	webCtx, cancelWeb := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	webErr := make(chan error, 1)
+	go func() {
+		webErr <- clientweb.Run(webCtx, clientweb.Options{HostURL: ready.URL, Token: hostToken, Out: pw})
+	}()
+	webLine := make(chan string, 1)
+	go func() {
+		l, _ := bufio.NewReader(pr).ReadString('\n')
+		webLine <- strings.TrimSpace(l)
+	}()
+	select {
+	case line = <-webLine:
+	case <-time.After(10 * time.Second):
+		t.Fatal("WebUI did not print its URL")
+	}
+	if !strings.HasPrefix(line, "mote web: ") {
+		t.Fatalf("web banner = %q; host stderr=%s", line, hostErr.String())
+	}
+	webURL := strings.TrimPrefix(line, "mote web: ")
+	webStopped := false
+	defer func() {
+		cancelWeb()
+		if !webStopped {
+			select {
+			case <-webErr:
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}()
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Jar: jar, Timeout: 30 * time.Second}
+	resp, err := client.Get(webURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(page, []byte("message-input")) {
+		t.Fatalf("WebUI page = %d: %s", resp.StatusCode, string(page))
+	}
+
+	call := func(method, path string, body any) (int, []byte) {
+		t.Helper()
+		var reader io.Reader
+		if body != nil {
+			data, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader = bytes.NewReader(data)
+		}
+		req, err := http.NewRequest(method, "http://"+resp.Request.URL.Host+path, reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if method != http.MethodGet {
+			req.Header.Set("X-Mote-Web", "1")
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		data, _ := io.ReadAll(res.Body)
+		return res.StatusCode, data
+	}
+
+	code, data := call(http.MethodGet, "/api/ui/status", nil)
+	if code != 200 || !strings.Contains(string(data), `"schema_version":2`) {
+		t.Fatalf("WebUI status = %d %s", code, data)
+	}
+	code, data = call(http.MethodPut, "/api/ui/config", map[string]string{"base_url": llmSrv.URL + "/v1", "model": "web-model", "api_key": "sk-web-secret"})
+	if code != 200 || strings.Contains(string(data), "sk-web-secret") {
+		t.Fatalf("WebUI config = %d %s", code, data)
+	}
+	code, data = call(http.MethodPost, "/api/ui/sessions", map[string]string{"title": "web edit"})
+	if code != 201 {
+		t.Fatalf("WebUI create session = %d %s", code, data)
+	}
+	var created struct {
+		Session struct {
+			ID string `json:"id"`
+		} `json:"session"`
+	}
+	if err := json.Unmarshal(data, &created); err != nil || created.Session.ID == "" {
+		t.Fatalf("session response = %s (%v)", data, err)
+	}
+	sid := created.Session.ID
+	code, data = call(http.MethodPost, "/api/ui/sessions/"+sid+"/messages", map[string]string{"text": "please edit greeting.txt"})
+	if code != 200 {
+		t.Fatalf("WebUI send message = %d %s", code, data)
+	}
+	if strings.Contains(string(data), "sk-web-secret") {
+		t.Fatal("WebUI API response leaked API key")
+	}
+	var sent wire.SendMessageResponse
+	if err := json.Unmarshal(data, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent.Content != "WebUI 已编辑 greeting.txt。" || sent.ToolCalls != 1 || len(sent.Messages) != 4 {
+		t.Fatalf("sent = %+v", sent)
+	}
+	after, err := os.ReadFile(target)
+	if err != nil || string(after) != "hello webui\n" {
+		t.Fatalf("greeting.txt = %q, %v", after, err)
+	}
+	code, data = call(http.MethodGet, "/api/ui/sessions/"+sid+"/messages", nil)
+	if code != 200 || !strings.Contains(string(data), "WebUI 已编辑 greeting.txt。") {
+		t.Fatalf("WebUI history = %d %s", code, data)
+	}
+
+	mu.Lock()
+	totalRequests := len(bodies)
+	mu.Unlock()
+	if totalRequests != 2 {
+		t.Fatalf("fake provider got %d requests, want 2", totalRequests)
+	}
+
+	// Optional real-browser smoke: MOTE_EDGE_PATH points to a Chromium-based
+	// browser; it loads the page, runs app.js, and must render the persisted
+	// assistant answer. MOTE_WEBUI_SCREENSHOT optionally saves a screenshot.
+	if edge := os.Getenv("MOTE_EDGE_PATH"); edge != "" {
+		profile := filepath.Join(t.TempDir(), "edge-profile")
+		baseFlags := []string{"--headless=new", "--disable-gpu", "--no-sandbox", "--no-first-run", "--user-data-dir=" + profile, "--virtual-time-budget=6000"}
+		browserCtx, cancelBrowser := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancelBrowser()
+		dumpArgs := append(append([]string{}, baseFlags...), "--dump-dom", webURL)
+		domOut, err := exec.CommandContext(browserCtx, edge, dumpArgs...).Output()
+		if err != nil {
+			t.Fatalf("headless browser dump-dom: %v", err)
+		}
+		dom := string(domOut)
+		for _, want := range []string{"WebUI 已编辑 greeting.txt。", "greeting.txt", "会话", "配置"} {
+			if !strings.Contains(dom, want) {
+				t.Errorf("browser-rendered DOM missing %q", want)
+			}
+		}
+		if shot := os.Getenv("MOTE_WEBUI_SCREENSHOT"); shot != "" {
+			if err := os.MkdirAll(filepath.Dir(shot), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			shotArgs := append(append([]string{}, baseFlags...), "--window-size=1440,1000", "--screenshot="+shot, webURL)
+			if out, err := exec.CommandContext(browserCtx, edge, shotArgs...).CombinedOutput(); err != nil {
+				t.Fatalf("headless browser screenshot: %v: %s", err, out)
+			}
+			if st, err := os.Stat(shot); err != nil || st.Size() == 0 {
+				t.Fatalf("browser screenshot missing: %v", err)
+			}
+			t.Logf("WebUI screenshot saved to %s", shot)
+		}
+	}
+
+	// Clean shutdown: cancel WebUI, then ask the real Host to stop.
+	cancelWeb()
+	select {
+	case err := <-webErr:
+		webStopped = true
+		if err != nil {
+			t.Fatalf("WebUI Run: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WebUI did not stop")
+	}
+	shCtx, cancelSh := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = apiclient.New(ready.URL, hostToken).Shutdown(shCtx)
+	cancelSh()
+	select {
+	case err := <-hostExited:
+		hostStopped = true
+		if err != nil {
+			t.Fatalf("Host exit: %v; stderr=%s", err, hostErr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Host did not stop; stderr=%s", hostErr.String())
+	}
+}

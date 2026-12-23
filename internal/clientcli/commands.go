@@ -1,0 +1,246 @@
+package clientcli
+
+import (
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/qeggs-dev/mote/internal/failure"
+	"github.com/qeggs-dev/mote/internal/wire"
+)
+
+const helpText = `Commands:
+  /status                       show Host status
+  /version                      show Host application and protocol versions
+  /config                       show LLM configuration (API key stays redacted)
+  /config set URL MODEL [KEY]   configure an OpenAI-compatible endpoint
+  /config set model VALUE       change only one field (base_url|model|api_key)
+  /sessions                     list sessions
+  /new [title]                  create and select a session
+  /use SESSION-ID               select an existing session
+  /history                      show the selected session's messages
+  /help                         show this help
+  /quit, /exit                  exit this Client (other Clients keep running)
+
+Any other non-empty text is sent to the Agent; the selected session is created
+automatically on the first message. File tools can read, write and edit files
+inside the Host working directory.
+`
+
+const configUsage = "usage: /config [show] | /config set URL MODEL [KEY] | /config set FIELD VALUE"
+
+// command handles one slash command. quit=true means the CLI should exit.
+func (r *repl) command(line string) (quit bool, err error) {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return false, nil
+	}
+	cmd := strings.ToLower(fields[0])
+	rest := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
+	switch cmd {
+	case "/help":
+		fmt.Fprint(r.out, helpText)
+		return false, nil
+	case "/status":
+		st, err := r.api.Status(r.ctx)
+		if err != nil {
+			return false, err
+		}
+		fmt.Fprintf(r.out, "status: %s\nhost version: %s\nprotocol: %s\nschema version: %d\nhost pid: %d\nstarted at: %s\n", st.Status, st.Version, st.Protocol, st.SchemaVersion, st.PID, st.StartedAt)
+		return false, nil
+	case "/version":
+		v, err := r.api.Version(r.ctx)
+		if err != nil {
+			return false, err
+		}
+		fmt.Fprintf(r.out, "host version: %s\nprotocol: %s\n", v.Version, v.Protocol)
+		return false, nil
+	case "/config":
+		return false, r.config(rest)
+	case "/sessions":
+		return false, r.sessions()
+	case "/new":
+		return false, r.newSession(rest)
+	case "/use":
+		return false, r.useSession(strings.TrimSpace(rest))
+	case "/history":
+		return false, r.history()
+	case "/quit", "/exit":
+		return true, nil
+	default:
+		return false, failure.New(failure.Usage, "unknown command %s (try /help)", cmd)
+	}
+}
+
+func (r *repl) config(rest string) error {
+	fields := strings.Fields(rest)
+	if len(fields) == 0 || strings.EqualFold(fields[0], "show") {
+		if len(fields) > 1 {
+			return failure.New(failure.Usage, configUsage)
+		}
+		cfg, err := r.api.GetConfig(r.ctx)
+		if err != nil {
+			return err
+		}
+		printConfig(r.out, cfg)
+		return nil
+	}
+	if !strings.EqualFold(fields[0], "set") {
+		return failure.New(failure.Usage, configUsage)
+	}
+	args := fields[1:]
+	if len(args) == 0 {
+		return failure.New(failure.Usage, "missing fields: %s", configUsage)
+	}
+	cur, err := r.api.GetConfig(r.ctx)
+	if err != nil {
+		return err
+	}
+	change := wire.ConfigUpdateRequest{BaseURL: cur.BaseURL, Model: cur.Model}
+	secret := ""
+	if len(args) == 2 && isConfigField(args[0]) {
+		switch strings.ToLower(args[0]) {
+		case "base_url":
+			change.BaseURL = args[1]
+		case "model":
+			change.Model = args[1]
+		case "api_key":
+			change.APIKey = args[1]
+			secret = args[1]
+		}
+	} else if len(args) == 2 || len(args) == 3 {
+		change.BaseURL, change.Model = args[0], args[1]
+		if len(args) == 3 {
+			change.APIKey = args[2]
+			secret = args[2]
+		}
+	} else if len(args) == 1 {
+		if isConfigField(args[0]) {
+			name := strings.ToLower(args[0])
+			return failure.New(failure.Usage, "missing value for %s: /config set %s VALUE", name, name)
+		}
+		return failure.New(failure.Usage, "missing MODEL: usage: /config set URL MODEL [KEY]")
+	} else {
+		return failure.New(failure.Usage, configUsage)
+	}
+	if change.BaseURL == "" || change.Model == "" {
+		missing := "base_url"
+		if change.BaseURL != "" {
+			missing = "model"
+		}
+		return failure.New(failure.Usage, "missing %s: run /config set URL MODEL [KEY] to configure the endpoint", missing)
+	}
+	cfg, err := r.api.UpdateConfig(r.ctx, change)
+	if err != nil {
+		return redactSecret(err, secret)
+	}
+	printConfig(r.out, cfg)
+	return nil
+}
+
+func isConfigField(s string) bool {
+	switch strings.ToLower(s) {
+	case "base_url", "model", "api_key":
+		return true
+	}
+	return false
+}
+
+// redactSecret defensively keeps a submitted API key out of error text even
+// when a Host or proxy echoes the request body back in its error message.
+func redactSecret(err error, secret string) error {
+	if err == nil || secret == "" {
+		return err
+	}
+	fe := failure.As(err)
+	if fe == nil || !strings.Contains(fe.Message, secret) {
+		return err
+	}
+	return failure.New(fe.Code, "%s", strings.ReplaceAll(fe.Message, secret, "[redacted]"))
+}
+
+func printConfig(w io.Writer, cfg wire.ConfigResponse) {
+	fmt.Fprintf(w, "base_url: %s\nmodel: %s\napi_key_set: %t\n", cfg.BaseURL, cfg.Model, cfg.APIKeySet)
+}
+
+func (r *repl) sessions() error {
+	sessions, err := r.api.ListSessions(r.ctx)
+	if err != nil {
+		return err
+	}
+	if len(sessions) == 0 {
+		fmt.Fprintln(r.out, "no sessions")
+		return nil
+	}
+	for _, s := range sessions {
+		mark := " "
+		if s.ID == r.current {
+			mark = "*"
+		}
+		fmt.Fprintf(r.out, "%s %s  %s  %s\n", mark, s.ID, s.Title, s.UpdatedAt)
+	}
+	return nil
+}
+
+func (r *repl) newSession(title string) error {
+	title = strings.Join(strings.Fields(title), " ")
+	if title == "" {
+		title = "New chat"
+	}
+	sess, err := r.api.CreateSession(r.ctx, title)
+	if err != nil {
+		return err
+	}
+	r.current = sess.ID
+	fmt.Fprintf(r.out, "created session %s (%s)\n", sess.ID, sess.Title)
+	return nil
+}
+
+func (r *repl) useSession(id string) error {
+	if id == "" {
+		return failure.New(failure.Usage, "usage: /use SESSION-ID")
+	}
+	hist, err := r.api.ListMessages(r.ctx, id)
+	if err != nil {
+		return err
+	}
+	r.current = id
+	fmt.Fprintf(r.out, "current session: %s (%s), %d message(s)\n", id, hist.Session.Title, len(hist.Messages))
+	return nil
+}
+
+func (r *repl) history() error {
+	if r.current == "" {
+		return failure.New(failure.Usage, "no current session; use /new or send a message first")
+	}
+	hist, err := r.api.ListMessages(r.ctx, r.current)
+	if err != nil {
+		return err
+	}
+	if len(hist.Messages) == 0 {
+		fmt.Fprintln(r.out, "(no messages)")
+		return nil
+	}
+	names := make(map[string]string)
+	for _, m := range hist.Messages {
+		printMessage(r.out, m, names)
+	}
+	return nil
+}
+
+func (r *repl) chat(text string) (bool, error) {
+	if r.current == "" {
+		sess, err := r.api.CreateSession(r.ctx, titleFromText(text))
+		if err != nil {
+			return false, err
+		}
+		r.current = sess.ID
+		fmt.Fprintf(r.out, "(new session %s)\n", sess.ID)
+	}
+	res, err := r.api.SendMessage(r.ctx, r.current, text)
+	if err != nil {
+		return false, err
+	}
+	r.renderTurn(res)
+	return false, nil
+}

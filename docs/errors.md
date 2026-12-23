@@ -46,6 +46,7 @@
 | `HOST_SHUTDOWN_FAILED` | 请求 Host 关停失败或未在超时内退出 |
 | `HOST_UNREACHABLE` | HTTP 客户端无法连接 Host |
 | `UNAUTHORIZED` | Bearer 令牌缺失或错误（HTTP 401） |
+| `FORBIDDEN` | WebUI 浏览器 API 写请求缺少 `X-Mote-Web` 或 Origin/Sec-Fetch-Site 非同源（HTTP 403） |
 | `BAD_REQUEST` | 非法 JSON、缺少必填字段、空消息、无效 LLM base URL（HTTP 400） |
 | `NOT_FOUND` | 未知 HTTP 路径或 session |
 | `METHOD_NOT_ALLOWED` | HTTP 方法不支持（带 `Allow` 头） |
@@ -53,7 +54,8 @@
 ## HTTP 状态映射
 
 - 400：`BAD_REQUEST`（非法 JSON/空文本/配置无效）、`CONFIG_REQUIRED`（未配置模型）、缺失/非法 `X-Mote-Protocol`。
-- 401：Bearer 令牌缺失/错误。
+- 401：Bearer 令牌缺失/错误（Host 也为无 cookie 的 WebUI 浏览器 API 返回该错误）。
+- 403（WebUI 浏览器 API）：缺少 `X-Mote-Web` 或写请求非同源。
 - 404：未知路径、session 不存在。
 - 405：方法不支持。
 - 426：协议三元组合法但不兼容；响应头 `X-Mote-Protocol` 为 Host 当前协议。

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/qeggs-dev/mote/internal/apiclient"
@@ -22,9 +23,22 @@ import (
 //go:embed page.html
 var pageHTML string
 
+//go:embed assets/app.css
+var appCSS string
+
+//go:embed assets/app.js
+var appJS string
+
 var pageTemplate = template.Must(template.New("mote-web").Parse(pageHTML))
 
 const cookieName = "mote_web_session"
+
+// contentSecurityPolicy keeps every script, style and fetch on this origin and
+// forbids inline code and plugins. The page only uses embedded same-origin assets.
+const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+// maxJSONBody caps browser request bodies buffered by the WebUI proxy.
+const maxJSONBody = 1 << 20
 
 // Options holds the WebUI Client's injected environment and output stream.
 type Options struct {
@@ -43,10 +57,10 @@ type pageData struct {
 	WebVersion    string
 }
 
-// Run verifies the Host, then serves a browser dashboard on an ephemeral
-// loopback port. The printed URL carries a random browser session key which
-// is exchanged for an HttpOnly cookie on first visit. The Host bearer token
-// never leaves this process.
+// Run verifies the Host, then serves a browser chat client on an ephemeral
+// loopback port. The printed URL carries a random browser session key which is
+// exchanged for an HttpOnly cookie on first visit. The Host bearer token never
+// leaves this process; the browser only talks to this server's same-origin API.
 func Run(ctx context.Context, opts Options) error {
 	if opts.Out == nil {
 		opts.Out = os.Stdout
@@ -112,38 +126,85 @@ func newHandler(key string, api *apiclient.Client) http.Handler {
 	return &webHandler{key: key, api: api}
 }
 
-func (h *webHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func setSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+	w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
+}
 
-	if r.URL.Path != "/" {
-		http.NotFound(w, r)
-		return
-	}
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
+// ServeHTTP authenticates every page, asset and browser API with the loopback
+// session cookie. Only GET /?key=<key> may exchange the printed key for that
+// cookie; everything else fails closed before touching the Host.
+func (h *webHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w)
+	path := r.URL.Path
+
 	if !h.authorized(r) {
-		if got := r.URL.Query().Get("key"); got != "" && auth.Equal(got, h.key) {
-			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: h.key, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
-			http.Redirect(w, r, "/", http.StatusSeeOther)
+		if r.Method == http.MethodGet && path == "/" {
+			if got := r.URL.Query().Get("key"); got != "" && auth.Equal(got, h.key) {
+				http.SetCookie(w, &http.Cookie{Name: cookieName, Value: h.key, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+				http.Redirect(w, r, "/", http.StatusSeeOther)
+				return
+			}
+		}
+		if strings.HasPrefix(path, "/api/") {
+			writeAPIError(w, http.StatusUnauthorized, failure.New(failure.Unauthorized, "browser session cookie is missing or invalid"))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 
+	switch {
+	case strings.HasPrefix(path, apiPrefix):
+		h.serveAPI(w, r)
+	case path == "/":
+		h.servePage(w, r)
+	case path == "/assets/app.js":
+		serveAsset(w, r, "text/javascript; charset=utf-8", appJS)
+	case path == "/assets/app.css":
+		serveAsset(w, r, "text/css; charset=utf-8", appCSS)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (h *webHandler) authorized(r *http.Request) bool {
+	c, err := r.Cookie(cookieName)
+	return err == nil && auth.Equal(c.Value, h.key)
+}
+
+func serveAsset(w http.ResponseWriter, r *http.Request, contentType, body string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.WriteString(w, body)
+}
+
+func (h *webHandler) servePage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	data := pageData{WebVersion: version.App}
 	status, err := h.api.Status(ctx)
 	if err != nil {
-		data.Error = "无法连接 Host：" + err.Error()
+		data.Error = "无法连接 Host：" + h.redact(err.Error())
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusBadGateway)
 		_ = pageTemplate.Execute(w, data)
@@ -159,7 +220,10 @@ func (h *webHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = pageTemplate.Execute(w, data)
 }
 
-func (h *webHandler) authorized(r *http.Request) bool {
-	c, err := r.Cookie(cookieName)
-	return err == nil && auth.Equal(c.Value, h.key)
+// redact removes Host bearer material from text that may reach the browser.
+func (h *webHandler) redact(text string) string {
+	if token := h.api.Token; token != "" {
+		text = strings.ReplaceAll(text, token, "[redacted]")
+	}
+	return text
 }

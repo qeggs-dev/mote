@@ -1,0 +1,48 @@
+# WebUI 客户端
+
+`mote --client web`（或 `mote --client cli,web`）会启动 WebUI Client。Client 验证 Host、在 `127.0.0.1:0` 开一个回环 HTTP 服务并打印：
+
+```text
+mote web: http://127.0.0.1:<port>/?key=<browser-key>
+```
+
+第一次打开该链接时，`GET /?key=...` 将随机 key 换成 `HttpOnly; SameSite=Strict` 的 `mote_web_session` cookie 并 303 到 `/`。此后页面、静态资源与所有浏览器 API 都要求该 cookie；没有 cookie 的 `/api/*` 返回 401 JSON，其它路径返回 403。
+
+**Host 的 Bearer 令牌只在 WebUI Client 服务端使用，绝不出现在浏览器 HTML/JS/JSON/URL 中。** 所有 Host 调用都由服务端 `apiclient.Client` 发出。
+
+## 界面
+
+- 顶部：Host 状态条（版本、协议、schema、PID、启动时间）与「配置」入口。
+- 左侧：会话列表、新建会话、模型配置摘要。
+- 主区：按时间显示 user / assistant / tool 消息，assistant 的 `tool_calls` 展示工具名与参数摘要（可展开），tool 结果折叠显示、截断过大内容。
+- 输入区：多行 textarea，`Enter` 发送、`Shift+Enter` 换行；`Esc` 关闭配置面板，或在输入框聚焦时清空草稿；输入框随内容自动长高（上限 200px 后内部滚动）。
+- 配置面板：`base_url`、`model`、`api_key` 表单。API key 输入框始终为空（placeholder 提示已设置/未设置）；留空保存表示保留旧 key。配置响应只包含 `api_key_set`，不包含 key 明文。
+- 亮/暗色跟随 `prefers-color-scheme`，窄屏可用，无外部 CDN/字体/图片。
+
+页面脚本使用 `textContent`/DOM API 渲染模型与用户文本，不把消息当 HTML 插入；测试覆盖含 `<img onerror=...>` 的消息不进入 DOM 元素。
+
+## 浏览器 API（仅由 WebUI Client 提供）
+
+这些是 WebUI Client 自己的同源 JSON 接口，不是 Host 的 `/api/v1/*`（Host 的 token 协议见 [protocol.md](protocol.md)）。全部需要 `mote_web_session` cookie。
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /api/ui/status` | Host 状态 + WebUI 版本 |
+| `GET /api/ui/config` | `{base_url, model, api_key_set}` |
+| `PUT /api/ui/config` | `{base_url, model, api_key?}` → 新的脱敏 config |
+| `GET /api/ui/sessions` | `{sessions:[Session...]}` |
+| `POST /api/ui/sessions` | `{title}` → 201 `{session}` |
+| `GET /api/ui/sessions/{id}/messages` | `{session, messages:[...]}` |
+| `POST /api/ui/sessions/{id}/messages` | `{text}` → 同步运行一轮 Agent，返回与 Host `wire.SendMessageResponse` 相同结构 |
+
+所有 `POST`/`PUT` 都必须带 `X-Mote-Web: 1`，并在存在 `Origin`/`Sec-Fetch-Site` 时校验同源（`Origin` 的 scheme/host 必须等于请求 Host；`Sec-Fetch-Site` 只接受 `same-origin`/`none`）。缺少自定义头 → 403 `FORBIDDEN`；未带 cookie → 401 `UNAUTHORIZED`。这层校验在调用 Host 之前执行。
+
+错误响应使用与 Host 相同的错误信封（`{"error":{"code":"...","message":"..."}}`）；WebUI Client 转发 Host 错误时会移除 Host bearer 文本。
+
+`/assets/app.js`、`/assets/app.css` 是同源、需 cookie 的嵌入静态资源。CSP 为 `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`。
+
+## 测试
+
+`go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图。2026-12-24 已在本机 Edge headless 下通过（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动回归。
+
+`internal/e2e.TestWebUIBrowserAPIDrivesRealHostAndEditsFile` 用真实编译的 `mote` Host 进程 + 回环 WebUI 运行 + `httptest` 假 OpenAI 服务验证：cookie 登录 → 配置 → 创建会话 → 发消息 → Agent 调用 `edit_file` 改写工作目录文件 → 历史持久化。

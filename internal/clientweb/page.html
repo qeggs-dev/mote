@@ -4,46 +4,88 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>mote · WebUI</title>
-<style>
-:root { color-scheme: light dark; --bg:#f5f2ea; --card:#fffdf8; --ink:#27241e; --muted:#777165; --line:#ddd6c6; --accent:#8b5e34; --ok:#2e7d4f; }
-@media (prefers-color-scheme: dark) { :root { --bg:#181614; --card:#23201c; --ink:#efeae0; --muted:#a7a092; --line:#3a342c; --accent:#d6a46c; --ok:#79c99a; } }
-* { box-sizing: border-box; }
-body { margin:0; min-height:100vh; display:grid; place-items:center; padding:24px; background:var(--bg); color:var(--ink); font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
-main { width:min(700px, 100%); }
-header { display:flex; align-items:baseline; gap:14px; margin-bottom:22px; }
-h1 { margin:0; font-size:30px; letter-spacing:0.04em; font-weight:650; }
-.tagline { color:var(--muted); font-size:14px; }
-.card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:26px 28px; box-shadow:0 14px 36px color-mix(in srgb, #000 8%, transparent); }
-.state { display:flex; align-items:center; gap:10px; margin:0 0 22px; font-size:18px; font-weight:600; }
-.dot { width:10px; height:10px; border-radius:50%; background:var(--ok); box-shadow:0 0 0 4px color-mix(in srgb, var(--ok) 20%, transparent); }
-dl { display:grid; grid-template-columns: max-content 1fr; gap:12px 24px; margin:0; }
-dt { color:var(--muted); }
-dd { margin:0; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size:14px; overflow-wrap:anywhere; }
-.notice { border:1px dashed var(--line); border-radius:12px; padding:14px 16px; margin-top:22px; color:var(--muted); font-size:13px; line-height:1.65; }
-.error { color:#a33a2b; border-color:#d9a69d; }
-footer { color:var(--muted); font-size:12px; margin-top:18px; text-align:center; }
-</style>
+<link rel="stylesheet" href="/assets/app.css">
+<script defer src="/assets/app.js"></script>
 </head>
 <body>
-<main>
-<header><h1>mote</h1><span class="tagline">单可执行文件的 Agent 宿主 · WebUI 客户端</span></header>
-<section class="card">
-{{if .Error}}
-<p class="state error">{{.Error}}</p>
-{{else}}
-<p class="state"><span class="dot"></span>Host 已连接</p>
-<dl>
-<dt>Host 版本</dt><dd>{{.HostVersion}}</dd>
-<dt>协议版本</dt><dd>{{.Protocol}}</dd>
-<dt>Schema 版本</dt><dd>{{.SchemaVersion}}</dd>
-<dt>Host PID</dt><dd>{{.HostPID}}</dd>
-<dt>启动时间</dt><dd>{{.StartedAt}}</dd>
-<dt>WebUI 版本</dt><dd>{{.WebVersion}}</dd>
-</dl>
-{{end}}
-<p class="notice">浏览器只与 WebUI Client 的本机回环端口通信；Host 的临时令牌不会离开服务端进程。当前 WebUI 展示 Host 连接状态；Agent 对话请使用 CLI Client。</p>
-</section>
-<footer>mote · 所有数据保存在工作目录的 SQLite 中</footer>
-</main>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <h1>mote</h1>
+      <span class="tagline">WebUI 客户端</span>
+    </div>
+    <div class="hostbar" id="hostbar">
+      <span class="host-state {{if .Error}}error{{else}}ok{{end}}" id="host-state">{{if .Error}}{{.Error}}{{else}}<span class="dot"></span>Host 已连接{{end}}</span>
+      <dl class="hostmeta" id="hostmeta">
+        <div><dt>Host 版本</dt><dd id="host-version">{{.HostVersion}}</dd></div>
+        <div><dt>协议版本</dt><dd id="host-protocol">{{.Protocol}}</dd></div>
+        <div><dt>Schema 版本</dt><dd id="host-schema">{{.SchemaVersion}}</dd></div>
+        <div><dt>Host PID</dt><dd id="host-pid">{{.HostPID}}</dd></div>
+        <div><dt>启动时间</dt><dd id="host-started">{{.StartedAt}}</dd></div>
+        <div><dt>WebUI 版本</dt><dd id="web-version">{{.WebVersion}}</dd></div>
+      </dl>
+    </div>
+    <button type="button" id="config-open" class="btn ghost">配置</button>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar" aria-label="会话侧栏">
+      <div class="sidebar-head">
+        <h2>会话</h2>
+        <button type="button" id="new-session" class="btn small">新建会话</button>
+      </div>
+      <p class="side-error" id="sessions-error" role="alert" hidden></p>
+      <ul class="session-list" id="session-list" aria-label="会话列表"></ul>
+      <p class="empty-sessions" id="sessions-empty" hidden>还没有会话。点击「新建会话」，或直接在下方输入消息开始。</p>
+      <div class="sidebar-foot">
+        <span id="config-summary" class="config-summary">正在读取配置…</span>
+      </div>
+    </aside>
+
+    <main class="chat" aria-label="消息区">
+      <div class="messages" id="messages" aria-live="polite">
+        <p class="placeholder" id="messages-placeholder">正在加载会话…</p>
+      </div>
+      <div class="composer-wrap">
+        <div class="chat-error" id="chat-error" role="alert" hidden></div>
+        <form id="composer" class="composer" autocomplete="off">
+          <textarea id="message-input" rows="1" placeholder="输入消息… Enter 发送，Shift+Enter 换行" aria-label="消息输入框"></textarea>
+          <button type="submit" id="send-btn" class="btn primary">发送</button>
+        </form>
+        <div class="progress" id="sending-indicator" role="status" hidden><span class="spinner" aria-hidden="true"></span>正在等待 Host 回复…</div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="config-panel" hidden>
+  <section class="modal" role="dialog" aria-modal="true" aria-labelledby="config-title">
+    <div class="modal-head">
+      <h2 id="config-title">LLM 配置</h2>
+      <button type="button" class="btn ghost small" id="config-close" aria-label="关闭配置">关闭</button>
+    </div>
+    <form id="config-form" class="config-form" autocomplete="off">
+      <label class="field">
+        <span>Base URL</span>
+        <input type="text" id="config-base-url" name="base_url" placeholder="https://api.example.com/v1" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>模型</span>
+        <input type="text" id="config-model" name="model" placeholder="gpt-4o-mini" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>API Key</span>
+        <input type="password" id="config-api-key" name="api_key" value="" autocomplete="new-password" spellcheck="false">
+        <small id="config-key-hint" class="hint"></small>
+      </label>
+      <p class="hint">API Key 输入框始终为空；留空表示保持已保存的 Key 不变。</p>
+      <p class="form-message" id="config-message" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button type="button" class="btn ghost" id="config-cancel">取消</button>
+        <button type="submit" class="btn primary" id="config-save">保存配置</button>
+      </div>
+    </form>
+  </section>
+</div>
 </body>
 </html>

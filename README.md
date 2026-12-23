@@ -11,12 +11,12 @@ mote 用 Go 编写：同一个二进制按 `--role` 参数加载 Starter、Host�
 - Host 独占 SQLite，公开 `GET /version`，其余接口要求 Bearer 令牌与协议版本头。
 - **Agent 核心**：OpenAI 兼容 `/chat/completions` Provider、受限的工具调用循环、会话与消息持久化；配置（base URL、模型、API Key）存储在 SQLite 中。
 - **文件工具**：`list_dir`、`read_file`、`write_file`、`edit_file`，限定在 Host 的工作目录内，原子写回。
-- CLI Client：`/config` 配置模型端点，普通文本与 Agent 对话，`/sessions`、`/new`、`/use`、`/history` 管理会话。
-- WebUI Client：回环监听、浏览器会话密钥（当前展示 Host 状态，尚未接入对话界面）。
+- CLI Client：启动时摘要模型配置状态；`/config`、`/sessions`、`/new`、`/use`、`/history`、普通文本对话；每轮展示工具调用与结果摘要。
+- WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史、工具调用/结果展示）、LLM 配置表单；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。
 - MCP stdio 客户端库（JSON-RPC 2.0、initialize、tools/list、tools/call）已实现；尚未接入 Host。
 - 纯 Go 依赖（含 SQLite），`CGO_ENABLED=0` 可静态构建。
 
-> Agent 对话目前是同步（非流式）的；A2A / ACP 适配器、WebUI 对话、MCP 工具装配与流式输出留待后续阶段。
+> Agent 对话目前是同步（非流式）的；A2A / ACP 适配器、MCP 工具装配与流式输出留待后续阶段。WebUI 的浏览器交互逻辑由单测、端到端测试及可选 headless 浏览器 DOM 冒烟覆盖；像素级视觉未做自动回归。
 
 ## 构建
 
@@ -58,6 +58,7 @@ CLI 命令：`/config`、`/sessions`、`/new`、`/use`、`/history`、`/status`�
 
 - [架构](docs/architecture.md)：角色、进程树、Agent 回路、文件工具与 MCP 客户端。
 - [HTTP 协议](docs/protocol.md)：`/version`、配置、会话、对话与鉴权。
+- [WebUI 客户端与浏览器 API](docs/webui.md)：cookie 登录、同源写校验、界面行为与快捷键。
 - [数据库](docs/database.md)：schema v2、迁移、独占与元数据。
 - [文件工具](docs/tools.md)：`list_dir`、`read_file`、`write_file`、`edit_file`。
 - [MCP stdio 客户端](docs/mcp.md)：已实现的 MCP 客户端范围与用法。
