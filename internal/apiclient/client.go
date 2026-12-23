@@ -2,15 +2,18 @@
 package apiclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/qeggs-dev/mote/internal/failure"
+	"github.com/qeggs-dev/mote/internal/store"
 	"github.com/qeggs-dev/mote/internal/version"
 	"github.com/qeggs-dev/mote/internal/wire"
 )
@@ -30,7 +33,7 @@ func New(baseURL, token string) *Client {
 		BaseURL:  strings.TrimRight(baseURL, "/"),
 		Token:    token,
 		Protocol: version.Current,
-		HTTP:     &http.Client{Timeout: 10 * time.Second},
+		HTTP:     &http.Client{Timeout: 2 * time.Minute},
 	}
 }
 
@@ -41,10 +44,21 @@ func (c *Client) httpClient() *http.Client {
 	return http.DefaultClient
 }
 
-func (c *Client) do(ctx context.Context, method, path string, protected bool, out any) error {
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, nil)
+func (c *Client) request(ctx context.Context, method, path string, protected bool, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		data, err := json.Marshal(in)
+		if err != nil {
+			return failure.Wrap(failure.Internal, err, "encode host request")
+		}
+		body = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
 	if err != nil {
 		return failure.Wrap(failure.HostUnreachable, err, "build host request")
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	if protected {
 		if c.Token == "" {
@@ -61,26 +75,30 @@ func (c *Client) do(ctx context.Context, method, path string, protected bool, ou
 		return failure.Wrap(failure.HostUnreachable, err, "request host %s %s", method, path)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return failure.Wrap(failure.HostUnreachable, err, "read host response")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if e, ok := failure.ParseJSON(body); ok {
+		if e, ok := failure.ParseJSON(bodyBytes); ok {
 			return e
 		}
-		msg := strings.TrimSpace(string(body))
+		msg := strings.TrimSpace(string(bodyBytes))
 		if len(msg) > 200 {
 			msg = msg[:200]
 		}
 		return failure.New(failure.Internal, "host %s %s responded %d: %s", method, path, resp.StatusCode, msg)
 	}
 	if out != nil {
-		if err := json.Unmarshal(body, out); err != nil {
+		if err := json.Unmarshal(bodyBytes, out); err != nil {
 			return failure.Wrap(failure.Internal, err, "decode host %s response", path)
 		}
 	}
 	return nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, protected bool, out any) error {
+	return c.request(ctx, method, path, protected, nil, out)
 }
 
 // Version reads the unauthenticated /version document.
@@ -112,6 +130,53 @@ func (c *Client) Status(ctx context.Context) (wire.StatusResponse, error) {
 // Shutdown asks the host to stop gracefully. A 2xx response is success.
 func (c *Client) Shutdown(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, "/api/v1/shutdown", true, nil)
+}
+
+// GetConfig reads the redacted LLM configuration.
+func (c *Client) GetConfig(ctx context.Context) (wire.ConfigResponse, error) {
+	var out wire.ConfigResponse
+	err := c.do(ctx, http.MethodGet, "/api/v1/config", true, &out)
+	return out, err
+}
+
+// UpdateConfig writes LLM settings. An empty APIKey leaves the stored key intact.
+func (c *Client) UpdateConfig(ctx context.Context, cfg wire.ConfigUpdateRequest) (wire.ConfigResponse, error) {
+	var out wire.ConfigResponse
+	err := c.request(ctx, http.MethodPut, "/api/v1/config", true, cfg, &out)
+	return out, err
+}
+
+// ListSessions returns sessions in most-recently-updated order.
+func (c *Client) ListSessions(ctx context.Context) ([]store.Session, error) {
+	var out wire.SessionListResponse
+	if err := c.do(ctx, http.MethodGet, "/api/v1/sessions", true, &out); err != nil {
+		return nil, err
+	}
+	return out.Sessions, nil
+}
+
+// CreateSession creates an empty conversation.
+func (c *Client) CreateSession(ctx context.Context, title string) (store.Session, error) {
+	var out wire.SessionResponse
+	in := wire.CreateSessionRequest{Title: title}
+	err := c.request(ctx, http.MethodPost, "/api/v1/sessions", true, in, &out)
+	return out.Session, err
+}
+
+// ListMessages returns the session and its persisted messages in sequence order.
+func (c *Client) ListMessages(ctx context.Context, sessionID string) (wire.MessageListResponse, error) {
+	var out wire.MessageListResponse
+	path := "/api/v1/sessions/" + url.PathEscape(sessionID) + "/messages"
+	err := c.do(ctx, http.MethodGet, path, true, &out)
+	return out, err
+}
+
+// SendMessage runs one agent turn and returns the assistant result and history.
+func (c *Client) SendMessage(ctx context.Context, sessionID, text string) (wire.SendMessageResponse, error) {
+	var out wire.SendMessageResponse
+	path := "/api/v1/sessions/" + url.PathEscape(sessionID) + "/messages"
+	err := c.request(ctx, http.MethodPost, path, true, wire.SendMessageRequest{Text: text}, &out)
+	return out, err
 }
 
 // DebugString describes the client without exposing its bearer token.

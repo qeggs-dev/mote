@@ -2,18 +2,21 @@
 
 一粒微尘，一个单可执行文件的 Agent 宿主。
 
-mote 用 Go 编写：同一个二进制按 `--role` 参数加载 Starter、Host、CLI Client 或 WebUI Client 模块。工作目录里的 SQLite 数据库保存全部运行数据，Starter 做只读预检与启动编排，Host 独占数据库并通过本机 HTTP 提供能力，Client 只负责用户交互。
+mote 用 Go 编写：同一个二进制按 `--role` 参数加载 Starter、Host、CLI Client 或 WebUI Client 模块。工作目录里的 SQLite 数据库保存全部运行数据，Host 独占数据库并通过本机 HTTP 提供能力，Client 只负责用户交互。
 
 ## 当前能力
 
 - 单一可执行文件；`--role` 选择模块，默认是 Starter。
 - Starter 只读预检数据库（非 SQLite、版本不兼容、被占用等立即返回稳定错误码），再生成临时令牌并拉起 Host 与 Client。
-- Host 独占 SQLite，监听 `127.0.0.1:0`；公开 `GET /version`，其余接口要求 Bearer 令牌与协议版本头。
-- CLI Client：读取命令并查看 Host 状态。
-- WebUI Client：内嵌页面、回环监听、浏览器会话密钥；Host 令牌不离开服务端进程。
-- 纯 Go 依赖（含 SQLite），`CGO_ENABLED=0` 可交叉编译。
+- Host 独占 SQLite，公开 `GET /version`，其余接口要求 Bearer 令牌与协议版本头。
+- **Agent 核心**：OpenAI 兼容 `/chat/completions` Provider、受限的工具调用循环、会话与消息持久化；配置（base URL、模型、API Key）存储在 SQLite 中。
+- **文件工具**：`list_dir`、`read_file`、`write_file`、`edit_file`，限定在 Host 的工作目录内，原子写回。
+- CLI Client：`/config` 配置模型端点，普通文本与 Agent 对话，`/sessions`、`/new`、`/use`、`/history` 管理会话。
+- WebUI Client：回环监听、浏览器会话密钥（当前展示 Host 状态，尚未接入对话界面）。
+- MCP stdio 客户端库（JSON-RPC 2.0、initialize、tools/list、tools/call）已实现；尚未接入 Host。
+- 纯 Go 依赖（含 SQLite），`CGO_ENABLED=0` 可静态构建。
 
-> 当前是进程与 HTTP 协议的基础版本：CLI/WebUI 只展示 Host 状态；Agent 循环、模型调用与 MCP / A2A / ACP 适配器尚未接入。
+> Agent 对话目前是同步（非流式）的；A2A / ACP 适配器、WebUI 对话、MCP 工具装配与流式输出留待后续阶段。
 
 ## 构建
 
@@ -30,6 +33,12 @@ go build -o mote ./cmd/mote
 # 默认在当前目录创建 mote.db，启动 Host 与 CLI Client
 ./mote
 
+# 配置一个 OpenAI 兼容端点（API Key 只写入 SQLite，不进入输出）
+mote> /config set https://api.openai.com/v1 <model> <api-key>
+
+# 直接输入自然语言；Agent 可调用文件工具修改当前工作目录中的文件
+mote> Read hello.txt and replace world with mote
+
 # 同一 cwd 下的另一个数据库，两个实例可并行
 ./mote --db scratch.db
 
@@ -43,13 +52,15 @@ go build -o mote ./cmd/mote
 ./mote --client none
 ```
 
-CLI 命令：`/status`、`/version`、`/help`、`/quit`。
+CLI 命令：`/config`、`/sessions`、`/new`、`/use`、`/history`、`/status`、`/version`、`/help`、`/quit`。
 
 ## 文档索引
 
-- [架构](docs/architecture.md)：角色、进程树、启动与回收流程、环境变量。
-- [HTTP 协议](docs/protocol.md)：`/version`、协议兼容规则、鉴权、就绪握手。
-- [数据库](docs/database.md)：独占、路径、元数据与版本、删除。
+- [架构](docs/architecture.md)：角色、进程树、Agent 回路、文件工具与 MCP 客户端。
+- [HTTP 协议](docs/protocol.md)：`/version`、配置、会话、对话与鉴权。
+- [数据库](docs/database.md)：schema v2、迁移、独占与元数据。
+- [文件工具](docs/tools.md)：`list_dir`、`read_file`、`write_file`、`edit_file`。
+- [MCP stdio 客户端](docs/mcp.md)：已实现的 MCP 客户端范围与用法。
 - [错误码](docs/errors.md)：结构化错误信封与稳定错误码。
 - [开发](docs/development.md)：目录结构、测试、构建与扩展点。
 

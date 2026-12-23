@@ -16,13 +16,13 @@ go test ./... -count=1
 CGO_ENABLED=0 go build -o mote ./cmd/mote
 ```
 
-可读应用版本默认 `0.1.0-dev`，可在链接时覆盖：
+可读应用版本默认 `0.2.0-dev`，可在链接时覆盖：
 
 ```sh
 go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o mote ./cmd/mote
 ```
 
-协议版本是源码中的 `internal/version.Current`；改动 HTTP 语义时同步更新它并更新协议文档。
+协议版本是源码中的 `internal/version.Current`（当前 `0.2.0`）；改动 HTTP 语义时同步更新它和协议文档。
 
 ## 包布局
 
@@ -31,25 +31,35 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 | `cmd/mote` | 入口：信号上下文、错误 JSON、退出码 |
 | `internal/app` | flag 解析与 `--role` 模块分发 |
 | `internal/starter` | 预检编排、令牌、环境净化、Host/Client 监督与关停 |
-| `internal/host` | Host 生命周期、就绪消息、HTTP 处理器、鉴权中间件 |
-| `internal/clientcli` | CLI Client 命令循环 |
+| `internal/host` | Host 生命周期、就绪消息、HTTP API、配置/会话/对话路由、Agent 装配 |
+| `internal/clientcli` | CLI Client：配置、会话、聊天、状态命令 |
 | `internal/clientweb` | WebUI Client：回环服务、浏览器 key、内嵌页面模板 |
-| `internal/apiclient` | Host HTTP 客户端：握手、状态、关停、错误映射 |
-| `internal/store` | SQLite 独占打开、schema 初始化、只读 Inspect、错误分类 |
+| `internal/apiclient` | Host HTTP 客户端：握手、状态、配置、会话、对话、错误映射 |
+| `internal/store` | SQLite 独占打开、schema v1→v2 迁移、会话/消息/设置存取 |
 | `internal/preflight` | Starter 的只读数据库检查包装 |
 | `internal/version` | 可读版本与协议三元组、兼容规则 |
 | `internal/failure` | 稳定错误码、错误信封与解析 |
 | `internal/auth` | 临时令牌、Bearer 解析、常数时间比较 |
 | `internal/childenv` | 去掉继承的 `MOTE_*` 再写入本次覆盖 |
 | `internal/wire` | HTTP 与就绪握手的 JSON 类型 |
+| `internal/llm` | Provider 无关的 Message/ToolCall/ToolSpec/Request/Response/Provider 接口 |
+| `internal/llm/openai` | OpenAI 兼容 `/chat/completions` 的非流式实现 |
+| `internal/tool` | `Tool` 与 `Registry` 接口 |
+| `internal/tools/files` | 有 root 边界的文件读取/写入/编辑工具 |
+| `internal/agent` | 带工具调用的有界 Agent 循环、系统提示注入、usage 累计；内存 `Registry` |
+| `internal/mcp` | MCP stdio 客户端库（尚未接入 Host） |
 | `internal/e2e` | 构建真二进制的端到端测试 |
 
 ## 测试
 
 - 各包单测用 `t.TempDir()` 构造独立数据库与临时目录；不读取用户真实数据。
-- `internal/store` 有跨进程独占锁测试（用测试二进制自身作为 helper 子进程）。
-- `internal/e2e` 的 `TestMain` 在 Go 临时目录编译一次 `./cmd/mote`，随后测试：CLI 全链路、预检失败码、schema/元数据不匹配、第二个 Starter 被 `DB_LOCKED` 拒绝且快速退出、退出后锁释放。
-- 测试里的错误码断言用 `failure.CodeOf`；不要匹配中文/英文 message 文本。
+- `internal/store` 有跨进程独占锁测试（用测试二进制自身作为 helper 子进程）和 schema v1→v2 迁移测试。
+- `internal/llm/openai` 用 `httptest` 假 OpenAI 服务验证请求形状、tool_calls 解析、错误与取消。
+- `internal/agent` 用 fake Provider + fake Store + fake tool 覆盖纯文本、工具调用、错误恢复、MaxSteps 与 usage。
+- `internal/mcp` 用 helper 子进程模拟 MCP server；不访问网络。
+- `internal/host` 的 `TestAgentSessionEditsWorkspaceFile` 用 `httptest` 假 OpenAI 服务驱动完整 Host API 并实际修改临时目录中的文件。
+- `internal/e2e` 的 `TestMain` 在 Go 临时目录编译一次 `./cmd/mote`；现有测试含 CLI 全链路、预检失败、锁竞争、同 cwd 多数据库，以及 `TestAgentEditsWorkspaceFileThroughCLI`（真实二进制 + CLI + 假 Provider → `edit_file` 成功改写文件并持久化四条消息）。
+- 测试里的错误码断言用 `failure.CodeOf`；不要匹配 message 文本。
 
 ## 加入新的角色模块
 
@@ -57,6 +67,10 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 2. 在 `internal/app/app.go` 的 `switch *role` 中添加分派，并在 README/协议文档记录该角色。
 3. 若需要启动参数，由 Starter 在明确的路由表里只传该角色需要的参数；令牌类信息只走环境变量，不进 `argv`。
 4. 同步添加该模块的单测；涉及完整进程启动行为的，在 `internal/e2e` 增加测试。
+
+## 新增工具
+
+实现 `internal/tool.Tool` 的两个方法：`Definition() llm.ToolSpec` 与 `Execute(ctx, json.RawMessage) (string, error)`。在 Host 的 `buildAgent` 中用 `agent.NewRegistry(...)` 注册，并把工具实现的行为、参数与边界补进 `docs/tools.md` 和单测。
 
 ## 设计约束
 

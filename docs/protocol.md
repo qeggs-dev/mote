@@ -8,8 +8,8 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 
 ```json
 {
-  "version": "0.1.0-dev",
-  "protocol": { "major": 0, "minor": 1, "patch": 0 }
+  "version": "0.2.0-dev",
+  "protocol": { "major": 0, "minor": 2, "patch": 0 }
 }
 ```
 
@@ -17,7 +17,7 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 - `protocol` 是给程序判断的三元组字典，三个字段都是非负整数，描述 HTTP API 版本，与二进制版本解耦。
 - 兼容规则：`major` 必须相同；Host 的 `minor` 不得低于 Client 要求的 `minor`；`patch` 不参与兼容判断。
 - 同一 `major` 内只承诺加法兼容：新增字段/端点可以，修改既有语义或删除必须提升 `major`。
-- 版本三元组必须严格为 `MAJOR.MINOR.PATCH`；不符合视为畸形头。
+- 版本三元组必须严格为 `MAJOR.MINOR.PATCH`；不符合视为畸形头。0.2.0 是加法扩展（config/session/chat 端点、schema v2），0.1.0 客户端仍被 0.2.0 Host 接受。
 
 ## 端点
 
@@ -26,34 +26,88 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 | `GET /version` | 无 | 可读版本与协议三元组；也是就绪探针 |
 | `GET /api/v1/status` | 是 | Host 状态：PID、启动时间、版本、协议、schema 版本 |
 | `POST /api/v1/shutdown` | 是 | 请求 Host 优雅关停，返回 202 与 `{"status":"shutting_down"}` |
+| `GET /api/v1/config` | 是 | 脱敏后的模型配置（`base_url`、`model`、`api_key_set`） |
+| `PUT /api/v1/config` | 是 | 写入模型配置；`api_key` 为空时保留原 key |
+| `GET /api/v1/sessions` | 是 | 会话列表（`updated_at` 降序） |
+| `POST /api/v1/sessions` | 是 | 创建会话；body 可选 `{"title":"..."}`；返回 201 |
+| `GET /api/v1/sessions/{id}/messages` | 是 | 会话元数据 + 全部消息（`seq` 升序） |
+| `POST /api/v1/sessions/{id}/messages` | 是 | 运行一轮 Agent（同步，非流式），返回最终回答与历史 |
 
 受保护请求必须同时带：
 
 ```http
 Authorization: Bearer <MOTE_HOST_TOKEN>
-X-Mote-Protocol: 0.1.0
+X-Mote-Protocol: 0.2.0
 ```
 
 - `Authorization` 缺失或令牌不对 → 401，`WWW-Authenticate: Bearer`，错误码 `UNAUTHORIZED`。
 - `X-Mote-Protocol` 缺失或格式非法 → 400，错误码 `PROTOCOL_INCOMPATIBLE`。
 - 三元组合法但与 Host 不兼容 → 426 Upgrade Required；响应头 `X-Mote-Protocol` 是 Host 当前协议，响应体错误码 `PROTOCOL_INCOMPATIBLE`。
-- 未知路径 → 404，`NOT_FOUND`；不支持的方法 → 405，`METHOD_NOT_ALLOWED` 并带 `Allow`。
+- 未知路径或未知 session → 404，`NOT_FOUND`；不支持的方法 → 405，`METHOD_NOT_ALLOWED` 并带 `Allow`。
 - 鉴权先于协议检查：没有有效令牌的请求不会得到协议细节。
 
-### `GET /api/v1/status` 响应示例
+### `GET /api/v1/status`
 
 ```json
 {
   "status": "ok",
   "pid": 1234,
   "started_at": "2026-01-02T03:04:05Z",
-  "version": "0.1.0-dev",
-  "protocol": { "major": 0, "minor": 1, "patch": 0 },
-  "schema_version": 1
+  "version": "0.2.0-dev",
+  "protocol": { "major": 0, "minor": 2, "patch": 0 },
+  "schema_version": 2
 }
 ```
 
-`started_at` 是 UTC 的 RFC 3339 时间。`schema_version` 是 Host 当前持有的 SQLite schema 版本。
+### 配置
+
+`GET /api/v1/config`：
+
+```json
+{"base_url":"https://api.example.test/v1","model":"example-model","api_key_set":true}
+```
+
+`PUT /api/v1/config` 请求体：
+
+```json
+{"base_url":"https://api.example.test/v1","model":"example-model","api_key":"sk-..."}
+```
+
+- `base_url` 与 `model` 必填；`base_url` 必须是带 host 的 http(s) URL。
+- `api_key` 可选；为空/省略表示保留已保存的 key。响应从不包含 key，只有 `api_key_set`。
+- 配置存入 SQLite 的 `settings`（明文，按设计）。未配置时对话返回 400 `CONFIG_REQUIRED`。
+
+### 会话与消息
+
+`POST /api/v1/sessions` 返回 201：
+
+```json
+{"session":{"id":"ses_...","title":"New chat","created_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"}}
+```
+
+消息使用 provider-neutral 结构（`internal/llm.Message`）：
+
+```json
+{"role":"assistant","content":"","tool_calls":[{"id":"call_1","name":"edit_file","arguments":"{\"path\":\"notes.txt\",\"old_text\":\"a\",\"new_text\":\"b\"}"}]}
+{"role":"tool","content":"edited notes.txt (1 replacement)","tool_call_id":"call_1","name":"edit_file"}
+```
+
+`POST /api/v1/sessions/{id}/messages` 请求体：`{"text":"..."}`。成功返回 200：
+
+```json
+{
+  "content": "final assistant text",
+  "steps": 2,
+  "tool_calls": 1,
+  "usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38},
+  "messages": ["...full conversation after the turn..."]
+}
+```
+
+- 文本为空 → 400 `BAD_REQUEST`；session 不存在 → 404 `NOT_FOUND`；未配置模型 → 400 `CONFIG_REQUIRED`。
+- 对话是**同步**的：Provider 与工具调用全部完成后才返回；没有 SSE/streaming。
+- Host 以全局轮次互斥串行处理对话请求，避免同一时刻交错写入消息历史。
+- 如果客户端断开，请求 context 被取消，Agent 停止在下一个检查点。
 
 ## 错误响应
 

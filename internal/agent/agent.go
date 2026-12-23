@@ -1,0 +1,194 @@
+// Package agent implements mote's bounded tool-calling loop and tool registry.
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/qeggs-dev/mote/internal/llm"
+	"github.com/qeggs-dev/mote/internal/store"
+	"github.com/qeggs-dev/mote/internal/tool"
+)
+
+// Store is the subset of the session store the agent loop needs.
+type Store interface {
+	GetSession(ctx context.Context, id string) (store.Session, error)
+	AppendMessage(ctx context.Context, sessionID string, m llm.Message) (int64, error)
+	ListMessages(ctx context.Context, sessionID string) ([]llm.Message, error)
+}
+
+// Options configures an Agent.
+type Options struct {
+	Provider     llm.Provider
+	Store        Store
+	Tools        tool.Registry
+	SystemPrompt string
+	MaxSteps     int
+}
+
+// Result summarises one completed Send.
+type Result struct {
+	Content   string
+	Steps     int
+	ToolCalls int
+	Usage     llm.Usage
+}
+
+const defaultMaxSteps = 8
+
+// Agent runs a bounded provider/tool conversation loop over a session.
+type Agent struct {
+	provider     llm.Provider
+	store        Store
+	tools        tool.Registry
+	systemPrompt string
+	maxSteps     int
+}
+
+// New validates opts and returns an Agent. MaxSteps <= 0 defaults to 8.
+func New(opts Options) (*Agent, error) {
+	if opts.Provider == nil {
+		return nil, fmt.Errorf("agent: provider is required")
+	}
+	if opts.Store == nil {
+		return nil, fmt.Errorf("agent: store is required")
+	}
+	maxSteps := opts.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = defaultMaxSteps
+	}
+	return &Agent{
+		provider:     opts.Provider,
+		store:        opts.Store,
+		tools:        opts.Tools,
+		systemPrompt: opts.SystemPrompt,
+		maxSteps:     maxSteps,
+	}, nil
+}
+
+// Send appends userText to the session, then drives the provider/tool loop
+// until the model returns a message without tool calls or MaxSteps is hit.
+func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, error) {
+	var result Result
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return result, fmt.Errorf("agent: send: %w", err)
+	}
+	if _, err := a.store.AppendMessage(ctx, sessionID, llm.Message{Role: llm.RoleUser, Content: userText}); err != nil {
+		return result, fmt.Errorf("agent: append user message: %w", err)
+	}
+	history, err := a.store.ListMessages(ctx, sessionID)
+	if err != nil {
+		return result, fmt.Errorf("agent: list messages: %w", err)
+	}
+	history = append([]llm.Message(nil), history...)
+
+	var definitions []llm.ToolSpec
+	if a.tools != nil {
+		definitions = a.tools.Definitions()
+	}
+
+	for step := 0; step < a.maxSteps; step++ {
+		if err := ctx.Err(); err != nil {
+			return result, fmt.Errorf("agent: step %d: %w", step+1, err)
+		}
+
+		messages := make([]llm.Message, 0, len(history)+1)
+		if a.systemPrompt != "" {
+			messages = append(messages, llm.Message{Role: llm.RoleSystem, Content: a.systemPrompt})
+		}
+		messages = append(messages, history...)
+
+		req := llm.Request{Messages: messages}
+		if len(definitions) > 0 {
+			req.Tools = append([]llm.ToolSpec(nil), definitions...)
+		}
+
+		resp, err := a.provider.Chat(ctx, req)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return result, fmt.Errorf("agent: provider chat: %w", ctxErr)
+			}
+			return result, fmt.Errorf("agent: provider chat: %w", err)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return result, fmt.Errorf("agent: provider chat: %w", ctxErr)
+		}
+
+		result.Steps++
+		result.Usage.PromptTokens += resp.Usage.PromptTokens
+		result.Usage.CompletionTokens += resp.Usage.CompletionTokens
+		result.Usage.TotalTokens += resp.Usage.TotalTokens
+
+		assistant := resp.Message
+		assistant.Role = llm.RoleAssistant
+		assistant.ToolCalls = append([]llm.ToolCall(nil), assistant.ToolCalls...)
+		if _, err := a.store.AppendMessage(ctx, sessionID, assistant); err != nil {
+			return result, fmt.Errorf("agent: append assistant message: %w", err)
+		}
+		history = append(history, assistant)
+
+		if len(assistant.ToolCalls) == 0 {
+			result.Content = assistant.Content
+			return result, nil
+		}
+
+		for _, call := range assistant.ToolCalls {
+			if err := ctx.Err(); err != nil {
+				return result, fmt.Errorf("agent: tool %q: %w", call.Name, err)
+			}
+			result.ToolCalls++
+			content, err := a.executeTool(ctx, call)
+			if err != nil {
+				return result, fmt.Errorf("agent: tool %q: %w", call.Name, err)
+			}
+			toolMsg := llm.Message{
+				Role:       llm.RoleTool,
+				Content:    content,
+				ToolCallID: call.ID,
+				Name:       call.Name,
+			}
+			if _, err := a.store.AppendMessage(ctx, sessionID, toolMsg); err != nil {
+				return result, fmt.Errorf("agent: append tool message: %w", err)
+			}
+			history = append(history, toolMsg)
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return result, fmt.Errorf("agent: %w", err)
+	}
+	return result, fmt.Errorf("agent: exceeded maximum steps (%d)", a.maxSteps)
+}
+
+// executeTool runs one tool call. Invalid arguments and tool failures become
+// model-visible error text; only context cancellation is returned as an error.
+func (a *Agent) executeTool(ctx context.Context, call llm.ToolCall) (string, error) {
+	argsText := strings.TrimSpace(call.Arguments)
+	if argsText == "" {
+		argsText = "{}"
+	}
+	args := json.RawMessage(argsText)
+	var probe any
+	if err := json.Unmarshal(args, &probe); err != nil {
+		return fmt.Sprintf("error: invalid arguments JSON for tool %q: %v", call.Name, err), nil
+	}
+	if a.tools == nil {
+		return fmt.Sprintf("error: unknown tool %q", call.Name), nil
+	}
+	out, err := a.tools.Execute(ctx, call.Name, args)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		return "error: " + err.Error(), nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	return out, nil
+}

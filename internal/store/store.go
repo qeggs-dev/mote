@@ -25,7 +25,7 @@ const (
 	// ApplicationID is PRAGMA application_id for mote: the ASCII bytes "mote".
 	ApplicationID = 0x6d6f7465
 	// SchemaVersion is the newest schema this binary can open or migrate to.
-	SchemaVersion = 1
+	SchemaVersion = 2
 	// MinSchemaVersion is the oldest schema this binary can still migrate.
 	MinSchemaVersion = 1
 )
@@ -189,6 +189,9 @@ func (s *Store) initialize(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d", ApplicationID)); err != nil {
 		return classify(err, failure.DBCorrupt)
 	}
+	if err := applySchemaV2(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
 		return classify(err, failure.DBCorrupt)
 	}
@@ -199,8 +202,25 @@ func (s *Store) initialize(ctx context.Context) error {
 	return nil
 }
 
-// migrate applies schema migrations newer than from. This first release has
-// one schema, so the supported migration range is intentionally empty.
+// applySchemaV2 creates the schema objects introduced by schema version 2.
+// The caller owns the surrounding transaction.
+func applySchemaV2(ctx context.Context, tx *sql.Tx) error {
+	stmts := []string{
+		`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID`,
+		`CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL) WITHOUT ROWID`,
+		`CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT NOT NULL, tool_calls TEXT NOT NULL, tool_call_id TEXT NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL)`,
+		`CREATE INDEX idx_messages_session_seq ON messages(session_id, seq)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return classify(err, failure.DBCorrupt)
+		}
+	}
+	return nil
+}
+
+// migrate applies schema migrations newer than from, in order, each inside a
+// single transaction together with its metadata update.
 func (s *Store) migrate(ctx context.Context, from int) error {
 	if from == SchemaVersion {
 		s.schema = from
@@ -209,7 +229,43 @@ func (s *Store) migrate(ctx context.Context, from int) error {
 	if from > SchemaVersion {
 		return failure.New(failure.DBSchemaTooNew, "database schema %d is newer than this binary supports (%d)", from, SchemaVersion)
 	}
-	return failure.New(failure.DBSchemaTooOld, "database schema %d is older than the oldest migratable schema (%d)", from, MinSchemaVersion)
+	if from < MinSchemaVersion {
+		return failure.New(failure.DBSchemaTooOld, "database schema %d is older than the oldest migratable schema (%d)", from, MinSchemaVersion)
+	}
+	for v := from + 1; v <= SchemaVersion; v++ {
+		if err := s.migrateTo(ctx, v); err != nil {
+			return err
+		}
+	}
+	s.schema = SchemaVersion
+	return nil
+}
+
+// migrateTo upgrades the database to version v in one transaction.
+func (s *Store) migrateTo(ctx context.Context, v int) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return classify(err, failure.DBCorrupt)
+	}
+	defer func() { _ = tx.Rollback() }()
+	switch v {
+	case 2:
+		if err := applySchemaV2(ctx, tx); err != nil {
+			return err
+		}
+	default:
+		return failure.New(failure.DBSchemaTooNew, "no migration path to schema version %d", v)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE meta SET value = ? WHERE key = 'schema_version'`, fmt.Sprintf("%d", v)); err != nil {
+		return classify(err, failure.DBCorrupt)
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", v)); err != nil {
+		return classify(err, failure.DBCorrupt)
+	}
+	if err := tx.Commit(); err != nil {
+		return classify(err, failure.DBCorrupt)
+	}
+	return nil
 }
 
 // Inspect reads a database without creating or changing it. A missing or

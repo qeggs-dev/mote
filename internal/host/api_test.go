@@ -107,7 +107,7 @@ func TestProtectedEndpointsRequireTokenAndProtocol(t *testing.T) {
 		if got := w.Header().Get(wire.ProtocolHeader); got != version.Current.String() {
 			t.Fatalf("426 protocol header = %q", got)
 		}
-		w = request(t, h, method, path, testToken, "0.2.0")
+		w = request(t, h, method, path, testToken, "0.9.0")
 		if w.Code != 426 {
 			t.Fatalf("%s newer minor requirement: %d", path, w.Code)
 		}

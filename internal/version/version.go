@@ -10,7 +10,7 @@ import (
 // App is the human-readable application version. Override it at link time:
 //
 //	go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" ./cmd/mote
-var App = "0.1.0-dev"
+var App = "0.2.0-dev"
 
 // Protocol is the version of the language spoken over HTTP. It is deliberately
 // independent from App: a UI copy change must not change wire compatibility.
@@ -21,7 +21,7 @@ type Protocol struct {
 }
 
 // Current is the protocol version implemented by this build.
-var Current = Protocol{Major: 0, Minor: 1, Patch: 0}
+var Current = Protocol{Major: 0, Minor: 2, Patch: 0}
 
 // String renders the protocol as MAJOR.MINOR.PATCH.
 func (p Protocol) String() string {

@@ -103,7 +103,7 @@ func wantError(t *testing.T, res result, want failure.Code) {
 
 func TestVersionHelpAndUsageExitCodes(t *testing.T) {
 	res := runMote(t, t.TempDir(), "", "--version")
-	if res.code != 0 || !strings.Contains(res.stdout, "mote 0.1.0-dev") || !strings.Contains(res.stdout, "protocol 0.1.0") {
+	if res.code != 0 || !strings.Contains(res.stdout, "mote 0.2.0-dev") || !strings.Contains(res.stdout, "protocol 0.2.0") {
 		t.Fatalf("--version = %+v", res)
 	}
 	res = runMote(t, t.TempDir(), "", "--help")
@@ -119,11 +119,11 @@ func TestVersionHelpAndUsageExitCodes(t *testing.T) {
 
 func TestStarterCLIEndToEnd(t *testing.T) {
 	dir := t.TempDir()
-	res := runMote(t, dir, "/status\n/version\nexit\n")
+	res := runMote(t, dir, "/status\n/version\n/quit\n")
 	if res.code != 0 {
 		t.Fatalf("mote exit=%d\nstdout=%s\nstderr=%s", res.code, res.stdout, res.stderr)
 	}
-	for _, want := range []string{"connected to host", "status: ok", "schema version: 1", "host version:", "protocol: 0.1.0"} {
+	for _, want := range []string{"connected to host", "status: ok", "schema version: 2", "host version:", "protocol: 0.2.0"} {
 		if !strings.Contains(res.stdout, want) {
 			t.Errorf("CLI output missing %q:\n%s", want, res.stdout)
 		}
@@ -266,13 +266,13 @@ func TestSecondStarterOnLockedDatabaseFailsFast(t *testing.T) {
 		}
 	}
 
-	second := runMote(t, dir, "exit\n")
+	second := runMote(t, dir, "/quit\n")
 	if second.stdout != "" {
 		t.Fatalf("second starter must stop in preflight; stdout=%q", second.stdout)
 	}
 	wantError(t, second, failure.DBLocked)
 
-	_, _ = stdin.Write([]byte("exit\n"))
+	_, _ = stdin.Write([]byte("/quit\n"))
 	_ = stdin.Close()
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- first.Wait() }()
@@ -344,11 +344,11 @@ func TestSameCWDTwoDatabasesRunConcurrently(t *testing.T) {
 		}
 	}
 connected:
-	second := runMote(t, dir, "exit\n", "--db", "b.db")
+	second := runMote(t, dir, "/quit\n", "--db", "b.db")
 	if second.code != 0 || !strings.Contains(second.stdout, "connected to host") {
 		t.Fatalf("second database in same cwd failed: code=%d stdout=%q stderr=%q", second.code, second.stdout, second.stderr)
 	}
-	_, _ = stdin.Write([]byte("exit\n"))
+	_, _ = stdin.Write([]byte("/quit\n"))
 	_ = stdin.Close()
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- first.Wait() }()

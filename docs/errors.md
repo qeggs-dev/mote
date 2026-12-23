@@ -5,7 +5,7 @@
 进程失败时向 stderr 写一行 JSON；HTTP 错误响应体使用同一形状：
 
 ```json
-{"error":{"code":"DB_SCHEMA_TOO_NEW","message":"database schema 999 is newer than this binary supports (1)"}}
+{"error":{"code":"DB_SCHEMA_TOO_NEW","message":"database schema 999 is newer than this binary supports (2)"}}
 ```
 
 `code` 是稳定契约，上游应按它分支；`message` 仅用于人读和排障，可能调整。任意未知错误统一归入 `INTERNAL`。
@@ -22,9 +22,10 @@
 
 | 错误码 | 触发场景 |
 |---|---|
-| `USAGE` | 未知参数、多余位置参数、非法角色 |
-| `INTERNAL` | 未归类的内部错误、非法 Host 响应 |
+| `USAGE` | 未知参数、多余位置参数、非法角色、非法 CLI 子命令 |
+| `INTERNAL` | 未归类的内部错误、非法 Host 响应、Provider 或 Agent 运行失败 |
 | `ENV_MISSING` | 缺少 `MOTE_HOST_TOKEN` / `MOTE_HOST_URL` 等必需环境 |
+| `CONFIG_REQUIRED` | 尚未配置 LLM `base_url` / `model` 就发送对话（HTTP 400） |
 | `DB_PATH_INVALID` | 路径为空、是目录或无法解析 |
 | `DB_PARENT_MISSING` | 数据库父目录不存在或不是目录 |
 | `DB_PERMISSION` | 无权限读取/创建/打开数据库 |
@@ -45,18 +46,18 @@
 | `HOST_SHUTDOWN_FAILED` | 请求 Host 关停失败或未在超时内退出 |
 | `HOST_UNREACHABLE` | HTTP 客户端无法连接 Host |
 | `UNAUTHORIZED` | Bearer 令牌缺失或错误（HTTP 401） |
-| `BAD_REQUEST` | 保留的传输级普通坏请求 |
-| `NOT_FOUND` | 未知 HTTP 路径 |
+| `BAD_REQUEST` | 非法 JSON、缺少必填字段、空消息、无效 LLM base URL（HTTP 400） |
+| `NOT_FOUND` | 未知 HTTP 路径或 session |
 | `METHOD_NOT_ALLOWED` | HTTP 方法不支持（带 `Allow` 头） |
 
 ## HTTP 状态映射
 
-- 400：`X-Mote-Protocol` 缺失或格式非法。
+- 400：`BAD_REQUEST`（非法 JSON/空文本/配置无效）、`CONFIG_REQUIRED`（未配置模型）、缺失/非法 `X-Mote-Protocol`。
 - 401：Bearer 令牌缺失/错误。
-- 404：未知路径。
+- 404：未知路径、session 不存在。
 - 405：方法不支持。
 - 426：协议三元组合法但不兼容；响应头 `X-Mote-Protocol` 为 Host 当前协议。
-- 其余 Host 内部错误以 5xx 加同一 JSON 信封返回（当前基础版本未使用）。
+- 500：`INTERNAL`，例如 Provider 网络错误、Agent 超步数。
 
 ## 快速失败的语义
 
