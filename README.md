@@ -12,7 +12,7 @@ mote 用 Go 编写：同一个二进制按 `--role` 参数加载 Starter、Host�
 - **Agent 核心**：OpenAI 兼容 `/chat/completions` Provider、受限的工具调用循环、会话与消息持久化；配置（base URL、模型、API Key）存储在 SQLite 中。
 - **文件工具**：`list_dir`、`read_file`、`write_file`、`edit_file`，限定在 Host 的工作目录内，原子写回。
 - CLI Client：启动时摘要模型配置状态；`/config`、`/sessions`、`/new`、`/use`、`/history`、普通文本对话；每轮展示工具调用与结果摘要。
-- WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史、工具调用/结果展示）、LLM 配置表单；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。
+- WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史、工具调用/结果展示）、LLM 配置表单；亮白/暗色主题沿用 DSH 的语义配色、细边框与系统字体栈；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。
 - MCP stdio 客户端库（JSON-RPC 2.0、initialize、tools/list、tools/call）已实现；尚未接入 Host。
 - 纯 Go 依赖（含 SQLite），`CGO_ENABLED=0` 可静态构建。
 

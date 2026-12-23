@@ -235,6 +235,9 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 	if edge := os.Getenv("MOTE_EDGE_PATH"); edge != "" {
 		profile := filepath.Join(t.TempDir(), "edge-profile")
 		baseFlags := []string{"--headless=new", "--disable-gpu", "--no-sandbox", "--no-first-run", "--user-data-dir=" + profile, "--virtual-time-budget=6000"}
+		if os.Getenv("MOTE_EDGE_FORCE_DARK") == "1" {
+			baseFlags = append(baseFlags, "--force-dark-mode")
+		}
 		browserCtx, cancelBrowser := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancelBrowser()
 		dumpArgs := append(append([]string{}, baseFlags...), "--dump-dom", webURL)

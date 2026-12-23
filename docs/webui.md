@@ -17,7 +17,13 @@ mote web: http://127.0.0.1:<port>/?key=<browser-key>
 - 主区：按时间显示 user / assistant / tool 消息，assistant 的 `tool_calls` 展示工具名与参数摘要（可展开），tool 结果折叠显示、截断过大内容。
 - 输入区：多行 textarea，`Enter` 发送、`Shift+Enter` 换行；`Esc` 关闭配置面板，或在输入框聚焦时清空草稿；输入框随内容自动长高（上限 200px 后内部滚动）。
 - 配置面板：`base_url`、`model`、`api_key` 表单。API key 输入框始终为空（placeholder 提示已设置/未设置）；留空保存表示保留旧 key。配置响应只包含 `api_key_set`，不包含 key 明文。
-- 亮/暗色跟随 `prefers-color-scheme`，窄屏可用，无外部 CDN/字体/图片。
+- 主题：亮白与暗色两套，跟随 `prefers-color-scheme`；配色、细描边、圆角与系统字体栈对齐 DSH 的亮/暗视觉（见下节）。窄屏可用，无外部 CDN/字体/图片。
+
+## 主题（对齐 DSH 视觉）
+
+WebUI 的亮色主题以**亮白画布**为底（`#ffffff`），侧栏与低层 chrome 用 DSH 的冷灰白 `#f9fafb`，主文字 `#0f1115`、次级文字 `#61666b`、弱化 `#81858c`；细边框是低透明度黑色，聚焦环、发送按钮、链接式强调和用户气泡用 DSH 的蓝色（`#4176e6` / 柔和底 `#edf3fe` / `#e4edfd`）。暗色主题用 DSH 的 `#151517` 画布、`#1b1b1c` 侧栏、`#232324` 卡片，文字 `#f9fafb` / `#cfd3d6` / `#adb2b8`，强调蓝切到 `#7aaaff`。成功/错误色、圆角（8/10/12/16/20px）与 `-apple-system` + Segoe UI + PingFang/微软雅黑系统字体栈同样取自 DSH 的语义 token。
+
+聊天区是白色/近黑画布，assistant 回答不再套气泡；用户消息是浅蓝/深蓝的右对齐圆角气泡，工具调用与结果用低调的边框卡片。输入区是居中 DSH 风格圆角 composer，聚焦时显示蓝色细环；正文、代码/工具 pre 与 markdown 式排版使用同一套字号与字重层级。`theme_test.go` 的 `TestThemeUsesDSHPalette` 固定亮/暗两组关键 token 值，并防止退回暖米色旧配色。
 
 页面脚本使用 `textContent`/DOM API 渲染模型与用户文本，不把消息当 HTML 插入；测试覆盖含 `<img onerror=...>` 的消息不进入 DOM 元素。
 
@@ -43,6 +49,6 @@ mote web: http://127.0.0.1:<port>/?key=<browser-key>
 
 ## 测试
 
-`go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图。2026-12-24 已在本机 Edge headless 下通过（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动回归。
+`go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图；设置 `MOTE_EDGE_FORCE_DARK=1` 会加 `--force-dark-mode` 验证暗色主题。2026-12-24 亮色与暗色都在本机 Edge headless 下通过了 DOM 冒烟并截图检查（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动差异回归。
 
 `internal/e2e.TestWebUIBrowserAPIDrivesRealHostAndEditsFile` 用真实编译的 `mote` Host 进程 + 回环 WebUI 运行 + `httptest` 假 OpenAI 服务验证：cookie 登录 → 配置 → 创建会话 → 发消息 → Agent 调用 `edit_file` 改写工作目录文件 → 历史持久化。
