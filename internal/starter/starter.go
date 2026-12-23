@@ -1,0 +1,408 @@
+// Package starter is mote's launcher shell: it preflights the database, owns
+// the temporary token and launches Host and the selected Clients.
+package starter
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/qeggs-dev/mote/internal/apiclient"
+	"github.com/qeggs-dev/mote/internal/auth"
+	"github.com/qeggs-dev/mote/internal/childenv"
+	"github.com/qeggs-dev/mote/internal/failure"
+	"github.com/qeggs-dev/mote/internal/preflight"
+	"github.com/qeggs-dev/mote/internal/version"
+	"github.com/qeggs-dev/mote/internal/wire"
+)
+
+// Client is a built-in Client module that Starter can launch.
+type Client string
+
+const (
+	ClientCLI Client = "cli"
+	ClientWeb Client = "web"
+)
+
+// ParseClients parses the --client value: "cli", "web", "cli,web" or "none".
+func ParseClients(raw string) ([]Client, error) {
+	raw = strings.TrimSpace(strings.ToLower(raw))
+	if raw == "" || raw == "none" {
+		return nil, nil
+	}
+	var out []Client
+	seen := map[Client]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		c := Client(name)
+		switch c {
+		case ClientCLI, ClientWeb:
+			if !seen[c] {
+				seen[c] = true
+				out = append(out, c)
+			}
+		default:
+			return nil, failure.New(failure.ClientUnknown, "unknown client %q (want cli, web, cli,web or none)", name)
+		}
+	}
+	return out, nil
+}
+
+// Options configures a Starter run.
+type Options struct {
+	DBPath          string
+	Clients         []Client
+	Executable      string
+	Stdin           io.Reader
+	Stdout          io.Writer
+	Stderr          io.Writer
+	Env             []string
+	StartupTimeout  time.Duration
+	ShutdownTimeout time.Duration
+}
+
+func (o *Options) withDefaults() error {
+	if o.Executable == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return failure.Wrap(failure.HostStartFailed, err, "locate current executable")
+		}
+		o.Executable = exe
+	}
+	if o.Stdin == nil {
+		o.Stdin = os.Stdin
+	}
+	if o.Stdout == nil {
+		o.Stdout = os.Stdout
+	}
+	if o.Stderr == nil {
+		o.Stderr = os.Stderr
+	}
+	if o.Env == nil {
+		o.Env = os.Environ()
+	}
+	if o.StartupTimeout <= 0 {
+		o.StartupTimeout = 10 * time.Second
+	}
+	if o.ShutdownTimeout <= 0 {
+		o.ShutdownTimeout = 5 * time.Second
+	}
+	return nil
+}
+
+type readyResult struct {
+	msg wire.ReadyMessage
+	err error
+}
+
+type hostProcess struct {
+	cmd     *exec.Cmd
+	url     string
+	stderr  *switchWriter
+	done    chan error
+	exited  bool
+	exitErr error
+}
+
+type clientProcess struct {
+	kind Client
+	cmd  *exec.Cmd
+}
+
+type clientResult struct {
+	proc *clientProcess
+	err  error
+}
+
+// Run preflights the database, starts an exclusively owning Host, hands the
+// temporary token and loopback URL to each selected Client through the child
+// environment, and supervises the process group until cleanup is complete.
+func Run(ctx context.Context, opts Options) error {
+	if err := opts.withDefaults(); err != nil {
+		return err
+	}
+	report, err := preflight.Inspect(opts.DBPath)
+	if err != nil {
+		return err
+	}
+	token, err := auth.GenerateToken()
+	if err != nil {
+		return failure.Wrap(failure.Internal, err, "create host instance token")
+	}
+
+	hp, err := startHost(ctx, opts, report.Path, token)
+	if err != nil {
+		return err
+	}
+
+	clientEnv := childenv.Sanitized(opts.Env, map[string]string{
+		"MOTE_HOST_URL":   hp.url,
+		"MOTE_HOST_TOKEN": token,
+	})
+	procs := make([]*clientProcess, 0, len(opts.Clients))
+	events := make(chan clientResult, len(opts.Clients))
+	for _, kind := range opts.Clients {
+		cp, err := startClient(opts, kind, clientEnv)
+		if err != nil {
+			killClients(procs)
+			drainEvents(events, len(procs), 3*time.Second)
+			_ = shutdownHost(hp, token, opts.ShutdownTimeout)
+			return err
+		}
+		procs = append(procs, cp)
+		go func(cp *clientProcess) { events <- clientResult{proc: cp, err: cp.cmd.Wait()} }(cp)
+	}
+
+	if len(procs) == 0 {
+		select {
+		case <-ctx.Done():
+			return shutdownHost(hp, token, opts.ShutdownTimeout)
+		case waitErr := <-hp.done:
+			hp.exited = true
+			hp.exitErr = waitErr
+			if waitErr != nil {
+				return failure.Wrap(failure.HostExited, waitErr, "host exited unexpectedly")
+			}
+			return failure.New(failure.HostExited, "host exited unexpectedly")
+		}
+	}
+
+	remaining := len(procs)
+	var firstClientErr error
+	for remaining > 0 {
+		select {
+		case <-ctx.Done():
+			killClients(procs)
+			drainEvents(events, remaining, 3*time.Second)
+			_ = shutdownHost(hp, token, opts.ShutdownTimeout)
+			return nil
+		case waitErr := <-hp.done:
+			hp.exited = true
+			hp.exitErr = waitErr
+			killClients(procs)
+			drainEvents(events, remaining, 3*time.Second)
+			if waitErr != nil {
+				return failure.Wrap(failure.HostExited, waitErr, "host exited before clients finished")
+			}
+			return failure.New(failure.HostExited, "host exited before clients finished")
+		case res := <-events:
+			remaining--
+			if res.err != nil && firstClientErr == nil {
+				firstClientErr = clientFailure(res.proc.kind, res.err)
+				killClients(procs)
+			}
+		}
+	}
+	if firstClientErr != nil {
+		_ = shutdownHost(hp, token, opts.ShutdownTimeout)
+		return firstClientErr
+	}
+	return shutdownHost(hp, token, opts.ShutdownTimeout)
+}
+
+func clientFailure(kind Client, err error) error {
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		return failure.New(failure.ClientFailed, "%s client exited with code %d", kind, exitErr.ExitCode())
+	}
+	return failure.Wrap(failure.ClientFailed, err, "%s client failed", kind)
+}
+
+func startHost(ctx context.Context, opts Options, dbPath, token string) (*hostProcess, error) {
+	cmd := exec.Command(opts.Executable, "--role", "host", "--db", dbPath)
+	cmd.Env = childenv.Sanitized(opts.Env, map[string]string{"MOTE_HOST_TOKEN": token})
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, failure.Wrap(failure.HostStartFailed, err, "capture host stdout")
+	}
+	sw := newSwitchWriter(64 * 1024)
+	cmd.Stderr = sw
+	if err := cmd.Start(); err != nil {
+		return nil, failure.Wrap(failure.HostStartFailed, err, "start host process")
+	}
+
+	readyCh := make(chan readyResult, 1)
+	go func() {
+		br := bufio.NewReader(stdout)
+		line, readErr := br.ReadBytes('\n')
+		if readErr != nil {
+			readyCh <- readyResult{err: readErr}
+			return
+		}
+		var msg wire.ReadyMessage
+		if err := json.Unmarshal(bytes.TrimSpace(line), &msg); err != nil {
+			readyCh <- readyResult{err: fmt.Errorf("decode ready line %q: %w", strings.TrimSpace(string(line)), err)}
+			return
+		}
+		readyCh <- readyResult{msg: msg}
+		_, _ = io.Copy(io.Discard, br)
+	}()
+
+	timer := time.NewTimer(opts.StartupTimeout)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, failure.New(failure.HostTimeout, "host did not report ready within %s", opts.StartupTimeout)
+	case rr := <-readyCh:
+		if rr.err != nil {
+			waitErr := cmd.Wait()
+			if parsed, ok := failure.ParseJSON(sw.Captured()); ok {
+				return nil, parsed
+			}
+			captured := strings.TrimSpace(string(sw.Captured()))
+			if len(captured) > 500 {
+				captured = captured[:500]
+			}
+			if captured != "" {
+				return nil, failure.New(failure.HostStartFailed, "host exited before ready: %v (%v): %s", rr.err, waitErr, captured)
+			}
+			return nil, failure.New(failure.HostStartFailed, "host exited before ready: %v (%v)", rr.err, waitErr)
+		}
+		if rr.msg.Type != "ready" || rr.msg.URL == "" {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return nil, failure.New(failure.HostStartFailed, "invalid ready message from host")
+		}
+		if err := validateLoopbackURL(rr.msg.URL); err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return nil, err
+		}
+		hp := &hostProcess{cmd: cmd, url: rr.msg.URL, stderr: sw, done: make(chan error, 1)}
+		go func() { hp.done <- cmd.Wait() }()
+		vctx, cancel := context.WithTimeout(ctx, opts.StartupTimeout)
+		ver, verr := apiclient.New(rr.msg.URL, token).Version(vctx)
+		cancel()
+		if verr != nil {
+			_ = hp.cmd.Process.Kill()
+			<-hp.done
+			return nil, failure.Wrap(failure.HostStartFailed, verr, "host did not answer /version")
+		}
+		if verr := version.Compatible(ver.Protocol, version.Current); verr != nil {
+			_ = hp.cmd.Process.Kill()
+			<-hp.done
+			return nil, failure.New(failure.ProtocolIncompatible, "%v", verr)
+		}
+		sw.PassTo(opts.Stderr)
+		return hp, nil
+	}
+}
+
+func validateLoopbackURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.Host == "" {
+		return failure.New(failure.HostStartFailed, "host reported invalid URL %q", raw)
+	}
+	host := u.Hostname()
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return failure.New(failure.HostStartFailed, "host reported non-loopback URL %q", raw)
+	}
+	if u.Port() == "" {
+		return failure.New(failure.HostStartFailed, "host reported URL without a port: %q", raw)
+	}
+	return nil
+}
+
+func startClient(opts Options, kind Client, env []string) (*clientProcess, error) {
+	role := ""
+	switch kind {
+	case ClientCLI:
+		role = "client-cli"
+	case ClientWeb:
+		role = "client-web"
+	default:
+		return nil, failure.New(failure.ClientUnknown, "unknown client %q", kind)
+	}
+	cmd := exec.Command(opts.Executable, "--role", role)
+	cmd.Env = env
+	cmd.Stdout = opts.Stdout
+	cmd.Stderr = opts.Stderr
+	if kind == ClientCLI {
+		cmd.Stdin = opts.Stdin
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, failure.Wrap(failure.ClientNotFound, err, "start %s client", kind)
+	}
+	return &clientProcess{kind: kind, cmd: cmd}, nil
+}
+
+func killClients(procs []*clientProcess) {
+	for _, p := range procs {
+		if p.cmd.Process != nil {
+			_ = p.cmd.Process.Kill()
+		}
+	}
+}
+
+func drainEvents(events chan clientResult, expected int, timeout time.Duration) {
+	if expected <= 0 {
+		return
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for i := 0; i < expected; i++ {
+		select {
+		case <-events:
+		case <-deadline.C:
+			return
+		}
+	}
+}
+
+func shutdownHost(hp *hostProcess, token string, timeout time.Duration) error {
+	if hp.exited {
+		if hp.exitErr != nil {
+			return failure.Wrap(failure.HostExited, hp.exitErr, "host exited with error")
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	requestErr := apiclient.New(hp.url, token).Shutdown(ctx)
+	cancel()
+	if requestErr != nil {
+		select {
+		case waitErr := <-hp.done:
+			hp.exited = true
+			hp.exitErr = waitErr
+			if waitErr == nil {
+				return nil
+			}
+			return failure.Wrap(failure.HostExited, waitErr, "host exited with error")
+		default:
+		}
+		_ = hp.cmd.Process.Kill()
+		<-hp.done
+		hp.exited = true
+		return failure.Wrap(failure.HostShutdownFailed, requestErr, "request host shutdown")
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case waitErr := <-hp.done:
+		hp.exited = true
+		hp.exitErr = waitErr
+		if waitErr != nil {
+			return failure.Wrap(failure.HostExited, waitErr, "host exited with error")
+		}
+		return nil
+	case <-timer.C:
+		_ = hp.cmd.Process.Kill()
+		<-hp.done
+		hp.exited = true
+		return failure.New(failure.HostShutdownFailed, "host did not exit within %s", timeout)
+	}
+}

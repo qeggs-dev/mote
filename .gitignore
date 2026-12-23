@@ -1,0 +1,10 @@
+/mote
+/mote.exe
+/.tmp/
+/dist/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.test
+coverage.out
