@@ -34,13 +34,21 @@ Flags:
   --db PATH       SQLite database file (default "mote.db", relative to cwd)
   --client LIST   Clients to start: cli, web, cli,web, or none (default "cli")
   --role ROLE     Module to load: starter (default), host, client-cli, client-web
-  --cli-vim BOOL  conversational prompt with normal/insert modal editing on TTYs
-                  (default true); --cli-vim=false keeps the classic line mode.
-                  Pipes and tests always use line mode.
+  --cli-mode MODE  CLI interface: tui (default full-screen conversational prompt
+                   on TTYs) or ansi (old-terminal compatibility: classic
+                   line-oriented mode, no ANSI Escape, no Markdown styling;
+                   works on TTYs and pipes). Takes precedence over MOTE_CLI_MODE.
+  --cli-vim BOOL  legacy alias: --cli-vim=false is equivalent to --cli-mode=ansi
+                   (default true). Conflicting explicit --cli-mode/--cli-vim
+                   values are rejected as a usage error.
   --version       Print application and protocol versions
   -h, --help      Show this help
 
-Interactive prompt (TTY, default):
+  Environment: MOTE_CLI_MODE=tui|ansi (and legacy MOTE_CLI_VIM=0 for ansi) is
+  read when --cli-mode is not given; starter passes its resolved mode to the CLI
+  child. Flags win over the environment; MOTE_CLI_MODE wins over MOTE_CLI_VIM.
+
+Interactive prompt (TTY, default tui):
   Type and press Enter to send. A line starting with / runs a slash command
   instead (/help lists commands; Tab completes, Tab again cycles matches).
   Shift+Enter / Ctrl+J / \ then Enter   insert a newline (Shift+Enter works
@@ -61,6 +69,12 @@ Interactive prompt (TTY, default):
   Tool calls fold to "→ [N] tool · description"; :expand N shows full args/result.
   Full keymap and details: docs/cli.md
 
+ANSI mode (--cli-mode=ansi / --cli-vim=false / MOTE_CLI_MODE=ansi):
+  For old terminals and plain-text model output. Always uses the classic line loop
+  (a mote> prompt when stdin is a TTY), even on interactive terminals: no
+  full-screen UI, raw mode, alternate screen, cursor control, spinner, bracketed
+  paste, colours or Markdown SGR. Model text is printed verbatim.
+
 Starter preflights the database, generates a temporary Host token, starts Host
 and passes its loopback URL and token to Clients through environment variables.
 `
@@ -75,6 +89,71 @@ func cliVimFromEnv(raw string) bool {
 	}
 	return true
 }
+
+const (
+	cliModeTUI  = clientcli.CLIModeTUI
+	cliModeANSI = clientcli.CLIModeANSI
+)
+
+// normalizeCLIMode validates a mode spelling. Accepted values are case-insensitive
+// and whitespace-trimmed; anything else is rejected.
+func normalizeCLIMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case cliModeTUI:
+		return cliModeTUI, true
+	case cliModeANSI:
+		return cliModeANSI, true
+	default:
+		return "", false
+	}
+}
+
+// resolveCLIMode applies the CLI mode rules shared by the starter and the
+// direct client-cli role:
+//   - explicit flags win over environment values;
+//   - explicit --cli-mode and --cli-vim must agree when both are given;
+//   - without flags, MOTE_CLI_MODE wins over the legacy MOTE_CLI_VIM alias;
+//   - the default is tui (existing behavior).
+//
+// Both the starter and the direct client-cli role use the same rule. The starter
+// passes its resolved mode to the CLI child explicitly; the child receives it
+// through MOTE_CLI_MODE (and the legacy MOTE_CLI_VIM value).
+func resolveCLIMode(flagMode string, modeSet bool, flagVim bool, vimSet bool, envMode, envVim string) (string, error) {
+	m, ok := normalizeCLIMode(flagMode)
+	if !ok {
+		return "", failure.New(failure.Usage, "invalid --cli-mode %q (want tui or ansi)", flagMode)
+	}
+	legacyMode := cliModeTUI
+	if !flagVim {
+		legacyMode = cliModeANSI
+	}
+	if modeSet && vimSet && m != legacyMode {
+		return "", failure.New(failure.Usage, "conflicting CLI mode flags: --cli-mode=%s conflicts with --cli-vim=%t; use matching values (--cli-mode=ansi with --cli-vim=false, or --cli-mode=tui with --cli-vim=true)", m, flagVim)
+	}
+	if modeSet {
+		return m, nil
+	}
+	if vimSet {
+		return legacyMode, nil
+	}
+	if s := strings.TrimSpace(envMode); s != "" {
+		if em, ok := normalizeCLIMode(s); ok {
+			return em, nil
+		}
+		return "", failure.New(failure.Usage, "invalid MOTE_CLI_MODE %q (want tui or ansi)", envMode)
+	}
+	if s := strings.TrimSpace(envVim); s != "" {
+		if cliVimFromEnv(s) {
+			return cliModeTUI, nil
+		}
+		return cliModeANSI, nil
+	}
+	return cliModeTUI, nil
+}
+
+// runClientCLI is a test seam for checking the options app hands to the CLI
+// client without starting a Host round-trip.
+var runClientCLI = clientcli.Run
 
 func defaultStreams(s Streams) Streams {
 	if s.Stdin == nil {
@@ -99,6 +178,7 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 	clientList := fs.String("client", "cli", "clients to launch")
 	showVersion := fs.Bool("version", false, "print version")
 	cliVim := fs.Bool("cli-vim", true, "interactive conversational prompt with normal/insert modal editing (false = classic line mode)")
+	cliMode := fs.String("cli-mode", cliModeTUI, "CLI interface: tui (full-screen prompt) or ansi (classic line mode, no ANSI escapes)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(streams.Stdout, usageText)
@@ -109,6 +189,18 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 	if fs.NArg() != 0 {
 		return failure.New(failure.Usage, "unexpected argument %q", fs.Arg(0))
 	}
+	if _, ok := normalizeCLIMode(*cliMode); !ok {
+		return failure.New(failure.Usage, "invalid --cli-mode %q (want tui or ansi)", *cliMode)
+	}
+	cliModeSet, cliVimSet := false, false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "cli-mode":
+			cliModeSet = true
+		case "cli-vim":
+			cliVimSet = true
+		}
+	})
 	if *showVersion {
 		fmt.Fprintf(streams.Stdout, "mote %s\nprotocol %s\n", version.App, version.Current)
 		return nil
@@ -120,6 +212,10 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 		if err != nil {
 			return err
 		}
+		mode, err := resolveCLIMode(*cliMode, cliModeSet, *cliVim, cliVimSet, os.Getenv("MOTE_CLI_MODE"), os.Getenv("MOTE_CLI_VIM"))
+		if err != nil {
+			return err
+		}
 		return starter.Run(ctx, starter.Options{
 			DBPath:        *dbPath,
 			Clients:       clients,
@@ -127,7 +223,8 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 			Stdout:        streams.Stdout,
 			Stderr:        streams.Stderr,
 			Env:           os.Environ(),
-			DisableCLIVim: !*cliVim,
+			CLIMode:       mode,
+			DisableCLIVim: mode == cliModeANSI,
 		})
 	case "host":
 		return host.Run(ctx, host.Options{
@@ -137,13 +234,18 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 			Stderr: streams.Stderr,
 		})
 	case "client-cli":
-		return clientcli.Run(ctx, clientcli.Options{
+		mode, err := resolveCLIMode(*cliMode, cliModeSet, *cliVim, cliVimSet, os.Getenv("MOTE_CLI_MODE"), os.Getenv("MOTE_CLI_VIM"))
+		if err != nil {
+			return err
+		}
+		return runClientCLI(ctx, clientcli.Options{
 			HostURL: os.Getenv("MOTE_HOST_URL"),
 			Token:   os.Getenv("MOTE_HOST_TOKEN"),
 			In:      streams.Stdin,
 			Out:     streams.Stdout,
 			Err:     streams.Stderr,
-			Classic: !*cliVim || !cliVimFromEnv(os.Getenv("MOTE_CLI_VIM")),
+			Classic: mode == cliModeANSI,
+			Mode:    mode,
 		})
 	case "client-web":
 		return clientweb.Run(ctx, clientweb.Options{

@@ -21,9 +21,13 @@ WebUI 的「设置」弹窗或 Host API 可以设置一个可选的 Host 密码�
 | `protocol` | `openai`（OpenAI 兼容 Chat Completions，默认）/`anthropic`（Messages）/`gemini`（Google Gemini generateContent） |
 | `reasoning_effort` | `""`（默认，不发送）/`low`/`medium`/`high`。OpenAI 兼容：`reasoning_effort`；Anthropic：启用 thinking budget；Gemini：`thinkingConfig.thinkingBudget`（详见各 provider） |
 | `system_prompt` | 自定义初始系统提示词；空=内置默认。非空会替换角色/工作区描述，但 Host 追加「每次工具调用必须带 description」的规则，避免破坏工具契约。最多 20000 字符 |
+| `context_limit_tokens` | 当前模型的上下文预算；默认 128000，范围 1..4,000,000；按模型保存（`llm.model_context_profiles`） |
+| `compact_after_tokens` | 当前模型自动压缩阈值；默认上限 75%（96000），`0` 表示自动 75%，必须 `<= context_limit_tokens` |
+| `keep_recent_messages` | 压缩后保留的安全 tail 条数；默认 100，范围 0..1000 |
+| `send_reasoning` | 是否回传此前 assistant reasoning（默认 false；Provider 协议限制见 [llm.md](llm.md)） |
 | `password_set` | 只读布尔：当前 Host 进程是否持有一个已设的密码 |
 
-`PUT` 的 `reasoning_effort` / `system_prompt` 是可选 JSON 字段：省略或 null 保持原值；显式 `""` 清除。`protocol` 省略/空保持原值。所有校验通过后才写入。
+`PUT` 的 `reasoning_effort` / `system_prompt` 是可选 JSON 字段：省略或 null 保持原值；显式 `""` 清除。`protocol` 省略/空保持原值。三项 context 数字与 `send_reasoning` 是每模型独立的可选字段：省略或 null 保留该模型原值；同时改 model 时新值写到新模型名下；不发送这些字段的旧客户端不会清掉它们。所有校验通过后才写入。
 
 ## 相关 API（新增）
 

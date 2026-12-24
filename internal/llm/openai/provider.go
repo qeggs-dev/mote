@@ -46,11 +46,12 @@ func New(cfg Config) *Provider {
 }
 
 type wireMessage struct {
-	Role       string         `json:"role"`
-	Content    string         `json:"content"`
-	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string         `json:"tool_call_id,omitempty"`
-	Name       string         `json:"name,omitempty"`
+	Role             string         `json:"role"`
+	Content          string         `json:"content"`
+	ReasoningContent string         `json:"reasoning_content,omitempty"`
+	ToolCalls        []wireToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string         `json:"tool_call_id,omitempty"`
+	Name             string         `json:"name,omitempty"`
 }
 
 type wireToolCall struct {
@@ -161,6 +162,9 @@ func (p *Provider) Chat(ctx context.Context, req llm.Request) (llm.Response, err
 			Content:    m.Content,
 			ToolCallID: m.ToolCallID,
 			Name:       m.Name,
+		}
+		if req.SendReasoning && m.Role == llm.RoleAssistant && m.Reasoning != "" {
+			wm.ReasoningContent = m.Reasoning
 		}
 		if len(m.ToolCalls) > 0 {
 			wm.ToolCalls = make([]wireToolCall, 0, len(m.ToolCalls))

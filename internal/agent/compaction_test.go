@@ -19,6 +19,16 @@ func isSummaryRequest(req llm.Request) bool {
 	return strings.Contains(req.Messages[0].Content, "continuation brief")
 }
 
+func isAckRequest(req llm.Request) bool {
+	if len(req.Tools) != 0 || len(req.Messages) == 0 {
+		return false
+	}
+	last := req.Messages[len(req.Messages)-1]
+	return last.Role == llm.RoleUser && strings.Contains(last.Content, "Got It") && strings.Contains(last.Content, "compacted")
+}
+
+func keepRecentPtr(n int) *int { return &n }
+
 func compactionEntries(t *testing.T, st *fakeStore) []sessionlog.SystemMessageData {
 	t.Helper()
 	var out []sessionlog.SystemMessageData
@@ -54,6 +64,9 @@ func TestSendCompactsAtThresholdContinuesAndPersistsBoundary(t *testing.T) {
 		if isSummaryRequest(req) {
 			return textResp(summaryText, llm.Usage{PromptTokens: 70, CompletionTokens: 20, TotalTokens: 90}), nil
 		}
+		if isAckRequest(req) {
+			return textResp("Got It", llm.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20}), nil
+		}
 		if call == 0 {
 			return llm.Response{
 				Message: llm.Message{
@@ -70,7 +83,7 @@ func TestSendCompactsAtThresholdContinuesAndPersistsBoundary(t *testing.T) {
 	}}
 	a, err := agent.New(agent.Options{
 		Provider: p, Store: st, Tools: agent.NewRegistry(echo), SystemPrompt: systemPrompt,
-		ContextLimitTokens: 2000, CompactAfterTokens: 80,
+		ContextLimitTokens: 2000, CompactAfterTokens: 80, KeepRecentMessages: keepRecentPtr(0),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -82,11 +95,11 @@ func TestSendCompactsAtThresholdContinuesAndPersistsBoundary(t *testing.T) {
 	if res.Content != "ALL DONE" || res.Steps != 2 || res.ToolCalls != 1 || res.Compactions != 1 {
 		t.Fatalf("result = %+v, want final content, 2 main steps, 1 tool, 1 compaction", res)
 	}
-	if want := (llm.Usage{PromptTokens: 200, CompletionTokens: 35, TotalTokens: 235}); res.Usage != want {
-		t.Fatalf("result usage = %+v, want main + summary + main = %+v", res.Usage, want)
+	if want := (llm.Usage{PromptTokens: 215, CompletionTokens: 40, TotalTokens: 255}); res.Usage != want {
+		t.Fatalf("result usage = %+v, want main + summary + ack + main = %+v", res.Usage, want)
 	}
-	if p.callCount() != 3 {
-		t.Fatalf("provider calls = %d, want main, summary, main", p.callCount())
+	if p.callCount() != 4 {
+		t.Fatalf("provider calls = %d, want main, summary, ack, main", p.callCount())
 	}
 
 	summaryReq := p.request(1)
@@ -107,9 +120,23 @@ func TestSendCompactsAtThresholdContinuesAndPersistsBoundary(t *testing.T) {
 		t.Errorf("summary input leaked reasoning: %s", transcript)
 	}
 
-	main2 := p.request(2)
-	if len(main2.Messages) != 2 || main2.Messages[0].Role != llm.RoleSystem || main2.Messages[0].Content != systemPrompt || main2.Messages[1].Role != llm.RoleSystem || main2.Messages[1].Content != summaryText {
-		t.Fatalf("post-compaction request = %+v, want system prompt + summary only", main2.Messages)
+	ackReq := p.request(2)
+	if !isAckRequest(ackReq) {
+		t.Fatalf("call 2 is not the acknowledgment request: %+v", ackReq)
+	}
+	if len(ackReq.Tools) != 0 || len(ackReq.Messages) != 2 || ackReq.Messages[0].Role != llm.RoleSystem || ackReq.Messages[0].Content != systemPrompt || ackReq.Messages[1].Role != llm.RoleUser {
+		t.Fatalf("ack request = %+v, want system prompt + summary user message", ackReq.Messages)
+	}
+	if !strings.Contains(ackReq.Messages[1].Content, summaryText) || !strings.Contains(ackReq.Messages[1].Content, "Got It") {
+		t.Fatalf("ack user message = %q, want summary plus Got It instruction", ackReq.Messages[1].Content)
+	}
+
+	main2 := p.request(3)
+	if len(main2.Messages) != 4 || main2.Messages[0].Role != llm.RoleSystem || main2.Messages[0].Content != systemPrompt {
+		t.Fatalf("post-compaction request = %+v, want system prompt + handshake", main2.Messages)
+	}
+	if main2.Messages[1].Role != llm.RoleUser || !strings.Contains(main2.Messages[1].Content, summaryText) || !strings.Contains(main2.Messages[1].Content, "Got It") || main2.Messages[2].Role != llm.RoleAssistant || main2.Messages[2].Content != "Got It" || main2.Messages[3].Role != llm.RoleUser || main2.Messages[3].Content != sessionlog.CompactionContinueMessage {
+		t.Fatalf("post-compaction handshake = %+v, want user summary + assistant Got It + Continue the task.", main2.Messages[1:])
 	}
 	rawMain2, _ := json.Marshal(main2.Messages)
 	if strings.Contains(string(rawMain2), "PRIVATE_REASONING") {
@@ -134,14 +161,14 @@ func TestSendCompactsAtThresholdContinuesAndPersistsBoundary(t *testing.T) {
 		t.Fatalf("compaction boundaries = %d, want 1", len(boundaries))
 	}
 	b := boundaries[0]
-	if b.Text != summaryText || b.OriginalMessages != 3 || b.OriginalTokens < 80 || b.TriggerTokens != 80 || b.Strategy != sessionlog.CompactionStrategySummary || b.Usage == nil || b.Usage.TotalTokens != 90 {
+	if b.Text != summaryText || b.OriginalMessages != 3 || b.OriginalTokens < 80 || b.TriggerTokens != 80 || b.Strategy != sessionlog.CompactionStrategySummary || b.Usage == nil || b.Usage.TotalTokens != 90 || b.Ack != "Got It" || b.CompactionPrompt == "" || b.ContinueMessage != sessionlog.CompactionContinueMessage || b.AckUsage == nil || b.AckUsage.TotalTokens != 20 || len(b.KeptMessages) != 0 {
 		t.Fatalf("compaction boundary metadata = %+v", b)
 	}
 
 	// The old entries remain in the append-only log, while the model-visible
-	// projection after the turn is only the summary plus the final response.
+	// projection after the turn is the persisted handshake plus the final response.
 	projected := st.snapshot()
-	if len(projected) != 2 || projected[0].Role != llm.RoleSystem || projected[0].Content != summaryText || projected[1].Role != llm.RoleAssistant || projected[1].Content != "ALL DONE" {
+	if len(projected) != 4 || projected[0].Role != llm.RoleUser || !strings.Contains(projected[0].Content, summaryText) || projected[1].Role != llm.RoleAssistant || projected[1].Content != "Got It" || projected[2].Role != llm.RoleUser || projected[2].Content != sessionlog.CompactionContinueMessage || projected[3].Role != llm.RoleAssistant || projected[3].Content != "ALL DONE" {
 		t.Fatalf("stored projection = %+v", projected)
 	}
 	if len(st.logEntries()) != 6 {
@@ -166,16 +193,16 @@ func TestSendCompactsAtThresholdContinuesAndPersistsBoundary(t *testing.T) {
 		t.Fatalf("second Send provider calls = %d, want 1", p2.callCount())
 	}
 	req := p2.request(0)
-	wantRoles := []llm.Role{llm.RoleSystem, llm.RoleSystem, llm.RoleAssistant, llm.RoleUser}
+	wantRoles := []llm.Role{llm.RoleSystem, llm.RoleUser, llm.RoleAssistant, llm.RoleUser, llm.RoleAssistant, llm.RoleUser}
 	if len(req.Messages) != len(wantRoles) {
-		t.Fatalf("second Send request messages = %+v, want summary + ALL DONE + new user", req.Messages)
+		t.Fatalf("second Send request messages = %+v, want summary handshake + ALL DONE + new user", req.Messages)
 	}
 	for i, role := range wantRoles {
 		if req.Messages[i].Role != role {
 			t.Errorf("second Send request[%d].Role = %q, want %q", i, req.Messages[i].Role, role)
 		}
 	}
-	if req.Messages[1].Content != summaryText || req.Messages[2].Content != "ALL DONE" || req.Messages[3].Content != "follow up" {
+	if !strings.Contains(req.Messages[1].Content, summaryText) || req.Messages[2].Content != "Got It" || req.Messages[3].Content != sessionlog.CompactionContinueMessage || req.Messages[4].Content != "ALL DONE" || req.Messages[5].Content != "follow up" {
 		t.Fatalf("second Send request content = %+v", req.Messages)
 	}
 	raw2, _ := json.Marshal(req.Messages)
@@ -193,7 +220,7 @@ func TestSendBelowCompactionThresholdDoesNotSummarize(t *testing.T) {
 		toolCallsResp(llm.Usage{PromptTokens: 40, CompletionTokens: 5, TotalTokens: 45}, llm.ToolCall{ID: "c1", Name: "echo", Arguments: `{}`}),
 		textResp("done", llm.Usage{PromptTokens: 50, CompletionTokens: 3, TotalTokens: 53}),
 	)}
-	a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: agent.NewRegistry(echo), ContextLimitTokens: 2000, CompactAfterTokens: 1000})
+	a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: agent.NewRegistry(echo), ContextLimitTokens: 2000, CompactAfterTokens: 1000, KeepRecentMessages: keepRecentPtr(0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +269,7 @@ func TestSummaryFailureAndEmptySummaryDoNotAppendBoundary(t *testing.T) {
 				}
 				return textResp("MUST NOT BE REACHED", llm.Usage{}), nil
 			}}
-			a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: agent.NewRegistry(echo), ContextLimitTokens: 2000, CompactAfterTokens: 80})
+			a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: agent.NewRegistry(echo), ContextLimitTokens: 2000, CompactAfterTokens: 80, KeepRecentMessages: keepRecentPtr(0)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -302,7 +329,7 @@ func TestSummaryCancellationDoesNotAppendBoundary(t *testing.T) {
 				}
 				return textResp("MUST NOT BE REACHED", llm.Usage{}), nil
 			}}
-			a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: agent.NewRegistry(echo), ContextLimitTokens: 2000, CompactAfterTokens: 80})
+			a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: agent.NewRegistry(echo), ContextLimitTokens: 2000, CompactAfterTokens: 80, KeepRecentMessages: keepRecentPtr(0)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -332,9 +359,12 @@ func TestCompactionFallbackEstimateWhenProviderOmitsUsage(t *testing.T) {
 			}
 			return textResp("FALLBACK_SUMMARY", llm.Usage{}), nil
 		}
+		if isAckRequest(req) {
+			return textResp("Got It", llm.Usage{}), nil
+		}
 		return textResp("DONE", llm.Usage{}), nil
 	}}
-	a, err := agent.New(agent.Options{Provider: p, Store: st, ContextLimitTokens: 2000, CompactAfterTokens: 60})
+	a, err := agent.New(agent.Options{Provider: p, Store: st, ContextLimitTokens: 2000, CompactAfterTokens: 60, KeepRecentMessages: keepRecentPtr(0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,17 +376,21 @@ func TestCompactionFallbackEstimateWhenProviderOmitsUsage(t *testing.T) {
 	if res.Compactions != 1 || res.Steps != 1 || res.Content != "DONE" {
 		t.Fatalf("result = %+v, want estimate-triggered compaction then final", res)
 	}
-	if p.callCount() != 2 {
-		t.Fatalf("provider calls = %d, want summary + main", p.callCount())
+	if p.callCount() != 3 {
+		t.Fatalf("provider calls = %d, want summary + ack + main", p.callCount())
 	}
 	if !isSummaryRequest(p.request(0)) {
 		t.Fatalf("first request was not the fallback-triggered summary: %+v", p.request(0))
 	}
-	mainReq := p.request(1)
-	if len(mainReq.Messages) != 1 || mainReq.Messages[0].Role != llm.RoleSystem || mainReq.Messages[0].Content != "FALLBACK_SUMMARY" {
-		t.Fatalf("post-compaction main request = %+v", mainReq.Messages)
+	ackReq := p.request(1)
+	if !isAckRequest(ackReq) {
+		t.Fatalf("call 1 is not the ack request: %+v", ackReq)
 	}
-	if got := compactionEntries(t, st); len(got) != 1 || got[0].Text != "FALLBACK_SUMMARY" || got[0].OriginalMessages != 1 {
+	mainReq := p.request(2)
+	if len(mainReq.Messages) != 3 || mainReq.Messages[0].Role != llm.RoleUser || !strings.Contains(mainReq.Messages[0].Content, "FALLBACK_SUMMARY") || mainReq.Messages[1].Role != llm.RoleAssistant || mainReq.Messages[1].Content != "Got It" || mainReq.Messages[2].Role != llm.RoleUser || mainReq.Messages[2].Content != sessionlog.CompactionContinueMessage {
+		t.Fatalf("post-compaction main request = %+v, want user summary + ack + Continue the task.", mainReq.Messages)
+	}
+	if got := compactionEntries(t, st); len(got) != 1 || got[0].Text != "FALLBACK_SUMMARY" || got[0].OriginalMessages != 1 || got[0].Ack != "Got It" || got[0].AckUsage == nil || got[0].AckUsage.TotalTokens != 0 {
 		t.Fatalf("compaction boundary = %+v", got)
 	}
 }
@@ -364,11 +398,15 @@ func TestCompactionFallbackEstimateWhenProviderOmitsUsage(t *testing.T) {
 func TestRepeatedCompactionKeepsLatestBoundary(t *testing.T) {
 	echo := newFakeTool("echo", nil)
 	st := &fakeStore{}
-	summaryCalls, mainCalls := 0, 0
+	summaryCalls, ackCalls, mainCalls := 0, 0, 0
 	p := &fakeProvider{fn: func(ctx context.Context, call int, req llm.Request) (llm.Response, error) {
 		if isSummaryRequest(req) {
 			summaryCalls++
 			return textResp("SUMMARY_"+string(rune('0'+summaryCalls)), llm.Usage{PromptTokens: 20, CompletionTokens: 4, TotalTokens: 24}), nil
+		}
+		if isAckRequest(req) {
+			ackCalls++
+			return textResp("Got It", llm.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}), nil
 		}
 		mainCalls++
 		if mainCalls <= 2 {
@@ -376,7 +414,7 @@ func TestRepeatedCompactionKeepsLatestBoundary(t *testing.T) {
 		}
 		return textResp("FINAL", llm.Usage{PromptTokens: 20, CompletionTokens: 2, TotalTokens: 22}), nil
 	}}
-	a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: agent.NewRegistry(echo), ContextLimitTokens: 5000, CompactAfterTokens: 80, MaxSteps: 5})
+	a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: agent.NewRegistry(echo), ContextLimitTokens: 5000, CompactAfterTokens: 80, MaxSteps: 5, KeepRecentMessages: keepRecentPtr(0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,19 +425,19 @@ func TestRepeatedCompactionKeepsLatestBoundary(t *testing.T) {
 	if res.Compactions != 2 || res.Steps != 3 || res.ToolCalls != 2 || res.Content != "FINAL" {
 		t.Fatalf("result = %+v, want two compactions across three main steps", res)
 	}
-	if summaryCalls != 2 || mainCalls != 3 || p.callCount() != 5 {
-		t.Fatalf("summary calls=%d main calls=%d total=%d, want 2/3/5", summaryCalls, mainCalls, p.callCount())
+	if summaryCalls != 2 || ackCalls != 2 || mainCalls != 3 || p.callCount() != 7 {
+		t.Fatalf("summary calls=%d ack calls=%d main calls=%d total=%d, want 2/2/3/7", summaryCalls, ackCalls, mainCalls, p.callCount())
 	}
 	bs := compactionEntries(t, st)
 	if len(bs) != 2 || bs[0].Text != "SUMMARY_1" || bs[1].Text != "SUMMARY_2" {
 		t.Fatalf("compaction boundaries = %+v", bs)
 	}
-	if bs[1].OriginalMessages != 3 {
-		t.Errorf("second boundary OriginalMessages = %d, want 3 (first summary + assistant + tool)", bs[1].OriginalMessages)
+	if bs[1].OriginalMessages != 5 {
+		t.Errorf("second boundary OriginalMessages = %d, want 5 (first summary user+ack+continue + assistant + tool)", bs[1].OriginalMessages)
 	}
 	projected := st.snapshot()
-	if len(projected) != 2 || projected[0].Role != llm.RoleSystem || projected[0].Content != "SUMMARY_2" || projected[1].Role != llm.RoleAssistant || projected[1].Content != "FINAL" {
-		t.Fatalf("projection = %+v, want latest summary + final", projected)
+	if len(projected) != 4 || projected[0].Role != llm.RoleUser || !strings.Contains(projected[0].Content, "SUMMARY_2") || projected[1].Role != llm.RoleAssistant || projected[1].Content != "Got It" || projected[2].Role != llm.RoleUser || projected[2].Content != sessionlog.CompactionContinueMessage || projected[3].Role != llm.RoleAssistant || projected[3].Content != "FINAL" {
+		t.Fatalf("projection = %+v, want latest summary user + ack + Continue + final", projected)
 	}
 	if got := len(st.logEntries()); got <= 6 {
 		t.Fatalf("append-only log only has %d rows; earlier compaction history was lost", got)
@@ -413,16 +451,20 @@ func TestRepeatedCompactionKeepsLatestBoundary(t *testing.T) {
 func TestCompactionLoopIsBoundedPerSend(t *testing.T) {
 	echo := newFakeTool("echo", nil)
 	st := &fakeStore{}
-	summaryCalls, mainCalls := 0, 0
+	summaryCalls, ackCalls, mainCalls := 0, 0, 0
 	p := &fakeProvider{fn: func(ctx context.Context, call int, req llm.Request) (llm.Response, error) {
 		if isSummaryRequest(req) {
 			summaryCalls++
 			return textResp("S", llm.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3}), nil
 		}
+		if isAckRequest(req) {
+			ackCalls++
+			return textResp("Got It", llm.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3}), nil
+		}
 		mainCalls++
 		return toolCallsResp(llm.Usage{PromptTokens: 500, CompletionTokens: 5, TotalTokens: 505}, llm.ToolCall{ID: "c", Name: "echo", Arguments: `{}`}), nil
 	}}
-	a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: agent.NewRegistry(echo), ContextLimitTokens: 100000, CompactAfterTokens: 1, MaxSteps: 6})
+	a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: agent.NewRegistry(echo), ContextLimitTokens: 100000, CompactAfterTokens: 1, MaxSteps: 6, KeepRecentMessages: keepRecentPtr(0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,8 +475,11 @@ func TestCompactionLoopIsBoundedPerSend(t *testing.T) {
 	if summaryCalls == 0 || summaryCalls > 4 {
 		t.Fatalf("summary calls = %d, want 1..4 (hard cap)", summaryCalls)
 	}
-	if mainCalls != 6 || p.callCount() != mainCalls+summaryCalls {
-		t.Fatalf("main calls=%d total=%d summary calls=%d, want 6 main + summaries", mainCalls, p.callCount(), summaryCalls)
+	if ackCalls != summaryCalls {
+		t.Fatalf("ack calls = %d, want one per summary call (%d)", ackCalls, summaryCalls)
+	}
+	if mainCalls != 6 || p.callCount() != mainCalls+summaryCalls+ackCalls {
+		t.Fatalf("main calls=%d total=%d summary calls=%d ack calls=%d, want 6 main + summaries + acks", mainCalls, p.callCount(), summaryCalls, ackCalls)
 	}
 	if got := len(compactionEntries(t, st)); got != summaryCalls {
 		t.Errorf("persisted boundaries = %d, want summary calls %d", got, summaryCalls)
@@ -461,9 +506,12 @@ func TestContextNearLimitCompactsWithBoundedSummaryInput(t *testing.T) {
 			}
 			return textResp("NEAR_LIMIT_OK", llm.Usage{PromptTokens: 100, CompletionTokens: 10, TotalTokens: 110}), nil
 		}
+		if isAckRequest(req) {
+			return textResp("Got It", llm.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}), nil
+		}
 		return textResp("RECOVERED", llm.Usage{PromptTokens: 30, CompletionTokens: 3, TotalTokens: 33}), nil
 	}}
-	a, err := agent.New(agent.Options{Provider: p, Store: st, ContextLimitTokens: 2048, CompactAfterTokens: 1000})
+	a, err := agent.New(agent.Options{Provider: p, Store: st, ContextLimitTokens: 2048, CompactAfterTokens: 1000, KeepRecentMessages: keepRecentPtr(0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,11 +525,14 @@ func TestContextNearLimitCompactsWithBoundedSummaryInput(t *testing.T) {
 	if res.Content != "RECOVERED" || res.Compactions != 1 || res.Steps != 1 {
 		t.Fatalf("result = %+v", res)
 	}
-	if p.callCount() != 2 {
-		t.Fatalf("provider calls = %d, want summary + main", p.callCount())
+	if p.callCount() != 3 {
+		t.Fatalf("provider calls = %d, want summary + ack + main", p.callCount())
 	}
-	main2 := p.request(1)
-	if len(main2.Messages) != 1 || main2.Messages[0].Role != llm.RoleSystem || main2.Messages[0].Content != "NEAR_LIMIT_OK" {
+	if !isAckRequest(p.request(1)) {
+		t.Fatalf("call 1 is not the ack request: %+v", p.request(1))
+	}
+	main2 := p.request(2)
+	if len(main2.Messages) != 3 || main2.Messages[0].Role != llm.RoleUser || !strings.Contains(main2.Messages[0].Content, "NEAR_LIMIT_OK") || main2.Messages[1].Role != llm.RoleAssistant || main2.Messages[1].Content != "Got It" || main2.Messages[2].Role != llm.RoleUser || main2.Messages[2].Content != sessionlog.CompactionContinueMessage {
 		t.Fatalf("main request after near-limit compaction = %+v", main2.Messages)
 	}
 }
@@ -490,12 +541,16 @@ func TestContextStillOverLimitAfterCompactionReturnsError(t *testing.T) {
 	st := &fakeStore{}
 	bloat := strings.Repeat("bloat ", 300)
 	p := &fakeProvider{fn: func(ctx context.Context, call int, req llm.Request) (llm.Response, error) {
-		if !isSummaryRequest(req) {
-			t.Errorf("unexpected non-summary call %d: %+v", call, req)
+		if isSummaryRequest(req) {
+			return textResp(bloat, llm.Usage{PromptTokens: 50, CompletionTokens: 100, TotalTokens: 150}), nil
 		}
-		return textResp(bloat, llm.Usage{PromptTokens: 50, CompletionTokens: 100, TotalTokens: 150}), nil
+		if isAckRequest(req) {
+			return textResp("Got It", llm.Usage{PromptTokens: 10, CompletionTokens: 1, TotalTokens: 11}), nil
+		}
+		t.Errorf("unexpected call %d: %+v", call, req)
+		return textResp("unexpected", llm.Usage{}), nil
 	}}
-	a, err := agent.New(agent.Options{Provider: p, Store: st, ContextLimitTokens: 120, CompactAfterTokens: 60})
+	a, err := agent.New(agent.Options{Provider: p, Store: st, ContextLimitTokens: 120, CompactAfterTokens: 60, KeepRecentMessages: keepRecentPtr(0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -503,13 +558,62 @@ func TestContextStillOverLimitAfterCompactionReturnsError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "context limit exceeded after compaction") {
 		t.Fatalf("Send error = %v, want explicit post-compaction context limit error", err)
 	}
-	if p.callCount() != 1 {
-		t.Errorf("provider calls = %d, want summary only", p.callCount())
+	if p.callCount() != 2 {
+		t.Errorf("provider calls = %d, want summary + ack before post-compaction limit check", p.callCount())
 	}
 	if res.Compactions != 1 {
 		t.Errorf("Compactions = %d, want 1 attempted (summary persisted)", res.Compactions)
 	}
 	if got := len(compactionEntries(t, st)); got != 1 {
 		t.Fatalf("compaction boundaries = %d, want 1 persisted summary before error", got)
+	}
+}
+
+func TestAcknowledgmentFailureDoesNotAppendBoundaryOrContinue(t *testing.T) {
+	for _, mode := range []string{"provider_error", "empty"} {
+		t.Run(mode, func(t *testing.T) {
+			echo := newFakeTool("echo", nil)
+			st := &fakeStore{}
+			sentinel := errors.New("ack backend exploded")
+			p := &fakeProvider{fn: func(ctx context.Context, call int, req llm.Request) (llm.Response, error) {
+				switch {
+				case isSummaryRequest(req):
+					return textResp("BRIEF_OK", llm.Usage{PromptTokens: 20, CompletionTokens: 5, TotalTokens: 25}), nil
+				case isAckRequest(req):
+					if mode == "provider_error" {
+						return llm.Response{}, sentinel
+					}
+					return textResp("   \n", llm.Usage{PromptTokens: 7, CompletionTokens: 1, TotalTokens: 8}), nil
+				case call == 0:
+					return toolCallsResp(llm.Usage{PromptTokens: 250, CompletionTokens: 10, TotalTokens: 260}, llm.ToolCall{ID: "c1", Name: "echo", Arguments: `{}`}), nil
+				default:
+					t.Errorf("unexpected main call %d after failed ack", call)
+					return textResp("MUST NOT BE REACHED", llm.Usage{}), nil
+				}
+			}}
+			a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: agent.NewRegistry(echo), ContextLimitTokens: 2000, CompactAfterTokens: 80, KeepRecentMessages: keepRecentPtr(0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := a.Send(context.Background(), "ses_ack_fail", "go")
+			if err == nil || !strings.Contains(err.Error(), "acknowledgment") {
+				t.Fatalf("Send error = %v, want acknowledgment failure", err)
+			}
+			if mode == "provider_error" && !errors.Is(err, sentinel) {
+				t.Errorf("ack error does not wrap provider error: %v", err)
+			}
+			if p.callCount() != 3 {
+				t.Errorf("provider calls = %d, want main + summary + failed ack", p.callCount())
+			}
+			if res.Compactions != 0 || len(compactionEntries(t, st)) != 0 {
+				t.Fatalf("failed ack wrote boundary: res=%+v boundaries=%d", res, len(compactionEntries(t, st)))
+			}
+			if got := len(st.logEntries()); got != 4 {
+				t.Fatalf("log entries = %d, want original 4 intact", got)
+			}
+			if got := len(st.snapshot()); got != 3 {
+				t.Fatalf("projection after failed ack = %d messages, want 3 original visible messages", got)
+			}
+		})
 	}
 }

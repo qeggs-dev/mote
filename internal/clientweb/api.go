@@ -67,12 +67,16 @@ type createSessionAPIRequest struct {
 }
 
 type updateConfigAPIRequest struct {
-	BaseURL         string  `json:"base_url"`
-	Model           string  `json:"model"`
-	APIKey          string  `json:"api_key"`
-	Protocol        string  `json:"protocol"`
-	ReasoningEffort *string `json:"reasoning_effort"`
-	SystemPrompt    *string `json:"system_prompt"`
+	BaseURL            string  `json:"base_url"`
+	Model              string  `json:"model"`
+	APIKey             string  `json:"api_key"`
+	Protocol           string  `json:"protocol"`
+	ReasoningEffort    *string `json:"reasoning_effort"`
+	SystemPrompt       *string `json:"system_prompt"`
+	ContextLimitTokens *int    `json:"context_limit_tokens"`
+	CompactAfterTokens *int    `json:"compact_after_tokens"`
+	KeepRecentMessages *int    `json:"keep_recent_messages"`
+	SendReasoning      *bool   `json:"send_reasoning"`
 }
 
 type sendMessageAPIRequest struct {
@@ -330,12 +334,16 @@ func (h *webHandler) handleUpdateConfig(w http.ResponseWriter, r *http.Request) 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	cfg, err := h.api.UpdateConfig(ctx, wire.ConfigUpdateRequest{
-		BaseURL:         in.BaseURL,
-		Model:           in.Model,
-		APIKey:          in.APIKey,
-		Protocol:        in.Protocol,
-		ReasoningEffort: in.ReasoningEffort,
-		SystemPrompt:    in.SystemPrompt,
+		BaseURL:            in.BaseURL,
+		Model:              in.Model,
+		APIKey:             in.APIKey,
+		Protocol:           in.Protocol,
+		ReasoningEffort:    in.ReasoningEffort,
+		SystemPrompt:       in.SystemPrompt,
+		ContextLimitTokens: in.ContextLimitTokens,
+		CompactAfterTokens: in.CompactAfterTokens,
+		KeepRecentMessages: in.KeepRecentMessages,
+		SendReasoning:      in.SendReasoning,
 	})
 	if err != nil {
 		h.writeHostError(w, err)

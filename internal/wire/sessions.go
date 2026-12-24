@@ -8,25 +8,34 @@ import (
 
 // ConfigResponse is the redacted GET /api/v1/config body.
 type ConfigResponse struct {
-	BaseURL         string `json:"base_url"`
-	Model           string `json:"model"`
-	APIKeySet       bool   `json:"api_key_set"`
-	Protocol        string `json:"protocol"`
-	ReasoningEffort string `json:"reasoning_effort"`
-	SystemPrompt    string `json:"system_prompt"`
-	PasswordSet     bool   `json:"password_set"`
+	BaseURL            string `json:"base_url"`
+	Model              string `json:"model"`
+	APIKeySet          bool   `json:"api_key_set"`
+	Protocol           string `json:"protocol"`
+	ReasoningEffort    string `json:"reasoning_effort"`
+	SystemPrompt       string `json:"system_prompt"`
+	ContextLimitTokens int    `json:"context_limit_tokens"`
+	CompactAfterTokens int    `json:"compact_after_tokens"`
+	KeepRecentMessages int    `json:"keep_recent_messages"`
+	SendReasoning      bool   `json:"send_reasoning"`
+	PasswordSet        bool   `json:"password_set"`
 }
 
-// ConfigUpdateRequest updates model, prompt and reasoning settings. ReasoningEffort
-// and SystemPrompt are pointers so older clients can omit them without clearing a
-// saved value; an explicit JSON null also leaves them unchanged.
+// ConfigUpdateRequest updates model, prompt, reasoning and per-model context
+// settings. Pointer fields are optional: omitting one (or sending JSON null)
+// preserves the target model's existing value, so older clients cannot clear
+// them accidentally.
 type ConfigUpdateRequest struct {
-	BaseURL         string  `json:"base_url"`
-	Model           string  `json:"model"`
-	APIKey          string  `json:"api_key,omitempty"`
-	Protocol        string  `json:"protocol,omitempty"`
-	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
-	SystemPrompt    *string `json:"system_prompt,omitempty"`
+	BaseURL            string  `json:"base_url"`
+	Model              string  `json:"model"`
+	APIKey             string  `json:"api_key,omitempty"`
+	Protocol           string  `json:"protocol,omitempty"`
+	ReasoningEffort    *string `json:"reasoning_effort,omitempty"`
+	SystemPrompt       *string `json:"system_prompt,omitempty"`
+	ContextLimitTokens *int    `json:"context_limit_tokens,omitempty"`
+	CompactAfterTokens *int    `json:"compact_after_tokens,omitempty"`
+	KeepRecentMessages *int    `json:"keep_recent_messages,omitempty"`
+	SendReasoning      *bool   `json:"send_reasoning,omitempty"`
 }
 
 // SessionListResponse is the GET /api/v1/sessions body.

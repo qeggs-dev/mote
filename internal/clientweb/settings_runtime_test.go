@@ -63,6 +63,13 @@ func TestPhase8SettingsMarkup(t *testing.T) {
 		`id="unlock-password" name="password" autocomplete="current-password"`,
 		`id="export-log" class="btn ghost" disabled`,
 		`type="password" id="config-api-key" name="api_key" value=""`,
+		`type="number" id="config-context-limit" name="context_limit_tokens" min="1" max="4000000" step="1"`,
+		`type="number" id="config-compact-after" name="compact_after_tokens" min="0" max="4000000" step="1"`,
+		`type="number" id="config-keep-recent" name="keep_recent_messages" min="0" max="1000" step="1"`,
+		`type="checkbox" id="config-send-reasoning" name="send_reasoning"`,
+		`placeholder="128000"`, `placeholder="96000"`, `placeholder="100"`,
+		`data-i18n="config.section_context"`, `data-i18n="config.context_per_model_hint"`,
+		`data-i18n="config.send_reasoning_hint"`,
 	} {
 		if !strings.Contains(pageHTML, want) {
 			t.Errorf("page.html missing phase 8 markup %q", want)
@@ -246,7 +253,15 @@ function makeService(opts) {
       api_key_set: true,
       protocol: 'anthropic',
       reasoning_effort: 'high',
-      system_prompt: 'Be terse.'
+      system_prompt: 'Be terse.',
+      context_limit_tokens: 200000,
+      compact_after_tokens: 150000,
+      keep_recent_messages: 50,
+      send_reasoning: false
+    },
+    contexts: {
+      'model-a': { context_limit_tokens: 200000, compact_after_tokens: 150000, keep_recent_messages: 50, send_reasoning: false },
+      'model-b': { context_limit_tokens: 64000, compact_after_tokens: 48000, keep_recent_messages: 2, send_reasoning: true }
     },
     sessions: [{ id: 'sess-1', title: 'First session', created_at: '2026-01-02T03:04:05Z', updated_at: '2026-01-03T04:05:06Z' }],
     entries: [
@@ -260,9 +275,16 @@ function makeService(opts) {
   if (opts.sessions) { svc.sessions = opts.sessions; }
   if (opts.entries) { svc.entries = opts.entries; }
   function lockedErr() { return { status: 423, body: { error: { code: 'HOST_LOCKED', message: 'host is locked' } } }; }
+  function defaultContextValues() {
+    return { context_limit_tokens: 128000, compact_after_tokens: 96000, keep_recent_messages: 100, send_reasoning: false };
+  }
+  function effectiveContext(model) {
+    return copy(Object.prototype.hasOwnProperty.call(svc.contexts, model) ? svc.contexts[model] : defaultContextValues());
+  }
   function configBody() {
     const cfg = copy(svc.config);
     cfg.password_set = svc.password !== '';
+    Object.assign(cfg, effectiveContext(svc.config.model));
     return cfg;
   }
   svc.routes = {
@@ -279,6 +301,19 @@ function makeService(opts) {
       if (b.reasoning_effort !== undefined && b.reasoning_effort !== null) { svc.config.reasoning_effort = b.reasoning_effort; }
       if (b.system_prompt !== undefined && b.system_prompt !== null) { svc.config.system_prompt = b.system_prompt; }
       if (b.api_key) { svc.config.api_key_set = true; }
+      const ctx = effectiveContext(b.model);
+      if (b.context_limit_tokens !== undefined && b.context_limit_tokens !== null) { ctx.context_limit_tokens = b.context_limit_tokens; }
+      if (b.compact_after_tokens !== undefined && b.compact_after_tokens !== null) {
+        ctx.compact_after_tokens = b.compact_after_tokens === 0 ? Math.floor(ctx.context_limit_tokens * 0.75) : b.compact_after_tokens;
+      } else if (ctx.compact_after_tokens > ctx.context_limit_tokens) {
+        ctx.compact_after_tokens = Math.floor(ctx.context_limit_tokens * 0.75);
+      }
+      if (b.keep_recent_messages !== undefined && b.keep_recent_messages !== null) { ctx.keep_recent_messages = b.keep_recent_messages; }
+      if (b.send_reasoning !== undefined && b.send_reasoning !== null) { ctx.send_reasoning = !!b.send_reasoning; }
+      if (ctx.compact_after_tokens > ctx.context_limit_tokens) {
+        return { status: 400, body: { error: { code: 'BAD_REQUEST', message: 'compact_after_tokens exceeds context_limit_tokens' } } };
+      }
+      svc.contexts[b.model] = ctx;
       return { status: 200, body: configBody() };
     },
     'GET /api/ui/sessions': function () { return svc.locked ? lockedErr() : { status: 200, body: { sessions: copy(svc.sessions) } }; },
@@ -520,6 +555,10 @@ async function testStartupSettingsAndTheme() {
   assert.equal(els.configModel.value, 'model-a');
   assert.equal(els.configReasoning.value, 'high');
   assert.equal(els.configSystemPrompt.value, 'Be terse.');
+  assert.equal(els.configContextLimit.value, '200000');
+  assert.equal(els.configCompactAfter.value, '150000');
+  assert.equal(els.configKeepRecent.value, '50');
+  assert.equal(els.configSendReasoning.checked, false);
   assert.equal(els.configApiKey.value, '');
   assert.equal(els.configCurrentPassword.value, '');
   assert.equal(els.configNewPassword.value, '');
@@ -546,11 +585,18 @@ async function testStartupSettingsAndTheme() {
   assert.equal(put.body.reasoning_effort, 'low');
   assert.equal(put.body.system_prompt, 'Stay brief.\nNo fluff.');
   assert.equal(put.body.api_key, 'sk-new-ui-secret-123');
+  assert.equal(Object.prototype.hasOwnProperty.call(put.body, 'context_limit_tokens'), false);
   assert.equal(els.configApiKey.value, '');
   assert.equal(env.mote.state.config.protocol, 'gemini');
   assert.equal(els.configMessage.hidden, false);
   assert.equal(els.configMessage.textContent, t('config.saved'));
   assert.equal(hasClass(els.configMessage, 'ok'), true);
+  // gemini-pro had no stored context profile, so the response's built-in
+  // defaults (128000 / 96000 / 100 / false) are displayed after model switch.
+  assert.equal(els.configContextLimit.value, '128000');
+  assert.equal(els.configCompactAfter.value, '96000');
+  assert.equal(els.configKeepRecent.value, '100');
+  assert.equal(els.configSendReasoning.checked, false);
 
   els.configProtocol.value = 'openai';
   els.configReasoning.value = '';
@@ -939,6 +985,108 @@ async function testExportDownload() {
   console.log('testExportDownload ok');
 }
 
+async function testContextSettingsAndReasoning() {
+  const svc = makeService();
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  const t = env.mote.t;
+  fire(els.configOpen, 'click');
+  await waitRounds();
+  assert.equal(els.configContextLimit.value, '200000');
+  assert.equal(els.configCompactAfter.value, '150000');
+  assert.equal(els.configKeepRecent.value, '50');
+  assert.equal(els.configSendReasoning.checked, false);
+
+  // Saving sends all new per-model fields. A blank threshold is sent as 0 and
+  // the response's effective auto threshold (75%) is written back into the form.
+  els.configContextLimit.value = '300000';
+  els.configCompactAfter.value = '';
+  els.configKeepRecent.value = '20';
+  els.configSendReasoning.checked = true;
+  let before = countCalls(env, 'PUT', '/api/ui/config');
+  fire(els.configForm, 'submit');
+  await waitRounds();
+  assert.equal(countCalls(env, 'PUT', '/api/ui/config'), before + 1);
+  let put = lastCall(env, 'PUT', '/api/ui/config');
+  assert.equal(put.body.context_limit_tokens, 300000);
+  assert.equal(put.body.compact_after_tokens, 0);
+  assert.equal(put.body.keep_recent_messages, 20);
+  assert.equal(put.body.send_reasoning, true);
+  assert.equal(els.configCompactAfter.value, '225000');
+  assert.equal(els.configSendReasoning.checked, true);
+  assert.equal(env.mote.state.config.context_limit_tokens, 300000);
+
+  // Front-end validation rejects all three bad shapes without issuing a PUT.
+  before = countCalls(env, 'PUT', '/api/ui/config');
+  els.configContextLimit.value = '0';
+  fire(els.configForm, 'submit');
+  await waitRounds(4);
+  assert.equal(countCalls(env, 'PUT', '/api/ui/config'), before);
+  assert.equal(els.configMessage.textContent, t('config.context_limit_invalid'));
+  els.configContextLimit.value = '100000';
+  els.configCompactAfter.value = '100001';
+  fire(els.configForm, 'submit');
+  await waitRounds(4);
+  assert.equal(countCalls(env, 'PUT', '/api/ui/config'), before);
+  assert.equal(els.configMessage.textContent, t('config.compact_after_invalid'));
+  els.configCompactAfter.value = '50000';
+  els.configKeepRecent.value = '1001';
+  fire(els.configForm, 'submit');
+  await waitRounds(4);
+  assert.equal(countCalls(env, 'PUT', '/api/ui/config'), before);
+  assert.equal(els.configMessage.textContent, t('config.keep_recent_invalid'));
+
+  // Restore the successfully saved model-a values, then switch only the model
+  // name. Untouched context fields are omitted so model-b's stored values apply
+  // and are shown when the save response returns.
+  els.configContextLimit.value = '300000';
+  els.configCompactAfter.value = '225000';
+  els.configKeepRecent.value = '20';
+  els.configSendReasoning.checked = true;
+  els.configModel.value = 'model-b';
+  fire(els.configForm, 'submit');
+  await waitRounds();
+  put = lastCall(env, 'PUT', '/api/ui/config');
+  assert.equal(put.body.model, 'model-b');
+  assert.equal(Object.prototype.hasOwnProperty.call(put.body, 'context_limit_tokens'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(put.body, 'compact_after_tokens'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(put.body, 'keep_recent_messages'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(put.body, 'send_reasoning'), false);
+  assert.equal(els.configContextLimit.value, '64000');
+  assert.equal(els.configCompactAfter.value, '48000');
+  assert.equal(els.configKeepRecent.value, '2');
+  assert.equal(els.configSendReasoning.checked, true);
+
+  // Editing model-b context fields sends them under model-b only.
+  els.configKeepRecent.value = '3';
+  els.configSendReasoning.checked = false;
+  fire(els.configForm, 'submit');
+  await waitRounds();
+  put = lastCall(env, 'PUT', '/api/ui/config');
+  assert.equal(put.body.model, 'model-b');
+  assert.equal(put.body.context_limit_tokens, 64000);
+  assert.equal(put.body.compact_after_tokens, 48000);
+  assert.equal(put.body.keep_recent_messages, 3);
+  assert.equal(put.body.send_reasoning, false);
+
+  // Returning to model-a without touching context fields shows its own values
+  // again (300000/225000/20/true) without overwriting them with model-b's.
+  els.configModel.value = 'model-a';
+  fire(els.configForm, 'submit');
+  await waitRounds();
+  put = lastCall(env, 'PUT', '/api/ui/config');
+  assert.equal(put.body.model, 'model-a');
+  assert.equal(Object.prototype.hasOwnProperty.call(put.body, 'context_limit_tokens'), false);
+  assert.equal(els.configContextLimit.value, '300000');
+  assert.equal(els.configCompactAfter.value, '225000');
+  assert.equal(els.configKeepRecent.value, '20');
+  assert.equal(els.configSendReasoning.checked, true);
+  assert.equal(svc.contexts['model-b'].keep_recent_messages, 3);
+  assert.equal(svc.contexts['model-b'].send_reasoning, false);
+  console.log('testContextSettingsAndReasoning ok');
+}
+
 (async function () {
   try {
     await testStartupSettingsAndTheme();
@@ -946,7 +1094,8 @@ async function testExportDownload() {
     await testLockedStartup();
     await testSteeringOptimisticBubble();
     await testExportDownload();
-    console.log(JSON.stringify({ ok: true, scenarios: 5 }));
+    await testContextSettingsAndReasoning();
+    console.log(JSON.stringify({ ok: true, scenarios: 6 }));
     process.exit(0);
   } catch (err) {
     console.error(err && err.stack ? err.stack : err);

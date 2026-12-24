@@ -52,12 +52,12 @@ Starter (mote [flags])
 Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
 
 1. 从 SQLite `settings` 读取 `llm.base_url`、`llm.model`、`llm.api_key`；缺失或为空时返回 `CONFIG_REQUIRED`。
-2. 按配置用 `internal/llm/{openai,anthropic,gemini}` 创建 Provider（非流式），注册四个文件工具 + `subagent` 共五个工具，并以 `MOTE_CONTEXT_LIMIT_TOKENS` / `MOTE_COMPACT_AFTER_TOKENS`（可选）配置上下文预算后构造 `internal/agent.Agent`。
-3. Agent 向 append-only `session_log` 追加 `user/message`，再用 `ListModelMessages` 只加载模型可见的上下文投影（不含思维链）。每次主 Provider 调用前检查上下文预算；达到阈值时先用同一 Provider 做无工具摘要并追加 Compaction 边界，再用「系统提示 + 最新摘要 + 边界后消息」继续。
+2. 按配置用 `internal/llm/{openai,anthropic,gemini}` 创建 Provider（非流式），注册四个文件工具 + `subagent` 共五个工具；读取当前模型的 per-model profile（`context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning`，默认 128000 / 上限 75% / 100 / false，未显式配置的 limit/threshold 可回退 `MOTE_CONTEXT_LIMIT_TOKENS` / `MOTE_COMPACT_AFTER_TOKENS`），再构造 `internal/agent.Agent`。
+3. Agent 向 append-only `session_log` 追加 `user/message`，用 `ListModelMessagesWithReasoning` 加载可见投影（默认请求构造时仍按 `SendReasoning` 脱敏）。每次主 Provider 调用前检查上下文预算：达到阈值时先对旧前缀做无工具摘要，再将摘要作为 **User** 消息向主模型真实请求 `Got It` 确认，系统填入 User `Continue the task.`，并保存为含安全保留尾段的 Compaction 边界，然后继续工具循环。
 4. 响应追加为 `assistant/message`（含 `content`、`reasoning`、`tool_calls`、`finish_reason`、`usage` 与该次 Provider 调用耗时 `duration_ms`；`usage.cache_hit_tokens` 记录缓存命中 token）。有工具调用时，为每个 call 追加 `tool/call`，执行（文件工具或 `subagent`）后追加 `tool/result`，再把工具结果加入可见历史进入下一轮；未知工具、非法参数或工具错误会写回 `error: ...` 并标为 `is_error`。
-5. 模型给出没有工具调用的回答后，返回最终文本、步数、工具调用次数、压缩次数、usage 与完整消息列表；其中 `messages` 是模型可见投影（从最新压缩边界开始），`entries` 是完整 append-only 日志。
+5. 模型给出没有工具调用的回答后，返回最终文本、步数、工具调用次数、压缩次数、usage 与完整消息列表；其中 `messages` 是默认 reasoning-free 的模型可见投影（从最新压缩边界开始），`entries` 是完整 append-only 日志。`usage` 包括摘要与 ack 确认调用；`steps` 只计主任务 assistant 步数。
 
-思维链只存在 `assistant/message` 的日志数据里，不进入下一轮 Provider 请求。完整事件类型、审计查询和迁移细节见 [session-log.md](session-log.md)；压缩边界字段、估算和失败语义见 [context-compaction.md](context-compaction.md)。
+思维链始终存在 `assistant/message` 的日志数据里；默认不进入下一轮 Provider 请求。某模型的 `send_reasoning=true` 时才按协议回传（OpenAI `reasoning_content`；Anthropic 普通 assistant text block；Gemini `thought` part，见 [llm.md](llm.md)）。完整事件类型、审计查询和迁移细节见 [session-log.md](session-log.md)；压缩边界字段、握手、安全 tail、估算和失败语义见 [context-compaction.md](context-compaction.md)。
 
 循环最多 16 步（Host 的 `defaultMaxSteps`）；`internal/agent` 自身默认 8 步。所有 Provider 调用与工具执行都传递 `context`，客户端断开时会取消。
 
@@ -69,21 +69,21 @@ Host 以进程 cwd 为 root 构造 `internal/tools/files.Toolkit`，提供四个
 
 ### 自动上下文压缩
 
-`internal/agent` 默认以 128000 为上下文预算、96000 为压缩阈值（可在 Host 用 `MOTE_CONTEXT_LIMIT_TOKENS` / `MOTE_COMPACT_AFTER_TOKENS` 覆盖），优先用 Provider 报告的 prompt tokens 加估算增长判断，未报告 usage 时回退到保守估算。达到阈值后发一次无工具摘要请求，把 brief 以 `system/message`（`compaction:true`）追加到 session_log，并让内存/投影只保留最新摘要及之后的消息；旧日志不删改。每回合最多 4 次摘要调用，失败/取消/空响应不改旧日志而返回错误。详见 [context-compaction.md](context-compaction.md)。
+`internal/agent` 默认以 128000 为上下文预算、96000 为压缩阈值、保留最近 100 条消息、`send_reasoning=false`。Host 从 per-model 设置读取并传给父 Agent 与子 Agent；未显式设置的 limit/threshold 才回退已有的 `MOTE_CONTEXT_LIMIT_TOKENS` / `MOTE_COMPACT_AFTER_TOKENS`（env 仍由 Starter 白名单透传）。达到阈值时先发无工具摘要请求总结旧前缀，再把摘要包装为 User 消息并真实调用主模型确认 `Got It`，成功后将 `[User 摘要, assistant ack, User Continue the task.] + 合法保留 tail` 持久化在一条 `system/message` Compaction 边界中；旧日志不删改，重载由 `ModelMessages` 等价重建。保留 tail 默认 100 条（配置 0..1000），会对齐完整工具调用/结果配对并跳过孤立 tool/开头 system，必要时少保留或摘要全部。失败、取消或空响应不改旧日志而返回错误；tail 本身仍超限返回明确错误。详见 [context-compaction.md](context-compaction.md)。
 
 ### SubAgent
 
-`subagent` 工具（`internal/tools/subagent` + `internal/host/subagent_runtime.go`）按 `description`、`prompt`、可选 `name` 同步委派一个全新 session；子代理复用同一 Provider、Store、工作目录、文件工具、系统提示与上下文压缩预算，但只有文件工具，不能再委派。工具结果带 child session id 与最终报告；父子日志独立，子 usage 不计入父 `Result.Usage`。详见 [subagent.md](subagent.md)。
+`subagent` 工具（`internal/tools/subagent` + `internal/host/subagent_runtime.go`）按 `description`、`prompt`、可选 `name` 同步委派一个全新 session；子代理复用同一 Provider、Store、工作目录、文件工具、系统提示与 per-model 上下文预算（包括 keep recent / send_reasoning），但只有文件工具，不能再委派。工具结果带 child session id 与最终报告；父子日志独立，子 usage 不计入父 `Result.Usage`。详见 [subagent.md](subagent.md)。
 
 ### WebUI Client
 
 WebUI 在输入区下方用 `entries` 聚合显示当前会话的轮/步、平均 tok/s、输入与缓存命中率、总计与最近上下文 token 的统计栏（`#stats-bar`，本地化、亮暗主题一致）。
 
-`internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面用 `entries` 渲染日志：思维链默认折叠为单行预览（换行折叠为空格，显示下一行开头；超宽省略），展开显示保留换行的多行原文；同一工具调用的参数与结果放进同一个默认折叠的卡片组（更单调、直角），展开可看原文。 另有会话列表/新建/切换、LLM 配置表单；`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。详见 [webui.md](webui.md)。
+`internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面用 `entries` 渲染日志：思维链默认折叠为单行预览（换行折叠为空格，显示下一行开头；超宽省略），展开显示保留换行的多行原文；同一工具调用的参数与结果放进同一个默认折叠的卡片组（更单调、直角），展开可看原文。 另有会话列表/新建/切换、LLM 配置表单（含三项数字上下文输入和 `send_reasoning` 开关、逐模型保存与帮助/校验）；`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。详见 [webui.md](webui.md)。
 
 ### 配置与存储
 
-- `settings` 表（key/value）：`llm.base_url`、`llm.model`、`llm.api_key`、`llm.protocol`、`llm.reasoning_effort`、`system.prompt`。API Key 不回显（`GET /api/v1/config` 只返回 `api_key_set`）；不设 Host 密码时数据库按设计明文保存，设置密码并锁定/正常退出后整个数据库文件用 AES-256-GCM 加密，见 [security.md](security.md)。Host 可按 `openai` / `anthropic` / `gemini` 协议构造 Provider，思考强度由 Provider 映射。
+- `settings` 表（key/value）：`llm.base_url`、`llm.model`、`llm.api_key`、`llm.protocol`、`llm.reasoning_effort`、`system.prompt`、`llm.model_context_profiles`（per-model JSON：limit/threshold/keep_recent/send_reasoning）。API Key 不回显（`GET /api/v1/config` 只返回 `api_key_set`）；不设 Host 密码时数据库按设计明文保存，设置密码并锁定/正常退出后整个数据库文件用 AES-256-GCM 加密，见 [security.md](security.md)。Host 可按 `openai` / `anthropic` / `gemini` 协议构造 Provider，思考强度由 Provider 映射；`send_reasoning` 的协议行为见 [llm.md](llm.md)。
 - `sessions` 与 append-only `session_log` 保存全部会话历史（schema v3）；日志事件、模型可见投影与审计查询见 [session-log.md](session-log.md)。
 - 配置 API：`GET /api/v1/config`、`PUT /api/v1/config`。
 
@@ -93,8 +93,8 @@ WebUI 在输入区下方用 `entries` 聚合显示当前会话的轮/步、平�
 |---|---|---|
 | `MOTE_HOST_TOKEN` | Host、Client | 本次实例的临时 Bearer 令牌；只从环境读取，不写盘、不进日志 |
 | `MOTE_HOST_URL` | Client | Host 的 `http://127.0.0.1:<port>`，Host 就绪后由 Starter 填入 |
-| `MOTE_CONTEXT_LIMIT_TOKENS` | Host（由 Starter 白名单透传） | 可选上下文预算覆盖，正整数；无效值使对话请求返回 400 `CONFIG_REQUIRED` |
-| `MOTE_COMPACT_AFTER_TOKENS` | Host（由 Starter 白名单透传） | 可选压缩阈值覆盖，正整数；同时设置时不得超过 `MOTE_CONTEXT_LIMIT_TOKENS` |
+| `MOTE_CONTEXT_LIMIT_TOKENS` | Host（由 Starter 白名单透传） | 可选上下文预算回退，正整数，≤4,000,000；仅对未显式设置该字段的模型生效；无效值使配置/对话请求返回 400 `CONFIG_REQUIRED` |
+| `MOTE_COMPACT_AFTER_TOKENS` | Host（由 Starter 白名单透传） | 可选压缩阈值回退，正整数；仅对未显式设置阈值的模型生效，同时设置 env 上限时不得超过它 |
 
 除这些变量（以及仅 CLI 使用的 `MOTE_CLI_VIM`）外，Starter 不把自身的其他 `MOTE_*` 环境泄漏给子进程；两个预算变量只传给 Host，不传给 Client。
 

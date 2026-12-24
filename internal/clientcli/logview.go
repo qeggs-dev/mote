@@ -14,9 +14,10 @@ const (
 )
 
 type logBlock struct {
-	text string
-	kind logKind
-	tool *toolEntry // non-nil for folded/expanded interactive tool entries
+	text     string
+	kind     logKind
+	tool     *toolEntry // non-nil for folded/expanded interactive tool entries
+	markdown string     // non-empty: sanitised Markdown source, rendered on demand
 }
 
 // logView is the scrollable transcript: one sanitised logical line per block.
@@ -59,6 +60,17 @@ func (l *logView) appendOutput(text string) {
 	}
 }
 
+// appendMarkdown stores sanitised Markdown source for assistant/model text.
+// The source is rendered to SGR-ANSI only at render time (so resizing re-wraps
+// correctly), and the stored source never contains raw ESC/control bytes.
+func (l *logView) appendMarkdown(text string) {
+	source := sanitizeMarkdownSource(text)
+	if strings.TrimSpace(source) == "" {
+		return
+	}
+	l.blocks = append(l.blocks, logBlock{markdown: source, kind: logPlain})
+}
+
 // appendUser echoes a submitted prompt or command above the answer. Every line
 // after the first is indented to line up under the prompt glyph.
 func (l *logView) appendUser(text string) {
@@ -74,8 +86,9 @@ func (l *logView) appendUser(text string) {
 }
 
 type renderedLog struct {
-	text string
-	kind logKind
+	text   string // plain visible text (no ANSI); widths are computed from this
+	styled string // optional renderer-generated SGR-ANSI version of text
+	kind   logKind
 }
 
 func (l *logView) renderLines(width int) []renderedLog {
@@ -86,6 +99,10 @@ func (l *logView) renderLines(width int) []renderedLog {
 	for _, b := range l.blocks {
 		if b.tool != nil {
 			out = append(out, renderToolEntry(b.tool, width)...)
+			continue
+		}
+		if b.markdown != "" {
+			out = append(out, renderMarkdown(b.markdown, width)...)
 			continue
 		}
 		for _, line := range wrapDisplay(b.text, width) {

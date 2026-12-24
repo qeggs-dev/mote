@@ -61,7 +61,8 @@ func (u *vimUI) applyHistory(messages []llm.Message) {
 			u.log.append("[user] "+m.Content, logPlain)
 		case llm.RoleAssistant:
 			if strings.TrimSpace(m.Content) != "" {
-				u.log.append("[assistant] "+m.Content, logPlain)
+				u.log.append("[assistant]", logMeta)
+				u.log.appendMarkdown(m.Content)
 			}
 			for _, tc := range m.ToolCalls {
 				e := u.findToolByCallID(tc.ID)

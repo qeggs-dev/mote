@@ -26,8 +26,8 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 | `GET /version` | 无 | 可读版本与协议三元组；也是就绪探针 |
 | `GET /api/v1/status` | 是 | Host 状态：PID、启动时间、版本、协议、schema 版本、`locked`（锁定时仍可用） |
 | `POST /api/v1/shutdown` | 是 | 请求 Host 优雅关停，返回 202 与 `{"status":"shutting_down"}` |
-| `GET /api/v1/config` | 是 | 脱敏配置：`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、`password_set` |
-| `PUT /api/v1/config` | 是 | 写入模型/协议/思考强度/初始提示词；`api_key` 为空时保留原 key |
+| `GET /api/v1/config` | 是 | 脱敏配置：`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、当前模型生效的 `context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning`、`password_set` |
+| `PUT /api/v1/config` | 是 | 写入模型/协议/思考强度/初始提示词及该模型的上下文/推理回传设置；`api_key` 为空时保留原 key |
 | `GET /api/v1/sessions` | 是 | 会话列表（`updated_at` 降序） |
 | `POST /api/v1/sessions` | 是 | 创建会话；body 可选 `{"title":"..."}`；返回 201 |
 | `GET /api/v1/sessions/{id}/messages` | 是 | 会话元数据 + 模型可见消息 `messages` + 完整日志 `entries`（`seq` 升序） |
@@ -70,18 +70,20 @@ X-Mote-Protocol: 0.2.0
 `GET /api/v1/config`：
 
 ```json
-{"base_url":"https://api.example.test/v1","model":"example-model","api_key_set":true,"protocol":"openai","reasoning_effort":"high","system_prompt":"","password_set":false}
+{"base_url":"https://api.example.test/v1","model":"example-model","api_key_set":true,"protocol":"openai","reasoning_effort":"high","system_prompt":"","context_limit_tokens":128000,"compact_after_tokens":96000,"keep_recent_messages":100,"send_reasoning":false,"password_set":false}
 ```
 
 `PUT /api/v1/config` 请求体：
 
 ```json
-{"base_url":"https://api.example.test/v1","model":"example-model","api_key":"sk-...","protocol":"openai","reasoning_effort":"high","system_prompt":"You are a focused pair programmer."}
+{"base_url":"https://api.example.test/v1","model":"example-model","api_key":"sk-...","protocol":"openai","reasoning_effort":"high","system_prompt":"You are a focused pair programmer.","context_limit_tokens":200000,"compact_after_tokens":150000,"keep_recent_messages":50,"send_reasoning":false}
 ```
 
 - `base_url` 与 `model` 必填；`base_url` 必须是带 host 的 http(s) URL。
 - `api_key` 可选；为空/省略表示保留已保存的 key。响应从不包含 key，只有 `api_key_set`。
 - `protocol` 可选：`openai`（默认）/`anthropic`/`gemini`；省略保持原值。`reasoning_effort` 可选 `low`/`medium`/`high` 或显式空串清除；`system_prompt` 空串恢复内置默认。两者省略/null 保持原值，校验失败返回 400 且不写入任何字段。
+- 上下文与推理回传设置是**每模型**一份，存在 `settings` 的 `llm.model_context_profiles` JSON map 中；新值写入本次生效的 `model` 名下。`context_limit_tokens`（默认 128000，范围 1..4,000,000）、`compact_after_tokens`（默认 limit 的 75%=96000；`0` 表示自动 75%，必须 `<= context_limit_tokens`）、`keep_recent_messages`（默认 100，范围 0..1000）、`send_reasoning`（默认 false）。这些字段在 `ConfigUpdateRequest` 中是指针：省略或 JSON `null` 保留目标模型原值；旧客户端不发送它们不会清除 per-model 值。
+- 上下文解析优先级：该模型显式字段 > 环境变量回退（仅未显式设置的 limit/threshold）> built-in 默认。`PUT` 在写任何设置前校验字段及合并后的 `compact_after_tokens <= context_limit_tokens`，非法返回 400 `BAD_REQUEST` 且不产生部分写入。`GET` 返回当前模型生效的合并值。详见 [context-compaction.md](context-compaction.md)；`send_reasoning` 的 Provider 支持与限制见 [llm.md](llm.md)。
 - 配置存入 SQLite 的 `settings`；设置密码并锁定/正常退出后数据库整体加密，未设置密码则保持明文。未配置时对话返回 400 `CONFIG_REQUIRED`。
 - 锁定状态：除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock`、`POST /api/v1/shutdown` 之外的受保护端点返回 423 `HOST_LOCKED`。
 
@@ -117,7 +119,7 @@ X-Mote-Protocol: 0.2.0
 {"seq":5,"type":"assistant/message","time":"2026-01-02T03:04:08Z","data":{"content":"final assistant text","finish_reason":"stop"}}
 ```
 
-事件类型、只追加约束与审计 SQL 见 [session-log.md](session-log.md)。`assistant/message` 的 `reasoning` 会保存在日志里，但不会进入下一轮模型请求。自动上下文压缩会在 `entries` 中追加一条 `system/message`（`data.compaction:true`，可带 `original_messages`、`original_tokens`、`trigger_tokens`、`strategy`、`usage`）；它不删除旧条目，但 `messages` 与后续 Provider 请求会从最新压缩边界重建，只含摘要及之后的消息。阈值、环境变量与限制见 [context-compaction.md](context-compaction.md)。
+事件类型、只追加约束与审计 SQL 见 [session-log.md](session-log.md)。`assistant/message` 的 `reasoning` 始终保存在日志里；默认不会进入下一轮模型请求，只有该模型 `send_reasoning=true` 时才按协议回传（见 [llm.md](llm.md)）。自动上下文压缩会在 `entries` 中追加一条 `system/message`（`data.compaction:true`，含 `original_messages`、`original_tokens`、`trigger_tokens`、`strategy`、`usage`、`kept_messages`、`compaction_prompt`、`ack`、`ack_reasoning`、`continue_message`、`ack_usage` 等）：模型可见投影从最新边界重建为 **User 摘要 + 真实 assistant `Got It` ack + User `Continue the task.` + 安全保留的 recent tail**，然后接之后的消息。旧格式边界（无 `compaction_prompt`）保持只读兼容。阈值、环境变量与限制见 [context-compaction.md](context-compaction.md)。
 
 `assistant/message.duration_ms` 是该步 provider 调用的耗时（毫秒，最小 1ms，旧日志可缺省）；`usage.cache_hit_tokens` 是 `prompt_tokens` 中命中 prompt cache 的部分（provider 未报告时省略；DeepSeek 取顶层 `prompt_cache_hit_tokens`，OpenAI 取 `prompt_tokens_details.cached_tokens`）。它们供 WebUI 底部统计栏聚合，不进入模型上下文。
 
@@ -139,12 +141,12 @@ X-Mote-Protocol: 0.2.0
 ```
 
 - 文本为空 → 400 `BAD_REQUEST`；session 不存在 → 404 `NOT_FOUND`；未配置模型 → 400 `CONFIG_REQUIRED`。
-- `compactions` 是加法可选字段（`omitempty`，零值省略，仍在 0.2.0 兼容范围内）：本轮成功落盘的自动压缩摘要次数。`steps` 只计主 Provider 的 assistant 步数；`usage` 累计所有主调用及成功摘要调用的 token 用量。`messages` 是末尾的 model-visible 投影；若本轮发生过压缩，它从最新摘要边界开始。
+- `compactions` 是加法可选字段（`omitempty`，零值省略，仍在 0.2.0 兼容范围内）：本轮成功落盘的自动压缩次数（一次压缩包含一次摘要 + 一次真实 ack，计 1）。`steps` 只计主 Provider 的任务 assistant 步数，不含摘要与 ack 握手调用；`usage` 累计所有主调用及成功压缩的摘要/ack 调用 token 用量。`messages` 是末尾的 model-visible 投影；若本轮发生过压缩，它从最新摘要边界开始（新格式为 User 摘要 -> assistant ack -> User `Continue the task.` -> retained tail -> 后续消息）。
 - 对话是**同步**的：Provider 与工具调用全部完成后才返回；没有 SSE/streaming。
 - Host 以全局轮次互斥串行处理对话请求，避免同一时刻交错写入消息历史。
 - 如果客户端断开，请求 context 被取消，Agent 停止在下一个检查点。
 
-上下文预算覆盖是 Host 进程的环境变量（不是 HTTP 字段）：`MOTE_CONTEXT_LIMIT_TOKENS` 与 `MOTE_COMPACT_AFTER_TOKENS`。无效值会让 `POST .../messages` 返回 400 `CONFIG_REQUIRED`，详见 [context-compaction.md](context-compaction.md)。
+上下文预算的环境变量回退（不是 HTTP 字段）：`MOTE_CONTEXT_LIMIT_TOKENS` 与 `MOTE_COMPACT_AFTER_TOKENS`，只对没有显式配置该字段的模型生效；per-model 值优先。无效环境变量会让配置读取/修改与 `POST .../messages` 返回 400 `CONFIG_REQUIRED`，详见 [context-compaction.md](context-compaction.md)。
 
 新增错误码：`CONFLICT`（409，无活跃回合/插话队列满）、`HOST_LOCKED`（423，Host 已锁定）。
 

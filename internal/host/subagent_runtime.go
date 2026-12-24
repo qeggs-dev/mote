@@ -22,6 +22,7 @@ func (a *api) buildSubagentTool(provider llm.Provider, fileTools *agent.Registry
 		if err != nil {
 			return subagent.Result{}, fmt.Errorf("create subagent session: %w", err)
 		}
+		keepRecent := budget.KeepRecentMessages
 		child, err := agent.New(agent.Options{
 			Provider:           provider,
 			Store:              a.store,
@@ -30,6 +31,8 @@ func (a *api) buildSubagentTool(provider llm.Provider, fileTools *agent.Registry
 			MaxSteps:           defaultMaxSteps,
 			ContextLimitTokens: budget.ContextLimitTokens,
 			CompactAfterTokens: budget.CompactAfterTokens,
+			KeepRecentMessages: &keepRecent,
+			SendReasoning:      budget.SendReasoning,
 		})
 		if err != nil {
 			return subagent.Result{SessionID: childSess.ID}, fmt.Errorf("construct subagent: %w", err)

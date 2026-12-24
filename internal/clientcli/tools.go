@@ -127,7 +127,7 @@ func (u *vimUI) applyTurn(res wire.SendMessageResponse) {
 			switch m.Role {
 			case llm.RoleAssistant:
 				if strings.TrimSpace(m.Content) != "" {
-					u.log.append(m.Content, logPlain)
+					u.log.appendMarkdown(m.Content)
 					printed = true
 				}
 				for _, tc := range m.ToolCalls {
@@ -175,7 +175,7 @@ func (u *vimUI) applyTurn(res wire.SendMessageResponse) {
 		}
 	}
 	if !printed && res.Content != "" {
-		u.log.append(res.Content, logPlain)
+		u.log.appendMarkdown(res.Content)
 		printed = true
 	}
 	if !printed {

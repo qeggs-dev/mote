@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -100,4 +101,116 @@ func TestBuildSummaryRequestWithLargeHistoryStaysWithinConfiguredBudget(t *testi
 	if len(text) >= len(huge.Content) {
 		t.Fatalf("summary transcript was not shortened: %d >= %d", len(text), len(huge.Content))
 	}
+}
+
+func TestResolveKeepRecentMessagesDefaultsAndRange(t *testing.T) {
+	if got, err := resolveKeepRecentMessages(nil); err != nil || got != DefaultKeepRecentMessages {
+		t.Fatalf("nil keep-recent = %d, %v; want default 100", got, err)
+	}
+	for _, value := range []int{0, 1, 2, 50, 100, 1000} {
+		v := value
+		got, err := resolveKeepRecentMessages(&v)
+		if err != nil || got != value {
+			t.Errorf("resolveKeepRecentMessages(%d) = %d, %v", value, got, err)
+		}
+	}
+	for _, value := range []int{-1, 1001} {
+		v := value
+		if _, err := resolveKeepRecentMessages(&v); err == nil {
+			t.Errorf("resolveKeepRecentMessages(%d) accepted out-of-range value", value)
+		}
+	}
+}
+
+func TestSplitMessagesForCompactionSafeTailBoundaries(t *testing.T) {
+	u := func(text string) llm.Message { return llm.Message{Role: llm.RoleUser, Content: text} }
+	a := func(text string) llm.Message { return llm.Message{Role: llm.RoleAssistant, Content: text} }
+	tool := func(id string) llm.Message {
+		return llm.Message{Role: llm.RoleTool, ToolCallID: id, Name: "read_file", Content: "result " + id}
+	}
+	call := func(ids ...string) llm.Message {
+		m := llm.Message{Role: llm.RoleAssistant, Content: "calling"}
+		for _, id := range ids {
+			m.ToolCalls = append(m.ToolCalls, llm.ToolCall{ID: id, Name: "read_file", Arguments: "{}"})
+		}
+		return m
+	}
+	fn := func() []llm.Message {
+		return []llm.Message{u("U1"), a("A1"), u("U2"), call("t1", "t2"), tool("t1"), tool("t2"), u("U3"), a("A3")}
+	}
+
+	t.Run("keep zero summarizes all", func(t *testing.T) {
+		h := fn()
+		old, kept, ok := splitMessagesForCompaction(h, 0)
+		if !ok || len(old) != len(h) || len(kept) != 0 {
+			t.Fatalf("keep0: old=%d kept=%d ok=%v", len(old), len(kept), ok)
+		}
+	})
+	t.Run("nothing older when len <= keep", func(t *testing.T) {
+		if _, _, ok := splitMessagesForCompaction(fn(), 50); ok {
+			t.Fatal("keep=50 on 8-message history should have nothing to summarize")
+		}
+		if _, _, ok := splitMessagesForCompaction(nil, 0); ok {
+			t.Fatal("empty history should not compact")
+		}
+	})
+	t.Run("plain suffix of last two", func(t *testing.T) {
+		h := []llm.Message{u("U1"), a("A1"), u("U2"), a("A2"), u("U3")}
+		old, kept, ok := splitMessagesForCompaction(h, 2)
+		if !ok || !reflect.DeepEqual(old, h[:3]) || !reflect.DeepEqual(kept, h[3:]) {
+			t.Fatalf("keep2: old=%+v kept=%+v ok=%v", old, kept, ok)
+		}
+	})
+	t.Run("cut inside tool results expands back to assistant owner", func(t *testing.T) {
+		// Last 3 would be [tool t2, U3, A3]; move back to assistant call so both
+		// t1 and t2 results and the complete tool_calls are retained.
+		old, kept, ok := splitMessagesForCompaction(fn(), 3)
+		if !ok {
+			t.Fatal("expected safe tail")
+		}
+		if len(old) != 3 || len(kept) != 5 || kept[0].Role != llm.RoleAssistant || len(kept[0].ToolCalls) != 2 {
+			t.Fatalf("safe tail: old=%d kept=%d first=%+v", len(old), len(kept), kept[0])
+		}
+		if kept[1].Role != llm.RoleTool || kept[1].ToolCallID != "t1" || kept[2].Role != llm.RoleTool || kept[2].ToolCallID != "t2" {
+			t.Fatalf("paired results not kept: %+v", kept[:3])
+		}
+		if !validToolTail(kept) {
+			t.Fatal("retained tail is not structurally valid")
+		}
+	})
+	t.Run("cut at complete assistant tool call is valid", func(t *testing.T) {
+		// Last 5 is [call(t1,t2), tool t1, tool t2, U3, A3].
+		old, kept, ok := splitMessagesForCompaction(fn(), 5)
+		if !ok || len(old) != 3 || len(kept) != 5 || kept[0].Role != llm.RoleAssistant || !validToolTail(kept) {
+			t.Fatalf("keep5: old=%d kept=%d first=%+v ok=%v", len(old), len(kept), kept[0], ok)
+		}
+	})
+	t.Run("orphan leading tool is skipped", func(t *testing.T) {
+		h := []llm.Message{u("U1"), tool("orphan"), a("A1")}
+		old, kept, ok := splitMessagesForCompaction(h, 2)
+		if !ok || len(kept) != 1 || kept[0].Role != llm.RoleAssistant || len(old) != 2 {
+			t.Fatalf("orphan: old=%+v kept=%+v ok=%v", old, kept, ok)
+		}
+	})
+	t.Run("leading system note moves to old prefix", func(t *testing.T) {
+		h := []llm.Message{u("U1"), {Role: llm.RoleSystem, Content: "note"}, a("A1")}
+		old, kept, ok := splitMessagesForCompaction(h, 2)
+		if !ok || len(old) != 2 || len(kept) != 1 || kept[0].Role != llm.RoleAssistant {
+			t.Fatalf("system-start tail: old=%+v kept=%+v ok=%v", old, kept, ok)
+		}
+	})
+	t.Run("extension consuming all history falls back to summarize all", func(t *testing.T) {
+		h := []llm.Message{call("t1"), tool("t1"), u("U2")}
+		old, kept, ok := splitMessagesForCompaction(h, 2)
+		if !ok || len(old) != 3 || len(kept) != 0 {
+			t.Fatalf("fallback: old=%d kept=%d ok=%v", len(old), len(kept), ok)
+		}
+	})
+	t.Run("incomplete tool pairing keeps only a later safe suffix", func(t *testing.T) {
+		h := []llm.Message{u("U1"), a("A1"), u("U2"), call("t1", "t2"), tool("t1"), u("U3")}
+		old, kept, ok := splitMessagesForCompaction(h, 4)
+		if !ok || len(kept) != 1 || kept[0].Role != llm.RoleUser || kept[0].Content != "U3" || len(old) != 5 {
+			t.Fatalf("incomplete pairing should shrink tail to [U3]: old=%+v kept=%+v ok=%v", old, kept, ok)
+		}
+	})
 }

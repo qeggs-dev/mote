@@ -357,6 +357,10 @@ pre {
 .field input:focus, .field select:focus, .field textarea:focus { border-color: var(--accent); }
 .field input:focus-visible, .field select:focus-visible, .field textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .field input:disabled { opacity: 0.6; cursor: default; }
+.field.toggle-field { flex-direction: row; align-items: center; justify-content: space-between; gap: 14px; }
+.toggle-copy { display: flex; flex-direction: column; gap: 4px; }
+.toggle-copy > span { font-weight: 500; font-size: 12px; color: var(--ink-secondary); }
+.field input[type="checkbox"] { width: 18px; height: 18px; padding: 0; flex: 0 0 auto; accent-color: var(--accent); }
 .hint { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.55; }
 .form-message { margin: 0; padding: 8px 11px; border-radius: 10px; font-size: 13px; border: 1px solid var(--err-line); background: var(--err-soft); color: var(--err); overflow-wrap: anywhere; }
 .form-message.ok { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok-ink); }

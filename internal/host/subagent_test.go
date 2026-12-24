@@ -446,12 +446,21 @@ func TestHostSubagentInheritsCompactionBudget(t *testing.T) {
 			}
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("CHILD_BRIEF: note read; report pending", 800, 100))
 		case 4:
+			if len(names) != 0 {
+				t.Errorf("child ack request tools = %v, want none", names)
+			}
 			msgs := openAIRequestMessages(decoded)
-			if len(names) != 4 || len(msgs) != 2 || msgs[1]["role"] != "system" || msgs[1]["content"] != "CHILD_BRIEF: note read; report pending" {
-				t.Errorf("child post-compaction request = %d tools, %+v; want files only + child brief", len(names), msgs)
+			if len(msgs) != 2 || msgs[1]["role"] != "user" || !strings.Contains(openAIRequestMessageText(msgs[1]), "CHILD_BRIEF: note read; report pending") || !strings.Contains(openAIRequestMessageText(msgs[1]), "Got It") {
+				t.Errorf("child ack request messages = %+v", msgs)
+			}
+			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("Got It", 10, 2))
+		case 5:
+			msgs := openAIRequestMessages(decoded)
+			if len(names) != 4 || len(msgs) != 4 || msgs[1]["role"] != "user" || !strings.Contains(openAIRequestMessageText(msgs[1]), "CHILD_BRIEF: note read; report pending") || msgs[2]["role"] != "assistant" || msgs[2]["content"] != "Got It" || msgs[3]["role"] != "user" || msgs[3]["content"] != sessionlog.CompactionContinueMessage {
+				t.Errorf("child post-compaction request = %d tools, %+v; want files only + child summary handshake", len(names), msgs)
 			}
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("CHILD_FINAL", 50, 10))
-		case 5:
+		case 6:
 			if len(names) != 5 || !requestToolNamesContain(names, "subagent") {
 				t.Errorf("parent second request tools = %v, want subagent again", names)
 			}
@@ -467,7 +476,8 @@ func TestHostSubagentInheritsCompactionBudget(t *testing.T) {
 	}))
 	defer provider.Close()
 	h := a.Handler()
-	if w := jsonCall(t, h, http.MethodPut, "/api/v1/config", wire.ConfigUpdateRequest{BaseURL: provider.URL + "/v1", Model: "fake-model", APIKey: "sk-test"}); w.Code != http.StatusOK {
+	keepZero := 0
+	if w := jsonCall(t, h, http.MethodPut, "/api/v1/config", wire.ConfigUpdateRequest{BaseURL: provider.URL + "/v1", Model: "fake-model", APIKey: "sk-test", KeepRecentMessages: &keepZero}); w.Code != http.StatusOK {
 		t.Fatalf("config = %d %s", w.Code, w.Body.String())
 	}
 	created := jsonCall(t, h, http.MethodPost, "/api/v1/sessions", wire.CreateSessionRequest{Title: "parent compaction inheritance"})
@@ -525,17 +535,17 @@ func TestHostSubagentInheritsCompactionBudget(t *testing.T) {
 	if err := sessionlog.DecodeData(childLog[4], &boundary); err != nil {
 		t.Fatal(err)
 	}
-	if !boundary.Compaction || boundary.TriggerTokens != 10000 || boundary.Text != "CHILD_BRIEF: note read; report pending" {
+	if !boundary.Compaction || boundary.TriggerTokens != 10000 || boundary.Text != "CHILD_BRIEF: note read; report pending" || boundary.Ack != "Got It" || boundary.ContinueMessage != sessionlog.CompactionContinueMessage {
 		t.Fatalf("child compaction boundary = %+v", boundary)
 	}
 	childMessages, err := st.ListModelMessages(context.Background(), childID)
-	if err != nil || len(childMessages) != 2 || childMessages[0].Role != "system" || childMessages[0].Content != "CHILD_BRIEF: note read; report pending" || childMessages[1].Content != "CHILD_FINAL" {
-		t.Fatalf("child projection = %+v, %v; want brief + final", childMessages, err)
+	if err != nil || len(childMessages) != 4 || childMessages[0].Role != "user" || !strings.Contains(childMessages[0].Content, "CHILD_BRIEF: note read; report pending") || childMessages[1].Role != "assistant" || childMessages[1].Content != "Got It" || childMessages[2].Role != "user" || childMessages[2].Content != sessionlog.CompactionContinueMessage || childMessages[3].Content != "CHILD_FINAL" {
+		t.Fatalf("child projection = %+v, %v; want summary handshake + final", childMessages, err)
 	}
 	mu.Lock()
 	count := len(requests)
 	mu.Unlock()
-	if count != 5 {
-		t.Fatalf("provider requests = %d, want 5 (parent, child main, child summary, child main, parent)", count)
+	if count != 6 {
+		t.Fatalf("provider requests = %d, want 6 (parent, child main, child summary, child ack, child main, parent)", count)
 	}
 }

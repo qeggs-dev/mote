@@ -16,6 +16,13 @@ import (
 	"github.com/qeggs-dev/mote/internal/wire"
 )
 
+// CLI interface mode names accepted by Options.Mode, --cli-mode and
+// MOTE_CLI_MODE.
+const (
+	CLIModeTUI  = "tui"
+	CLIModeANSI = "ansi"
+)
+
 // Options holds the CLI Client's injected environment and streams.
 type Options struct {
 	HostURL string
@@ -29,6 +36,32 @@ type Options struct {
 	// Streams that are not interactive TTYs always use line mode regardless
 	// of this flag.
 	Classic bool
+
+	// Mode selects the interface: "tui" (the interactive full-screen prompt on
+	// TTYs) or "ansi" (the classic line-oriented compatibility mode). "ansi"
+	// never enters raw mode / the alternate screen, never emits ANSI Escape, and
+	// does not Markdown-render assistant text, even when stdin and stdout are
+	// terminals. Empty keeps legacy behavior: Classic or ForceClassic select
+	// line mode, otherwise TTY detection does.
+	Mode string
+
+	// ForceClassic forces the classic line-oriented interface even when TTY
+	// detection reports an interactive terminal. It is the explicit, testable
+	// override for callers that must never enter the full-screen prompt.
+	ForceClassic bool
+}
+
+// forcedClassic resolves the requested mode and reports whether the caller
+// explicitly opted into the classic line interface.
+func (o Options) forcedClassic() (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(o.Mode)) {
+	case CLIModeANSI:
+		return true, nil
+	case CLIModeTUI, "":
+		return o.Classic || o.ForceClassic, nil
+	default:
+		return false, failure.New(failure.Usage, "invalid CLI mode %q (want tui or ansi)", o.Mode)
+	}
 }
 
 type repl struct {
@@ -53,6 +86,10 @@ func Run(ctx context.Context, opts Options) error {
 	if opts.Err == nil {
 		opts.Err = os.Stderr
 	}
+	forcedClassic, err := opts.forcedClassic()
+	if err != nil {
+		return err
+	}
 	hostURL := opts.HostURL
 	if hostURL == "" {
 		hostURL = os.Getenv("MOTE_HOST_URL")
@@ -75,7 +112,7 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	useVim := !opts.Classic && isInteractiveTTY(opts.In, opts.Out)
+	useVim := !forcedClassic && isInteractiveTTY(opts.In, opts.Out)
 	startupOut := opts.Out
 	var startup bytes.Buffer
 	if useVim {
@@ -205,7 +242,9 @@ func printConfigSummary(w io.Writer, cfg wire.ConfigResponse) {
 	}
 }
 
-func isTerminal(r io.Reader) bool {
+// isTerminal is a variable so tests can exercise the line-mode prompt
+// without a real console.
+var isTerminal = func(r io.Reader) bool {
 	f, ok := r.(*os.File)
 	if !ok {
 		return false

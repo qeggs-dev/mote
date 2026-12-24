@@ -50,6 +50,7 @@ WebUI 的亮色主题以**亮白画布**为底（`#ffffff`），侧栏与低层 
 左下角侧边栏底部的「设置」按钮打开扩展后的设置弹窗（原 `#config-panel` 模态，内部滚动分组）：
 
 - **模型**：协议 `<select id="config-protocol">`（`openai` 兼容 Chat Completions / `anthropic` Messages / `gemini` generateContent）、Base URL、Model、API Key（始终空白，留空保持旧 key，不回显）、思考强度 `<select id="config-reasoning">`（默认 / low / medium / high）、初始系统提示词 `<textarea id="config-system-prompt">`（空=内置默认；非空覆盖角色描述但 Host 仍追加每次工具调用必须带 `description` 的规则）。保存走 `PUT /api/ui/config`；GET 回填新字段；`password_set` 决定安全区状态。
+- **上下文压缩（每模型）**：三个数字输入与一个开关——`#config-context-limit`（`context_limit_tokens`，默认 128000，1..4,000,000）、`#config-compact-after`（`compact_after_tokens`，默认上限的 75%；0 或留空在前端提交 0，由 Host 取 75%）、`#config-keep-recent`（`keep_recent_messages`，默认 100，0..1000）、`#config-send-reasoning`（`send_reasoning` checkbox，默认关闭，回传此前 assistant 的 reasoning 到后续模型请求，见 [llm.md](llm.md)）。表单有 12 语言帮助文案，提示这些值按模型名分别保存；前端提交前校验整数范围与阈值 `<=` 上限，不合法只显示本地化错误且不发 PUT；保存成功用响应回填生效值（阈值 0 会显示 Host 返回的 75% 实际值）。仅改模型名且未改动上下文数值时，payload 不带这四个字段，让 Host 返回/加载目标模型已存设置；编辑了任一字段则整组发到新模型名下。旧客户端省略这些字段时 Host 保留 per-model 值。
 - **外观**：`<select id="config-theme">` 跟随系统 / 浅色 / 深色，保存在 `localStorage["mote.theme"]`，即时在 `<html data-theme="…">` 生效并在下次打开恢复；`system` 使用 `prefers-color-scheme`。CSS 对 `data-theme` 强制亮/暗 token，保留与 DSH 相同的配色、细描边与系统字体。
 - **安全**：显示 `password_set` 状态；当前密码（已设置时必填）与新密码（password input，均不写 localStorage/日志；提交后清空）。「保存密码」调用 `PUT /api/ui/security/password`；「移除密码」提交空 `new_password`。已设置后改密码/移除都要当前密码。「立即锁定 Host」在已设密码时可用：`POST /api/ui/lock` 成功后清空界面会话、消息与密码字段，进入全屏锁定屏。
 - **锁定屏** `#lock-screen`：页面启动 `GET /api/ui/status` 若 `locked:true`（包括 Host 因加密数据库重启后直接处于锁定态），或刚点立即锁定，即显示密码输入与解锁按钮。此时只调用 `POST /api/ui/unlock`；错误显示本地化错误，成功后重新拉 status / config / 会话并恢复 UI。锁定时 status 的 `schema_version` 为 0。
@@ -59,7 +60,7 @@ WebUI 的亮色主题以**亮白画布**为底（`#ffffff`），侧栏与低层 
 
 ## 界面语言（i18n）
 
-WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，在页面中先于 app.js 加载）里，支持 **12 种常见语言**：`zh-CN` 简体中文、`zh-TW` 繁體中文、`en` English、`ja` 日本語、`ko` 한국어、`es` Español、`fr` Français、`de` Deutsch、`it` Italiano、`pt-BR` Português (Brasil)、`ru` Русский、`vi` Tiếng Việt。英文是最终 fallback；每个 locale 有同一套 145 个 key，支持 `{name}` 占位符插值、缺失 key 回退英文、显式指定 locale 后立即重绘。
+WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，在页面中先于 app.js 加载）里，支持 **12 种常见语言**：`zh-CN` 简体中文、`zh-TW` 繁體中文、`en` English、`ja` 日本語、`ko` 한국어、`es` Español、`fr` Français、`de` Deutsch、`it` Italiano、`pt-BR` Português (Brasil)、`ru` Русский、`vi` Tiếng Việt。英文是最终 fallback；每个 locale 有同一套 158 个 key，支持 `{name}` 占位符插值、缺失 key 回退英文、显式指定 locale 后立即重绘。
 
 - **locale 选择优先级**：URL 查询参数 `?lang=…`（允许 `zh`、`zh-Hans`、`zh-Hant`、`zh-HK`、`pt`、`en-US` 等别名）→ 上次选择保存在 `localStorage["mote.locale"]`（只存语言偏好）→ `navigator.languages / navigator.language` → 英文。首次 `/?key=…&lang=ja` 的 key 兑换 303 会只去掉 `key` 并保留 `lang` 等查询参数；加载时与切换后都用 `history.replaceState` 把 `lang` 写入当前 URL（不增加历史项），并同步 `<html lang>`。
 - 顶栏的 `<select id="lang-select">` 用各自 native 名称列出 12 种语言，切换时即时更新状态条、会话列表/空态、消息折叠块的提示与按钮、配置面板、错误与占位文案，以及日期/数字格式（`toLocaleString`），不 reload 页面。页面 HTML 中保留中文 fallback 文本与 `data-i18n` / `data-i18n-placeholder` / `data-i18n-aria-label` 属性，脚本加载后按当前 locale 应用。
@@ -74,8 +75,8 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /api/ui/status` | Host 状态 + WebUI 版本 |
-| `GET /api/ui/config` | `{base_url, model, api_key_set}` |
-| `PUT /api/ui/config` | `{base_url, model, api_key?}` → 新的脱敏 config |
+| `GET /api/ui/config` | 脱敏配置（`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、`context_limit_tokens`、`compact_after_tokens`、`keep_recent_messages`、`send_reasoning`、`password_set`） |
+| `PUT /api/ui/config` | 配置更新请求代理到 Host `/api/v1/config`（上下文/推理开关等指针字段原样转发）；返回新的脱敏生效 config |
 | `GET /api/ui/sessions` | `{sessions:[Session...]}` |
 | `POST /api/ui/sessions` | `{title}` → 201 `{session}` |
 | `GET /api/ui/sessions/{id}/messages` | `{session, messages:[...model-visible...], entries:[...完整 session_log...]}` |
@@ -89,6 +90,6 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 
 ## 测试
 
-`go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程（含 `entries`）、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env；`theme_test.go` 固定 DSH 亮/暗 token；`log_render_test.go` 同时做源码级断言和 Node 最小 DOM harness（node 不存在时跳过），验证工具调用+结果在同一 `<details class="tool-group">` 默认折叠、思维链默认折叠且 summary 为折叠空白后的单行预览（含换行后下一行开头、无实际换行符）、展开 pre 的原文精确保留、孤儿/未完成/错误/截断标注、seq 顺序、summary 的单行省略 CSS、直角单调样式、折叠摘要中 description 展示和旧数据回退、底部统计栏的 `computeSessionStats`/渲染断言；i18n 测试见下节；`settings_runtime_test.go` 的 Node harness 在 mock DOM 上覆盖设置字段回填与保存、主题切换持久化、密码/锁定/解锁、锁定态启动、插话乐观气泡与导出下载。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图；设置 `MOTE_EDGE_FORCE_DARK=1` 会加 `--force-dark-mode` 验证暗色主题；设置 `MOTE_WEBUI_LANG`（如 `en`、`ja`、`zh-CN`）会加到 WebUI URL 的 `lang` 查询参数并在 DOM 中断言相应语言的标签。2026-12-24 已用此方式在 Edge headless 下验证 zh-CN 亮色、en 亮色与 ja 暗色界面（含操作描述摘要与底部统计栏的本地化数值），并保存截图。2026-12-24 亮色与暗色都在本机 Edge headless 下通过了 DOM 冒烟并截图检查（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动差异回归。
+`go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程（含 `entries`）、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env；`theme_test.go` 固定 DSH 亮/暗 token；`log_render_test.go` 同时做源码级断言和 Node 最小 DOM harness（node 不存在时跳过），验证工具调用+结果在同一 `<details class="tool-group">` 默认折叠、思维链默认折叠且 summary 为折叠空白后的单行预览（含换行后下一行开头、无实际换行符）、展开 pre 的原文精确保留、孤儿/未完成/错误/截断标注、seq 顺序、summary 的单行省略 CSS、直角单调样式、折叠摘要中 description 展示和旧数据回退、底部统计栏的 `computeSessionStats`/渲染断言；i18n 测试见下节；`settings_runtime_test.go` 的 Node harness 在 mock DOM 上覆盖设置字段回填与保存、主题切换持久化、密码/锁定/解锁、锁定态启动、插话乐观气泡、导出下载，以及三项上下文输入/`send_reasoning` 开关的默认/回填、保存 payload、阈值 0 自动 75% 回写、三段前端校验、模型切换省略未改字段与 per-model 互不影响。`api_test.go` 另验证浏览器 API 对 4 个新配置字段的转发、默认值、切换模型独立性、省略字段保持与 Host 错误透传。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图；设置 `MOTE_EDGE_FORCE_DARK=1` 会加 `--force-dark-mode` 验证暗色主题；设置 `MOTE_WEBUI_LANG`（如 `en`、`ja`、`zh-CN`）会加到 WebUI URL 的 `lang` 查询参数并在 DOM 中断言相应语言的标签。2026-12-24 已用此方式在 Edge headless 下验证 zh-CN 亮色、en 亮色与 ja 暗色界面（含操作描述摘要与底部统计栏的本地化数值），并保存截图。2026-12-24 亮色与暗色都在本机 Edge headless 下通过了 DOM 冒烟并截图检查（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动差异回归。
 
 `internal/e2e.TestWebUIBrowserAPIDrivesRealHostAndEditsFile` 用真实编译的 `mote` Host 进程 + 回环 WebUI 运行 + `httptest` 假 OpenAI 服务验证：cookie 登录 → 配置 → 创建会话 → 发消息 → Agent 调用 `edit_file` 改写工作目录文件 → 历史持久化；假 Provider 的 usage 带 `prompt_cache_hit_tokens`，并验证 `duration_ms`、cache 聚合和浏览器 DOM 中的统计栏（1 轮 2 步、80% 缓存命中、总计 38、上下文 20 tok）。

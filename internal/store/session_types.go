@@ -12,11 +12,12 @@ type Session struct {
 // whole database file is encrypted at rest while locked; otherwise all data is
 // plain text by design.
 const (
-	SettingLLMBaseURL         = "llm.base_url"
-	SettingLLMModel           = "llm.model"
-	SettingLLMAPIKey          = "llm.api_key"
-	SettingLLMProtocol        = "llm.protocol"
-	SettingLLMReasoningEffort = "llm.reasoning_effort"
-	SettingSystemPrompt       = "system.prompt"
-	SettingPasswordSet        = "security.password_set"
+	SettingLLMBaseURL           = "llm.base_url"
+	SettingLLMModel             = "llm.model"
+	SettingLLMAPIKey            = "llm.api_key"
+	SettingLLMProtocol          = "llm.protocol"
+	SettingLLMReasoningEffort   = "llm.reasoning_effort"
+	SettingSystemPrompt         = "system.prompt"
+	SettingModelContextProfiles = "llm.model_context_profiles"
+	SettingPasswordSet          = "security.password_set"
 )

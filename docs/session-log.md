@@ -31,7 +31,7 @@ END;
 
 | type | data |
 |---|---|
-| `system/message` | `{"text":"..."}`（普通系统消息 / v2 迁移）；自动压缩时带 `compaction:true` 及原 token/策略等元数据（见下） |
+| `system/message` | `{"text":"..."}`（普通系统消息 / v2 迁移）；自动压缩时带 `compaction:true`、摘要握手、保留 tail 及用量元数据（见下） |
 | `user/message` | `{"text":"用户输入"}` |
 | `assistant/message` | `{"content":"...","reasoning":"...","tool_calls":[{"id","name","arguments"}],"finish_reason":"...","usage":{...},"duration_ms":1200}`；各项按需出现 |
 | `tool/call` | `{"call_id":"call_1","name":"edit_file","arguments":"{...}"}` |
@@ -39,42 +39,45 @@ END;
 
 一轮 Send 的追加顺序：`user/message` → `assistant/message` → 对每个 tool call 依次追加 `tool/call`、执行工具、追加 `tool/result` → 下一轮 `assistant/message`，直到某个 assistant 没有 tool_calls。模型调用失败、被取消或超过步数时，已经追加的行保留；不会回滚或改写。
 
-- `assistant/message` 的 `reasoning` 来自 OpenAI 兼容响应的 `reasoning_content`（没有时回退到 `reasoning` 字段），原样保存供审计。
+- `assistant/message` 的 `reasoning` 来自 OpenAI 兼容响应的 `reasoning_content`（没有时回退到 `reasoning` 字段），各协议响应解析出的思考文本也会保存，原样供审计；默认不进入模型请求，只有该模型 `send_reasoning=true` 才回传（见 [llm.md](llm.md)）。
 - `assistant/message.usage` 保存 provider 的 token 计数（`prompt_tokens`/`completion_tokens`/`total_tokens`）；当 provider 报告缓存命中时还有 `cache_hit_tokens`（`prompt_tokens` 的一部分；DeepSeek 顶层 `prompt_cache_hit_tokens` 优先，否则 OpenAI `prompt_tokens_details.cached_tokens`）。`duration_ms` 是这一步模型调用的实际耗时（毫秒，最小 1ms）。旧日志或 v2→v3 迁移行没有这两个字段；WebUI 的底部统计栏在它们缺失时省略 tok/s 或缓存命中，并继续显示其它可算的指标。
 - `tool/call` 是显式的调用记录（方便按行审计，也与 assistant 上的 `tool_calls` 对应）；`tool/result` 记录工具实际返回或错误文本及 `is_error`。
 - 每个工具调用都必须带必填 `description` 操作描述（写在 `tool/call.data.arguments` 的原始 JSON 中，英文参数说明）；有效描述的 `tool/result.content` 以 `Purpose: <description>` 行开头，因此 UI 折叠摘要和审计查询都能直接读出这次操作用途。
 
 ## 模型可见上下文（Model-Messages 投影）
 
-`Store.ListModelMessages` **在 SQL 里只选择** `system/message`、`user/message`、`assistant/message`、`tool/result` 四种行（不读也没有加载 reasoning 或 tool/call 行），再经 `sessionlog.ModelMessages` 投影为 Provider 的聊天消息：
+`Store.ListModelMessages` 与 `Store.ListModelMessagesWithReasoning` 都**在 SQL 里只选择** `system/message`、`user/message`、`assistant/message`、`tool/result` 四种行（tool/call 行不会加载），再经 `sessionlog.ModelMessages` / `ModelMessagesWithReasoning(entries, includeReasoning)` 投影为 Provider 的聊天消息：
 
 - `user/message` → `llm.Message{role:"user",content:text}`
-- `system/message` → `llm.Message{role:"system",content:text}`；若 `compaction:true`，先丢弃此前已投影的全部消息，再从该摘要重建可见上下文（最新边界胜出）。旧的无 `compaction` 系统文案与 v2 迁移不触发重置。
-- `assistant/message` → `llm.Message{role:"assistant",content, tool_calls}`；**不复制 `reasoning`**，也不带 usage/finish_reason
+- 普通 `system/message`（包括 v2 迁移）→ `llm.Message{role:"system",content:text}`，不触发重置。
+- `assistant/message` → `llm.Message{role:"assistant",content,tool_calls}`；默认 `ModelMessages` **不复制 `reasoning`**，也不带 usage/finish_reason。只有显式 `ModelMessagesWithReasoning(...,true)`（Agent 的 `SendReasoning` 路径使用）才复制 reasoning。
 - `tool/result` → `llm.Message{role:"tool", content, tool_call_id:call_id, name}`
 - `tool/call`、未知的未来事件 → 不进入模型上下文
+- 新版 Compaction 边界（`compaction:true` 且 `compaction_prompt` 非空）→ 丢弃此前全部投影，再按 `[User 摘要消息, Assistant 实际 ack, User Continue the task.] + kept_messages` 重建；之后继续投影后续事件，多个边界取最新。详见下节。
+- 旧版 Compaction 边界（无 `compaction_prompt`）保持只读兼容：丢弃此前投影，以 `RoleSystem(text)` + `kept_messages` 重建。
 
-因此 Provider 请求中的历史不包含思维链；`POST .../messages` 返回的 `messages` 也是这个 model-visible 投影，而 `entries` 才是完整日志。
+因此默认 `ListModelMessages` 不含思维链；`POST /api/v1/sessions` 的 `messages` 与 `GET .../messages` 也使用这个 reasoning-free 投影，而 `entries` 才是完整日志。Agent 内部为了 `send_reasoning` 与 `kept_messages` 会加载 reasoning-inclusive 版本，但对 Provider 的请求只在该模型 `send_reasoning=true` 时携带 Reasoning（见 [llm.md](llm.md)）。`ModelMessages` 的默认行为保持旧测试的“不重放 reasoning”。
 
 ## 自动压缩边界（Compaction）
 
-Agent 达到上下文阈值时，会用同一 Provider 发一次无工具摘要请求，并把摘要结果追加为 `system/message`。它**不是**可变摘要或覆盖旧行：完整旧日志继续保留，只在 `ModelMessages` 投影中建立新的起点。
+Agent 达到上下文阈值时，会先用同一 Provider 的一次无工具摘要请求总结旧前缀，然后真实调用主模型确认 User 摘要（通常回复 `Got It`），成功后由系统填入 User `Continue the task.`。整个握手和保留尾段追加为一条 `system/message` 边界。它**不是**可变摘要或覆盖旧行：完整旧日志继续保留，只在 `ModelMessages` 投影中建立新的起点。
 
 ```json
-{"text":"continuation brief …","compaction":true,"original_messages":3,"original_tokens":12100,"trigger_tokens":96000,"strategy":"summary","usage":{"prompt_tokens":800,"completion_tokens":100,"total_tokens":900}}
+{"text":"continuation brief …","compaction":true,"original_messages":5,"original_tokens":12100,"trigger_tokens":96000,"strategy":"summary","usage":{"prompt_tokens":800,"completion_tokens":100,"total_tokens":900},"kept_messages":[{"role":"assistant","content":"…","tool_calls":[{"id":"c1","name":"read_file","arguments":"{}"}]},{"role":"tool","content":"…","tool_call_id":"c1","name":"read_file"}],"compaction_prompt":"The earlier conversation was compacted … If you understand this summary, reply with \"Got It\" …","ack":"Got It","ack_reasoning":"…","continue_message":"Continue the task.","ack_usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}
 ```
 
-- `compaction:true` 是唯一的重置标志；普通 `system/message` 没有该字段。
-- `original_messages` 是被替换的模型可见消息条数；`original_tokens` 是触发时的估算/校正 prompt token 数；`trigger_tokens` 是生效阈值；`strategy` 当前为 `summary`；`usage` 是该次摘要调用的 token 用量。
-- `sessionlog.ModelMessages` 遇到边界时丢弃该条之前的全部投影，保留摘要及之后的全部可见消息；多个边界取最新一个。
-- Agent 下一轮请求由顶层系统提示 + 摘要 + 边界之后的新消息组成，reasoning 仍不重放。
-- 摘要调用失败、取消或空响应不会追加边界；详见 [context-compaction.md](context-compaction.md)（触发阈值、默认值、环境变量、失败语义、用量与已知限制）。
+- `compaction:true` 是重置标志；普通 `system/message` 没有该字段。`text` 是摘要生成调用的原始 content（审计/UI 中此事件仍按 system 渲染）。
+- `original_messages` 是被摘要的旧消息条数（不含 kept tail）；`original_tokens` 是触发时的估算/校正 prompt token 数；`trigger_tokens` 是生效阈值；`strategy` 当前为 `summary`；`usage` 是摘要生成调用用量；`ack_usage` 是真实确认调用用量。
+- `kept_messages` 是合法的近期模型可见消息后缀（默认最多 100 条，工具调用/结果成对，可因安全边界多保留若干条，也含保留的 reasoning 字段）；`compaction_prompt` 是发给主模型的实际 User 摘要消息全文（含 `Got It` 指示）；`ack` 是真实 assistant 回复；`ack_reasoning` 是 ack 的 reasoning；`continue_message` 固定为 `Continue the task.`。
+- 新格式 `ModelMessages` 重建为 `RoleUser(compaction_prompt)` → `RoleAssistant(ack)` → `RoleUser(continue_message)` → `kept_messages` → 边界后的普通事件；旧格式（无 `compaction_prompt`）仍为 `RoleSystem(text)` + `kept_messages`。多个边界取最新一个。
+- Agent 下一轮请求由顶层系统提示 + 上述 User/assistant 握手 + kept tail + 之后的新消息组成；`send_reasoning=true` 时 ack/kept/后续 assistant 的 reasoning 按 [llm.md](llm.md) 回传，否则仍不重放。
+- 摘要、ack 失败/空响应/取消不会追加边界或 Continue；详见 [context-compaction.md](context-compaction.md)（按模型阈值/默认值、环境变量、尾段安全规则、握手、失败语义、用量与限制）。
 
 ## HTTP 响应
 
 `GET /api/v1/sessions/{id}/messages` 与 `POST /api/v1/sessions/{id}/messages` 都返回：
 
-- `messages`：model-visible 上下文（user / assistant / tool；无 reasoning）
+- `messages`：默认 reasoning-free 的 model-visible 投影（user / assistant / tool；新压缩后是 User 摘要 → assistant ack → User `Continue the task.` → kept tail → 后续；旧压缩边界则保留 legacy system 摘要）
 - `entries`：完整 `session_log`，按 `seq` 升序；每项为 `{"seq","type","time","data"}`
 
 CLI 继续使用 `messages`；WebUI 用 `entries` 渲染折叠的思维链和「工具调用 + 结果」组。
@@ -87,7 +90,7 @@ CLI 继续使用 `messages`；WebUI 用 `entries` 渲染折叠的思维链和「
 -- 按顺序看某个会话的全部行
 SELECT seq, type, time, data FROM session_log WHERE session_id = :session ORDER BY seq;
 
--- 只看思维链（不会进入模型上下文）
+-- 只看思维链（默认不进入模型上下文；仅该模型 send_reasoning=true 时回传）
 SELECT seq, json_extract(data, '$.reasoning') AS reasoning
   FROM session_log
  WHERE session_id = :session AND type = 'assistant/message' AND json_extract(data, '$.reasoning') IS NOT NULL

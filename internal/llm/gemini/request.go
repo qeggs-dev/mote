@@ -24,7 +24,8 @@ type wireContent struct {
 }
 
 type wireTextPart struct {
-	Text string `json:"text"`
+	Text    string `json:"text"`
+	Thought bool   `json:"thought,omitempty"`
 }
 
 type wireFunctionCallPart struct {
@@ -105,6 +106,9 @@ func buildGenerateContentRequest(effort string, req llm.Request) (generateConten
 			}
 		case llm.RoleAssistant:
 			var parts []any
+			if req.SendReasoning && message.Reasoning != "" {
+				parts = append(parts, wireTextPart{Text: message.Reasoning, Thought: true})
+			}
 			if message.Content != "" {
 				parts = append(parts, wireTextPart{Text: message.Content})
 			}

@@ -359,11 +359,13 @@ func (a *api) readLLMConfig(ctx context.Context) (llmConfig, error) {
 	}, nil
 }
 
-func configResponseOf(cfg llmConfig) wire.ConfigResponse {
+func configResponseOf(cfg llmConfig, budget contextBudget) wire.ConfigResponse {
 	return wire.ConfigResponse{
 		BaseURL: cfg.BaseURL, Model: cfg.Model, APIKeySet: cfg.APIKey != "",
 		Protocol: cfg.Protocol, ReasoningEffort: cfg.ReasoningEffort,
-		SystemPrompt: cfg.SystemPrompt, PasswordSet: cfg.PasswordSet,
+		SystemPrompt:       cfg.SystemPrompt,
+		ContextLimitTokens: budget.ContextLimitTokens, CompactAfterTokens: budget.CompactAfterTokens,
+		KeepRecentMessages: budget.KeepRecentMessages, SendReasoning: budget.SendReasoning, PasswordSet: cfg.PasswordSet,
 	}
 }
 
@@ -373,7 +375,12 @@ func (a *api) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, configResponseOf(cfg))
+	budget, err := a.effectiveContextForModel(r.Context(), cfg.Model)
+	if err != nil {
+		writeFailure(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, configResponseOf(cfg, budget))
 }
 
 func validLLMBaseURL(raw string) bool {
@@ -435,6 +442,37 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		systemPrompt = candidate
 	}
+	// Per-model context settings are validated against the effective new model
+	// name before any setting is written. Omitted or null pointer fields keep the
+	// target model's existing profile; old clients never clear them.
+	envBudget, err := contextBudgetFromOS()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, failure.New(failure.ConfigurationRequired, "invalid context budget environment: %v", err))
+		return
+	}
+	profiles, err := a.readModelContextProfiles(ctx)
+	if err != nil {
+		writeFailure(w, err)
+		return
+	}
+	profile := cloneModelContextProfile(profiles[in.Model])
+	contextChanged := in.ContextLimitTokens != nil || in.CompactAfterTokens != nil || in.KeepRecentMessages != nil || in.SendReasoning != nil
+	if in.ContextLimitTokens != nil {
+		profile.ContextLimitTokens = intPtr(*in.ContextLimitTokens)
+	}
+	if in.CompactAfterTokens != nil {
+		profile.CompactAfterTokens = intPtr(*in.CompactAfterTokens)
+	}
+	if in.KeepRecentMessages != nil {
+		profile.KeepRecentMessages = intPtr(*in.KeepRecentMessages)
+	}
+	if in.SendReasoning != nil {
+		profile.SendReasoning = boolPtr(*in.SendReasoning)
+	}
+	if _, err := resolveContextSettings(profile, envBudget); err != nil {
+		writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid context settings: %v", err))
+		return
+	}
 	// All validation passed; apply the update.
 	for _, kv := range []struct{ key, value string }{
 		{store.SettingLLMBaseURL, in.BaseURL},
@@ -464,12 +502,24 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if contextChanged {
+		profiles[in.Model] = profile
+		if err := a.writeModelContextProfiles(ctx, profiles); err != nil {
+			writeFailure(w, err)
+			return
+		}
+	}
 	cfg, err := a.readLLMConfig(ctx)
 	if err != nil {
 		writeFailure(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, configResponseOf(cfg))
+	budget, err := a.effectiveContextForModel(ctx, cfg.Model)
+	if err != nil {
+		writeFailure(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, configResponseOf(cfg, budget))
 }
 
 func (a *api) handleListSessions(w http.ResponseWriter, r *http.Request) {
@@ -556,9 +606,9 @@ func (a *api) buildAgent(ctx context.Context) (*agent.Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	budget, err := contextBudgetFromOS()
+	budget, err := a.effectiveContextForModel(ctx, cfg.Model)
 	if err != nil {
-		return nil, failure.New(failure.ConfigurationRequired, "invalid context budget environment: %v", err)
+		return nil, err
 	}
 	systemPrompt := defaultSystemPrompt
 	if custom := strings.TrimSpace(cfg.SystemPrompt); custom != "" {
@@ -570,6 +620,7 @@ func (a *api) buildAgent(ctx context.Context) (*agent.Agent, error) {
 	fileRegistry := agent.NewRegistry(fileTools...)
 	parentTools := append(fileTools, a.buildSubagentTool(prov, fileRegistry, systemPrompt, budget))
 	registry := agent.NewRegistry(parentTools...)
+	keepRecent := budget.KeepRecentMessages
 	return agent.New(agent.Options{
 		Provider:           prov,
 		Store:              a.store,
@@ -578,6 +629,8 @@ func (a *api) buildAgent(ctx context.Context) (*agent.Agent, error) {
 		MaxSteps:           defaultMaxSteps,
 		ContextLimitTokens: budget.ContextLimitTokens,
 		CompactAfterTokens: budget.CompactAfterTokens,
+		KeepRecentMessages: &keepRecent,
+		SendReasoning:      budget.SendReasoning,
 	})
 }
 

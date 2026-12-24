@@ -2,6 +2,7 @@ package sessionlog
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -132,6 +133,139 @@ func TestModelMessagesOrdinarySystemNoteDoesNotReset(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "compaction") {
 		t.Fatalf("legacy system data contains compaction marker: %s", raw)
+	}
+}
+
+func TestModelMessagesCompactionRestoresKeptMessagesTail(t *testing.T) {
+	kept := []llm.Message{
+		{Role: llm.RoleAssistant, Content: "calling", ToolCalls: []llm.ToolCall{{ID: "c2", Name: "read_file", Arguments: "{}"}}},
+		{Role: llm.RoleTool, Content: "kept result", ToolCallID: "c2", Name: "read_file"},
+		{Role: llm.RoleAssistant, Content: "kept answer"},
+	}
+	entries := []Entry{
+		entry(t, 1, TypeUser, UserMessageData{Text: "old user"}),
+		entry(t, 2, TypeAssistant, AssistantMessageData{Content: "old answer", Reasoning: "old reasoning"}),
+		entry(t, 3, TypeSystem, SystemMessageData{Text: "BRIEF", Compaction: true, OriginalMessages: 2, KeptMessages: kept}),
+		entry(t, 4, TypeUser, UserMessageData{Text: "later user"}),
+		entry(t, 5, TypeAssistant, AssistantMessageData{Content: "later answer"}),
+	}
+	got, err := ModelMessages(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []llm.Message{
+		{Role: llm.RoleSystem, Content: "BRIEF"},
+		kept[0], kept[1], kept[2],
+		{Role: llm.RoleUser, Content: "later user"},
+		{Role: llm.RoleAssistant, Content: "later answer"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("projection = %+v\nwant %+v", got, want)
+	}
+	raw, _ := json.Marshal(got)
+	for _, forbidden := range []string{"old user", "old answer", "old reasoning"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Errorf("projection leaked pre-boundary text %q: %s", forbidden, raw)
+		}
+	}
+}
+
+func TestModelMessagesLatestCompactionDropsPreviousKeptTail(t *testing.T) {
+	oldKept := []llm.Message{{Role: llm.RoleUser, Content: "OLD_TAIL"}}
+	newKept := []llm.Message{{Role: llm.RoleAssistant, Content: "NEW_TAIL"}}
+	entries := []Entry{
+		entry(t, 1, TypeSystem, SystemMessageData{Text: "OLD_SUMMARY", Compaction: true, KeptMessages: oldKept}),
+		entry(t, 2, TypeUser, UserMessageData{Text: "between"}),
+		entry(t, 3, TypeSystem, SystemMessageData{Text: "NEW_SUMMARY", Compaction: true, KeptMessages: newKept}),
+		entry(t, 4, TypeUser, UserMessageData{Text: "after"}),
+	}
+	got, err := ModelMessages(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []llm.Message{
+		{Role: llm.RoleSystem, Content: "NEW_SUMMARY"},
+		{Role: llm.RoleAssistant, Content: "NEW_TAIL"},
+		{Role: llm.RoleUser, Content: "after"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("latest boundary projection = %+v, want %+v", got, want)
+	}
+}
+
+func TestModelMessagesCompactionHandshakeProjection(t *testing.T) {
+	kept := []llm.Message{
+		{Role: llm.RoleAssistant, Content: "kept reply", Reasoning: "KEPT_REASONING", ToolCalls: []llm.ToolCall{{ID: "k1", Name: "read_file", Arguments: "{}"}}},
+		{Role: llm.RoleTool, Content: "kept tool result", ToolCallID: "k1", Name: "read_file"},
+		{Role: llm.RoleUser, Content: "kept follow up"},
+	}
+	entries := []Entry{
+		entry(t, 1, TypeUser, UserMessageData{Text: "OLD_USER"}),
+		entry(t, 2, TypeAssistant, AssistantMessageData{Content: "OLD_ANSWER", Reasoning: "OLD_REASONING"}),
+		entry(t, 3, TypeSystem, SystemMessageData{
+			Text: "BRIEF_BODY", Compaction: true, OriginalMessages: 2,
+			CompactionPrompt: "BRIEF_BODY\nReply Got It if understood", Ack: "Got It", AckReasoning: "ACK_REASONING",
+			ContinueMessage: CompactionContinueMessage, KeptMessages: kept,
+		}),
+		entry(t, 4, TypeUser, UserMessageData{Text: "later user"}),
+		entry(t, 5, TypeAssistant, AssistantMessageData{Content: "later answer", Reasoning: "LATER_REASONING"}),
+	}
+	wantDefault := []llm.Message{
+		{Role: llm.RoleUser, Content: "BRIEF_BODY\nReply Got It if understood"},
+		{Role: llm.RoleAssistant, Content: "Got It"},
+		{Role: llm.RoleUser, Content: CompactionContinueMessage},
+		{Role: llm.RoleAssistant, Content: "kept reply", ToolCalls: kept[0].ToolCalls},
+		{Role: llm.RoleTool, Content: "kept tool result", ToolCallID: "k1", Name: "read_file"},
+		{Role: llm.RoleUser, Content: "kept follow up"},
+		{Role: llm.RoleUser, Content: "later user"},
+		{Role: llm.RoleAssistant, Content: "later answer"},
+	}
+	got, err := ModelMessages(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, wantDefault) {
+		t.Fatalf("default handshake projection = %+v\nwant %+v", got, wantDefault)
+	}
+	raw, _ := json.Marshal(got)
+	for _, forbidden := range []string{"OLD_USER", "OLD_REASONING", "ACK_REASONING", "KEPT_REASONING", "LATER_REASONING"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Errorf("default projection leaked %q: %s", forbidden, raw)
+		}
+	}
+
+	withReasoning, err := ModelMessagesWithReasoning(entries, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withReasoning[1].Reasoning != "ACK_REASONING" || withReasoning[3].Reasoning != "KEPT_REASONING" || withReasoning[7].Reasoning != "LATER_REASONING" {
+		t.Fatalf("reasoning-inclusive projection = %+v", withReasoning)
+	}
+	if withReasoning[0].Role != llm.RoleUser || withReasoning[0].Reasoning != "" || withReasoning[5].Reasoning != "" {
+		t.Fatalf("reasoning opt-in affected non-assistant messages: %+v", withReasoning)
+	}
+	if len(withReasoning) != len(wantDefault) {
+		t.Fatalf("reasoning projection changed message count: %d != %d", len(withReasoning), len(wantDefault))
+	}
+}
+
+func TestModelMessagesCompactionHandshakeDefaultsContinueWhenOmitted(t *testing.T) {
+	entries := []Entry{
+		entry(t, 1, TypeSystem, SystemMessageData{Text: "BRIEF", Compaction: true, CompactionPrompt: "summary prompt", Ack: "Got It"}),
+		entry(t, 2, TypeUser, UserMessageData{Text: "later"}),
+	}
+	got, err := ModelMessages(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []llm.Message{
+		{Role: llm.RoleUser, Content: "summary prompt"},
+		{Role: llm.RoleAssistant, Content: "Got It"},
+		{Role: llm.RoleUser, Content: CompactionContinueMessage},
+		{Role: llm.RoleUser, Content: "later"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("handshake with omitted continue message = %+v, want %+v", got, want)
 	}
 }
 

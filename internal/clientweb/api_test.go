@@ -177,10 +177,10 @@ func TestBrowserAPIFlow(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &rawCfg); err != nil {
 		t.Fatal(err)
 	}
-	if len(rawCfg) != 7 {
-		t.Errorf("GET config fields = %v, want exactly the 7 redacted config fields", rawCfg)
+	if len(rawCfg) != 11 {
+		t.Errorf("GET config fields = %v, want exactly the 11 redacted config fields", rawCfg)
 	}
-	for _, k := range []string{"base_url", "model", "api_key_set", "protocol", "reasoning_effort", "system_prompt", "password_set"} {
+	for _, k := range []string{"base_url", "model", "api_key_set", "protocol", "reasoning_effort", "system_prompt", "context_limit_tokens", "compact_after_tokens", "keep_recent_messages", "send_reasoning", "password_set"} {
 		if _, ok := rawCfg[k]; !ok {
 			t.Errorf("GET config missing %q", k)
 		}
@@ -195,6 +195,9 @@ func TestBrowserAPIFlow(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &cfg)
 	if cfg.BaseURL != "https://llm.example.test/v1" || cfg.Model != "test-model" || !cfg.APIKeySet {
 		t.Errorf("GET config = %+v", cfg)
+	}
+	if cfg.ContextLimitTokens != 128000 || cfg.CompactAfterTokens != 96000 || cfg.KeepRecentMessages != 100 || cfg.SendReasoning {
+		t.Errorf("GET config context defaults = %+v, want 128000/96000/100/false", cfg)
 	}
 
 	// --- Sessions and messages --------------------------------------------
@@ -478,6 +481,43 @@ func TestBrowserAPIFlow(t *testing.T) {
 	protocolNow, effortNow, promptNow, _ = host.configRuntimeSnapshot()
 	if protocolNow != "anthropic" || effortNow != "" || promptNow != "" {
 		t.Errorf("Host cleared phase 8 config = %q/%q/%q", protocolNow, effortNow, promptNow)
+	}
+
+	// Per-model context settings and send_reasoning pass through the browser API.
+	w = c.write(http.MethodPut, "/api/ui/config", `{"base_url":"https://next.example.test/v1","model":"next-model","api_key":"","context_limit_tokens":200000,"compact_after_tokens":150000,"keep_recent_messages":50,"send_reasoning":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT context settings = %d: %s", w.Code, w.Body.String())
+	}
+	var ctxCfg wire.ConfigResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &ctxCfg)
+	if ctxCfg.ContextLimitTokens != 200000 || ctxCfg.CompactAfterTokens != 150000 || ctxCfg.KeepRecentMessages != 50 || !ctxCfg.SendReasoning {
+		t.Errorf("updated context config = %+v", ctxCfg)
+	}
+	ev = host.lastEvent()
+	for _, want := range []string{`"context_limit_tokens":200000`, `"compact_after_tokens":150000`, `"keep_recent_messages":50`, `"send_reasoning":true`} {
+		if ev.Method != http.MethodPut || ev.Path != "/api/v1/config" || !strings.Contains(ev.Body, want) {
+			t.Errorf("context settings Host request missing %s: %+v", want, ev)
+		}
+	}
+	// A different model starts with its own built-in defaults and does not
+	// inherit next-model's context values.
+	w = c.write(http.MethodPut, "/api/ui/config", `{"base_url":"https://next.example.test/v1","model":"other-model","api_key":""}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT other model = %d: %s", w.Code, w.Body.String())
+	}
+	var otherCfg wire.ConfigResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &otherCfg)
+	if otherCfg.ContextLimitTokens != 128000 || otherCfg.CompactAfterTokens != 96000 || otherCfg.KeepRecentMessages != 100 || otherCfg.SendReasoning {
+		t.Errorf("other-model defaults = %+v", otherCfg)
+	}
+	// Switching back without context fields preserves next-model's saved values.
+	w = c.write(http.MethodPut, "/api/ui/config", `{"base_url":"https://next.example.test/v1","model":"next-model","api_key":""}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT back next model = %d: %s", w.Code, w.Body.String())
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &ctxCfg)
+	if ctxCfg.ContextLimitTokens != 200000 || ctxCfg.CompactAfterTokens != 150000 || ctxCfg.KeepRecentMessages != 50 || !ctxCfg.SendReasoning {
+		t.Errorf("next-model context was not preserved: %+v", ctxCfg)
 	}
 
 	// Invalid config is rejected by the Host and relayed as 400 BAD_REQUEST.

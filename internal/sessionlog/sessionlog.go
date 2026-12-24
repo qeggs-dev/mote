@@ -43,18 +43,24 @@ type Entry struct {
 // produced by the built-in context compactor.
 const CompactionStrategySummary = "summary"
 
+// CompactionContinueMessage is the system-filled user message appended after
+// the model acknowledges a compaction summary. It is part of the persisted
+// boundary projection, not an ordinary user-typed message.
+const CompactionContinueMessage = "Continue the task."
+
 // SystemMessageData is the payload for a system/message entry.
 //
 // A legacy system note (and every system note migrated from schema v2) has
 // Compaction=false and remains an ordinary message. Compaction=true marks a
 // context boundary written by the agent's automatic compactor: ModelMessages
 // drops everything before that entry and rebuilds its projection from the
-// summary onward. The remaining fields are audit metadata for that boundary.
+// summary, the optionally retained recent messages, and everything after the
+// boundary. The remaining fields are audit metadata for that boundary.
 type SystemMessageData struct {
 	Text       string `json:"text"`
 	Compaction bool   `json:"compaction,omitempty"`
-	// OriginalMessages is the number of model-visible messages that were
-	// summarized at this boundary.
+	// OriginalMessages is the number of older model-visible messages that were
+	// summarized at this boundary (the kept tail is not included).
 	OriginalMessages int `json:"original_messages,omitempty"`
 	// OriginalTokens is the estimated model-visible context size that triggered
 	// the compaction (provider-reported prompt tokens when available).
@@ -65,6 +71,28 @@ type SystemMessageData struct {
 	Strategy string `json:"strategy,omitempty"`
 	// Usage is the token usage of the summarization provider call, when known.
 	Usage *llm.Usage `json:"usage,omitempty"`
+	// KeptMessages is the recent model-visible tail retained verbatim after the
+	// summary. It is persisted inside the boundary event so reloading projects
+	// exactly [summary, kept tail, later messages]. Old compaction events without
+	// this field remain valid and project the summary alone.
+	KeptMessages []llm.Message `json:"kept_messages,omitempty"`
+	// CompactionPrompt is the exact user-role message used for the summary
+	// handshake: it contains the summary and tells the model to reply with
+	// "Got It" if it understands. When set, ModelMessages projects the new
+	// user-summary / assistant-ack / continue-user sequence. Older boundaries
+	// without it keep the legacy system-summary projection for compatibility.
+	CompactionPrompt string `json:"compaction_prompt,omitempty"`
+	// Ack is the assistant's actual reply to the acknowledgment provider call.
+	Ack string `json:"ack,omitempty"`
+	// AckReasoning is the acknowledgment assistant message's reasoning, if any.
+	// It is replayed only when the caller asks for reasoning-inclusive projection.
+	AckReasoning string `json:"ack_reasoning,omitempty"`
+	// ContinueMessage is the system-filled user message following the ack. New
+	// boundaries always persist "Continue the task."; an omitted value defaults
+	// to CompactionContinueMessage when replaying a handshake boundary.
+	ContinueMessage string `json:"continue_message,omitempty"`
+	// AckUsage is the token usage of the real acknowledgment provider call.
+	AckUsage *llm.Usage `json:"ack_usage,omitempty"`
 }
 
 // UserMessageData is the payload for a user/message entry.
@@ -114,11 +142,26 @@ func DecodeData(e Entry, dst any) error {
 // are never part of the projection. The returned slice is a fresh copy.
 //
 // A system/message carrying Compaction=true is a context boundary: everything
-// projected before it is discarded and the summary becomes the first visible
-// message of the new context. If several boundaries exist, the latest one
-// wins. Ordinary system/messages (including legacy and v2-migrated notes)
-// never reset the projection.
+// projected before it is discarded and the new context starts from the
+// boundary. New handshake boundaries (CompactionPrompt set) project:
+//
+//	[user summary+Got It instruction, assistant ack, user Continue the task.]
+//
+// followed by KeptMessages and all later visible events. Legacy compaction
+// boundaries without CompactionPrompt keep projecting their summary as a
+// system message (plus any KeptMessages tail). If several boundaries exist, the
+// latest one wins. Ordinary system/messages (including legacy and v2-migrated
+// notes) never reset the projection.
 func ModelMessages(entries []Entry) ([]llm.Message, error) {
+	return ModelMessagesWithReasoning(entries, false)
+}
+
+// ModelMessagesWithReasoning is ModelMessages with an explicit opt-in for
+// previously persisted assistant reasoning. With includeReasoning false it is
+// identical to ModelMessages. With true, reasoning from assistant/message rows,
+// the compaction acknowledgment, and KeptMessages is included in the returned
+// messages; callers that send it to a provider must set Request.SendReasoning.
+func ModelMessagesWithReasoning(entries []Entry, includeReasoning bool) ([]llm.Message, error) {
 	out := make([]llm.Message, 0, len(entries))
 	for _, e := range entries {
 		switch e.Type {
@@ -127,10 +170,29 @@ func ModelMessages(entries []Entry) ([]llm.Message, error) {
 			if err := DecodeData(e, &d); err != nil {
 				return nil, err
 			}
+			if d.Compaction && d.CompactionPrompt != "" {
+				out = make([]llm.Message, 0, len(entries))
+				out = append(out, llm.Message{Role: llm.RoleUser, Content: d.CompactionPrompt})
+				if d.Ack != "" {
+					ack := llm.Message{Role: llm.RoleAssistant, Content: d.Ack}
+					if includeReasoning {
+						ack.Reasoning = d.AckReasoning
+					}
+					out = append(out, ack)
+				}
+				continueMessage := d.ContinueMessage
+				if continueMessage == "" {
+					continueMessage = CompactionContinueMessage
+				}
+				out = append(out, llm.Message{Role: llm.RoleUser, Content: continueMessage})
+				out = append(out, cloneKeptMessages(d.KeptMessages, includeReasoning)...)
+				continue
+			}
 			if d.Compaction {
 				out = make([]llm.Message, 0, len(entries))
 			}
 			out = append(out, llm.Message{Role: llm.RoleSystem, Content: d.Text})
+			out = append(out, cloneKeptMessages(d.KeptMessages, includeReasoning)...)
 		case TypeUser:
 			var d UserMessageData
 			if err := DecodeData(e, &d); err != nil {
@@ -142,10 +204,13 @@ func ModelMessages(entries []Entry) ([]llm.Message, error) {
 			if err := DecodeData(e, &d); err != nil {
 				return nil, err
 			}
-			// Reasoning is deliberately not copied: it stays in the log for
-			// display/audit, while the next model request sees only the
-			// assistant's visible content and tool calls.
+			// Reasoning stays in the log for display/audit and is omitted from the
+			// default projection. Only an explicit includeReasoning opt-in copies
+			// it for an Agent whose SendReasoning setting is enabled.
 			m := llm.Message{Role: llm.RoleAssistant, Content: d.Content}
+			if includeReasoning {
+				m.Reasoning = d.Reasoning
+			}
 			if len(d.ToolCalls) > 0 {
 				m.ToolCalls = append([]llm.ToolCall(nil), d.ToolCalls...)
 			}
@@ -169,4 +234,22 @@ func ModelMessages(entries []Entry) ([]llm.Message, error) {
 		}
 	}
 	return out, nil
+}
+
+func cloneKeptMessages(kept []llm.Message, includeReasoning bool) []llm.Message {
+	if len(kept) == 0 {
+		return nil
+	}
+	out := make([]llm.Message, 0, len(kept))
+	for _, keptMessage := range kept {
+		m := keptMessage
+		if !includeReasoning {
+			m.Reasoning = ""
+		}
+		if len(keptMessage.ToolCalls) > 0 {
+			m.ToolCalls = append([]llm.ToolCall(nil), keptMessage.ToolCalls...)
+		}
+		out = append(out, m)
+	}
+	return out
 }

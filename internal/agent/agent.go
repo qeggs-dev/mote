@@ -39,6 +39,14 @@ type Options struct {
 	// summarized before the next provider call. <=0 defaults to 75% of the
 	// context limit (96000 for the default 128000 budget).
 	CompactAfterTokens int
+	// KeepRecentMessages is how many of the newest model-visible messages the
+	// compactor keeps verbatim after the summary. nil defaults to
+	// DefaultKeepRecentMessages (100); a pointer to 0 explicitly keeps none. Valid
+	// values are 0..MaxKeepRecentMessages (1000).
+	KeepRecentMessages *int
+	// SendReasoning replays previous assistant reasoning on subsequent provider
+	// requests when true. The zero value false preserves the default behavior.
+	SendReasoning bool
 }
 
 // Result summarises one completed Send.
@@ -61,6 +69,8 @@ type Agent struct {
 	maxSteps           int
 	contextLimitTokens int
 	compactAfterTokens int
+	keepRecentMessages int
+	sendReasoning      bool
 }
 
 // New validates opts and returns an Agent. MaxSteps <= 0 defaults to 8. The
@@ -82,6 +92,10 @@ func New(opts Options) (*Agent, error) {
 	if err != nil {
 		return nil, fmt.Errorf("agent: %w", err)
 	}
+	keepRecent, err := resolveKeepRecentMessages(opts.KeepRecentMessages)
+	if err != nil {
+		return nil, fmt.Errorf("agent: %w", err)
+	}
 	return &Agent{
 		provider:           opts.Provider,
 		store:              opts.Store,
@@ -90,6 +104,8 @@ func New(opts Options) (*Agent, error) {
 		maxSteps:           maxSteps,
 		contextLimitTokens: limit,
 		compactAfterTokens: compactAfter,
+		keepRecentMessages: keepRecent,
+		sendReasoning:      opts.SendReasoning,
 	}, nil
 }
 
@@ -120,7 +136,7 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 	if _, err := a.store.AppendLog(ctx, sessionID, sessionlog.TypeUser, sessionlog.UserMessageData{Text: userText}); err != nil {
 		return result, fmt.Errorf("agent: append user message: %w", err)
 	}
-	history, err := a.store.ListModelMessages(ctx, sessionID)
+	history, err := a.loadModelMessages(ctx, sessionID)
 	if err != nil {
 		return result, fmt.Errorf("agent: list model messages: %w", err)
 	}
@@ -172,28 +188,45 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 		// The budget check happens before each main provider call. Provider-
 		// reported prompt usage calibrates the fallback estimate from the
 		// previous call; new tool results/steer messages since then are added
-		// through the estimate. One summary replaces the entire visible history
-		// at the append-only Compaction boundary.
-		currentEstimate := a.estimateContextTokens(history, definitions)
+		// through the estimate. A compaction summarizes the older prefix and
+		// persists the kept recent tail with the summary at the append-only
+		// boundary, so the in-memory history matches a later reload.
+		requestHistory := a.historyForProvider(history)
+		currentEstimate := a.estimateContextTokens(requestHistory, definitions)
 		effectiveTokens := calibratedPromptTokens(currentEstimate, lastPromptTokens, lastEstimatedTokens)
 		compactedThisStep := false
 		if allowCompaction && compactionsLeft > 0 && effectiveTokens >= a.compactAfterTokens {
-			summary, usage, err := a.compactSession(ctx, sessionID, history, effectiveTokens)
-			if err != nil {
-				return result, err
-			}
-			result.Compactions++
-			addUsage(&result.Usage, usage)
-			compactionsLeft--
-			history = []llm.Message{{Role: llm.RoleSystem, Content: summary}}
-			lastPromptTokens = 0
-			lastEstimatedTokens = 0
-			allowCompaction = false
-			compactedThisStep = true
-			currentEstimate = a.estimateContextTokens(history, definitions)
-			effectiveTokens = currentEstimate
-			if effectiveTokens >= a.contextLimitTokens {
-				return result, fmt.Errorf("agent: context limit exceeded after compaction: estimated %d prompt tokens, limit %d", effectiveTokens, a.contextLimitTokens)
+			// There is nothing older than the retained tail when the visible
+			// history is no longer than keep_recent_messages. In that case there
+			// is nothing useful to summarize; continue (or fail the hard limit
+			// check below) without writing a duplicate boundary.
+			toSummarize, kept, ok := splitMessagesForCompaction(history, a.keepRecentMessages)
+			if ok {
+				outcome, err := a.compactSession(ctx, sessionID, toSummarize, kept, effectiveTokens)
+				if err != nil {
+					return result, err
+				}
+				result.Compactions++
+				addUsage(&result.Usage, outcome.summaryUsage)
+				addUsage(&result.Usage, outcome.ackUsage)
+				compactionsLeft--
+				history = make([]llm.Message, 0, 3+len(kept))
+				history = append(history,
+					llm.Message{Role: llm.RoleUser, Content: outcome.prompt},
+					llm.Message{Role: llm.RoleAssistant, Content: outcome.ack, Reasoning: outcome.ackReasoning},
+					llm.Message{Role: llm.RoleUser, Content: sessionlog.CompactionContinueMessage},
+				)
+				history = append(history, cloneMessages(kept)...)
+				lastPromptTokens = 0
+				lastEstimatedTokens = 0
+				allowCompaction = false
+				compactedThisStep = true
+				requestHistory = a.historyForProvider(history)
+				currentEstimate = a.estimateContextTokens(requestHistory, definitions)
+				effectiveTokens = currentEstimate
+				if effectiveTokens >= a.contextLimitTokens {
+					return result, fmt.Errorf("agent: context limit exceeded after compaction: estimated %d prompt tokens, limit %d (kept %d recent messages)", effectiveTokens, a.contextLimitTokens, len(kept))
+				}
 			}
 		}
 		if !compactedThisStep && effectiveTokens >= a.contextLimitTokens {
@@ -204,9 +237,9 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 		if a.systemPrompt != "" {
 			messages = append(messages, llm.Message{Role: llm.RoleSystem, Content: a.systemPrompt})
 		}
-		messages = append(messages, history...)
+		messages = append(messages, requestHistory...)
 
-		req := llm.Request{Messages: messages}
+		req := llm.Request{Messages: messages, SendReasoning: a.sendReasoning}
 		if len(definitions) > 0 {
 			req.Tools = append([]llm.ToolSpec(nil), definitions...)
 		}
@@ -249,7 +282,7 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 		if _, err := a.store.AppendLog(ctx, sessionID, sessionlog.TypeAssistant, assistantEntry); err != nil {
 			return result, fmt.Errorf("agent: append assistant message: %w", err)
 		}
-		visible := llm.Message{Role: llm.RoleAssistant, Content: assistant.Content}
+		visible := llm.Message{Role: llm.RoleAssistant, Content: assistant.Content, Reasoning: assistant.Reasoning}
 		if len(assistant.ToolCalls) > 0 {
 			visible.ToolCalls = append([]llm.ToolCall(nil), assistant.ToolCalls...)
 		}
@@ -344,4 +377,34 @@ func addUsage(dst *llm.Usage, add llm.Usage) {
 	dst.CompletionTokens += add.CompletionTokens
 	dst.TotalTokens += add.TotalTokens
 	dst.CacheHitTokens += add.CacheHitTokens
+}
+
+// historyForProvider returns a copy of history suitable for one provider
+// request. When SendReasoning is false (the default), every Reasoning field is
+// stripped; the provider receives no chain-of-thought and existing tests keep
+// observing reasoning-free requests.
+func (a *Agent) historyForProvider(history []llm.Message) []llm.Message {
+	out := cloneMessages(history)
+	if !a.sendReasoning {
+		for i := range out {
+			out[i].Reasoning = ""
+		}
+	}
+	return out
+}
+
+// loadModelMessages always asks the store for the reasoning-inclusive
+// projection when it supports it. Keeping reasoning in the in-memory history
+// lets a later compaction save it in KeptMessages and lets SendReasoning toggle
+// replay independently of storage. Requests only carry it when sendReasoning.
+func (a *Agent) loadModelMessages(ctx context.Context, sessionID string) ([]llm.Message, error) {
+	if rs, ok := a.store.(interface {
+		ListModelMessagesWithReasoning(context.Context, string) ([]llm.Message, error)
+	}); ok {
+		return rs.ListModelMessagesWithReasoning(ctx, sessionID)
+	}
+	if a.sendReasoning {
+		return nil, fmt.Errorf("agent: SendReasoning requires a store with reasoning-inclusive model projection")
+	}
+	return a.store.ListModelMessages(ctx, sessionID)
 }

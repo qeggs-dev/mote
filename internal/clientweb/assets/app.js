@@ -67,6 +67,10 @@
       configProtocol: byId('config-protocol'),
       configReasoning: byId('config-reasoning'),
       configSystemPrompt: byId('config-system-prompt'),
+      configContextLimit: byId('config-context-limit'),
+      configCompactAfter: byId('config-compact-after'),
+      configKeepRecent: byId('config-keep-recent'),
+      configSendReasoning: byId('config-send-reasoning'),
       configTheme: byId('config-theme'),
       configSummary: byId('config-summary'),
       passwordStatus: byId('password-status'),
@@ -345,6 +349,10 @@
     if (els.configProtocol) { els.configProtocol.value = cfg.protocol || 'openai'; }
     if (els.configReasoning) { els.configReasoning.value = cfg.reasoning_effort || ''; }
     if (els.configSystemPrompt) { els.configSystemPrompt.value = cfg.system_prompt || ''; }
+    if (els.configContextLimit) { els.configContextLimit.value = cfg.context_limit_tokens === undefined || cfg.context_limit_tokens === null ? '' : String(cfg.context_limit_tokens); }
+    if (els.configCompactAfter) { els.configCompactAfter.value = cfg.compact_after_tokens === undefined || cfg.compact_after_tokens === null ? '' : String(cfg.compact_after_tokens); }
+    if (els.configKeepRecent) { els.configKeepRecent.value = cfg.keep_recent_messages === undefined || cfg.keep_recent_messages === null ? '' : String(cfg.keep_recent_messages); }
+    if (els.configSendReasoning) { els.configSendReasoning.checked = !!cfg.send_reasoning; }
     if (els.configApiKey) { els.configApiKey.value = ''; }
   }
 
@@ -385,12 +393,35 @@
     hideAlert(els.lockMessage);
   }
 
+  function parseWholeNumber(value) {
+    var text = String(value === undefined || value === null ? '' : value).trim();
+    if (text === '' || !/^[0-9]+$/.test(text)) { return null; }
+    var n = Number(text);
+    if (!isFinite(n) || Math.floor(n) !== n) { return null; }
+    return n;
+  }
+
   function saveConfig(ev) {
     ev.preventDefault();
     if (state.configSaving) { return; }
-    state.configSaving = true;
-    els.configSave.disabled = true;
     hideAlert(els.configMessage);
+    var contextLimit = parseWholeNumber(els.configContextLimit ? els.configContextLimit.value : '');
+    if (contextLimit === null || contextLimit < 1 || contextLimit > 4000000) {
+      showAlert(els.configMessage, 'config.context_limit_invalid');
+      return;
+    }
+    var compactRaw = els.configCompactAfter ? String(els.configCompactAfter.value).trim() : '';
+    var compactAfter = compactRaw === '' ? 0 : parseWholeNumber(compactRaw);
+    if (compactAfter === null || compactAfter > contextLimit) {
+      showAlert(els.configMessage, 'config.compact_after_invalid');
+      return;
+    }
+    var keepRecent = parseWholeNumber(els.configKeepRecent ? els.configKeepRecent.value : '');
+    if (keepRecent === null || keepRecent > 1000) {
+      showAlert(els.configMessage, 'config.keep_recent_invalid');
+      return;
+    }
+    var sendReasoning = !!(els.configSendReasoning && els.configSendReasoning.checked);
     var payload = {
       base_url: els.configBaseUrl.value.trim(),
       model: els.configModel.value.trim(),
@@ -398,11 +429,26 @@
       reasoning_effort: els.configReasoning ? els.configReasoning.value : '',
       system_prompt: els.configSystemPrompt ? els.configSystemPrompt.value : ''
     };
+    var previous = state.config;
+    var modelChanged = !!(previous && payload.model !== previous.model);
+    var contextUntouched = !!(previous &&
+      contextLimit === previous.context_limit_tokens &&
+      compactAfter === previous.compact_after_tokens &&
+      keepRecent === previous.keep_recent_messages &&
+      sendReasoning === !!previous.send_reasoning);
+    if (!(modelChanged && contextUntouched)) {
+      payload.context_limit_tokens = contextLimit;
+      payload.compact_after_tokens = compactAfter;
+      payload.keep_recent_messages = keepRecent;
+      payload.send_reasoning = sendReasoning;
+    }
     var keyValue = els.configApiKey.value;
     if (keyValue !== '') { payload.api_key = keyValue; }
+    state.configSaving = true;
+    els.configSave.disabled = true;
     api('PUT', '/api/ui/config', payload).then(function (cfg) {
       state.config = cfg;
-      if (els.configApiKey) { els.configApiKey.value = ''; }
+      fillConfigForm(cfg);
       updateConfigMeta();
       renderConfigSummary();
       showOk(els.configMessage, 'config.saved');

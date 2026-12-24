@@ -38,10 +38,15 @@ func TestListModelMessagesUsesLatestCompactionBoundaryButKeepsFullLog(t *testing
 	})
 	appendLog(sessionlog.TypeUser, sessionlog.UserMessageData{Text: "FOLLOW-UP"})
 	appendLog(sessionlog.TypeAssistant, sessionlog.AssistantMessageData{Content: "FOLLOW-UP ANSWER"})
+	kept := []llm.Message{
+		{Role: llm.RoleAssistant, Content: "KEPT ASSISTANT", ToolCalls: []llm.ToolCall{{ID: "kept_call", Name: "read_file", Arguments: "{}"}}},
+		{Role: llm.RoleTool, Content: "KEPT TOOL RESULT", ToolCallID: "kept_call", Name: "read_file"},
+		{Role: llm.RoleAssistant, Content: "KEPT ANSWER"},
+	}
 	second := appendLog(sessionlog.TypeSystem, sessionlog.SystemMessageData{
 		Text: "LATEST SUMMARY", Compaction: true, OriginalMessages: 5, OriginalTokens: 9000,
 		TriggerTokens: 8000, Strategy: sessionlog.CompactionStrategySummary,
-		Usage: &llm.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120},
+		Usage: &llm.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120}, KeptMessages: kept,
 	})
 	appendLog(sessionlog.TypeUser, sessionlog.UserMessageData{Text: "LATEST REQUEST"})
 
@@ -51,6 +56,7 @@ func TestListModelMessagesUsesLatestCompactionBoundaryButKeepsFullLog(t *testing
 	}
 	want := []llm.Message{
 		{Role: llm.RoleSystem, Content: "LATEST SUMMARY"},
+		kept[0], kept[1], kept[2],
 		{Role: llm.RoleUser, Content: "LATEST REQUEST"},
 	}
 	if len(msgs) != len(want) {
@@ -79,7 +85,7 @@ func TestListModelMessagesUsesLatestCompactionBoundaryButKeepsFullLog(t *testing
 	if err := sessionlog.DecodeData(log[5], &boundary); err != nil {
 		t.Fatal(err)
 	}
-	if !boundary.Compaction || boundary.Text != "LATEST SUMMARY" || boundary.OriginalMessages != 5 || boundary.OriginalTokens != 9000 || boundary.TriggerTokens != 8000 || boundary.Strategy != sessionlog.CompactionStrategySummary || boundary.Usage == nil || boundary.Usage.TotalTokens != 120 {
+	if !boundary.Compaction || boundary.Text != "LATEST SUMMARY" || boundary.OriginalMessages != 5 || boundary.OriginalTokens != 9000 || boundary.TriggerTokens != 8000 || boundary.Strategy != sessionlog.CompactionStrategySummary || boundary.Usage == nil || boundary.Usage.TotalTokens != 120 || !reflect.DeepEqual(boundary.KeptMessages, kept) {
 		t.Fatalf("persisted compaction metadata = %+v", boundary)
 	}
 }

@@ -60,6 +60,10 @@ type Request struct {
 	Messages        []Message  `json:"messages"`
 	Tools           []ToolSpec `json:"tools,omitempty"`
 	MaxOutputTokens int        `json:"max_output_tokens,omitempty"`
+	// SendReasoning opts in to replaying prior assistant Reasoning in the
+	// provider-native form. The zero value (false) keeps reasoning out of
+	// outbound requests for every provider.
+	SendReasoning bool `json:"-"`
 }
 
 // Response is the assistant message produced by one provider call.

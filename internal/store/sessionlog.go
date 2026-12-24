@@ -95,8 +95,22 @@ func (s *Store) ListLog(ctx context.Context, sessionID string) ([]sessionlog.Ent
 // ListModelMessages returns only the model-visible context projection of a
 // session log: user/message, system/message, assistant/message (content and
 // tool_calls only) and tool/result. It filters in SQL so reasoning, tool/call
-// audit lines and other non-model data are never loaded for inference.
+// audit lines and other non-model data are never loaded for inference. It is
+// the default reasoning-free projection.
 func (s *Store) ListModelMessages(ctx context.Context, sessionID string) ([]llm.Message, error) {
+	return s.listModelMessages(ctx, sessionID, false)
+}
+
+// ListModelMessagesWithReasoning is the opt-in counterpart used by an Agent
+// configured with SendReasoning. The SQL type filter is the same as
+// ListModelMessages; the projection additionally keeps assistant reasoning
+// (including a persisted compaction ack's reasoning and kept-message reasoning)
+// so the Provider layer can replay it only when Request.SendReasoning is true.
+func (s *Store) ListModelMessagesWithReasoning(ctx context.Context, sessionID string) ([]llm.Message, error) {
+	return s.listModelMessages(ctx, sessionID, true)
+}
+
+func (s *Store) listModelMessages(ctx context.Context, sessionID string, includeReasoning bool) ([]llm.Message, error) {
 	if _, err := s.GetSession(ctx, sessionID); err != nil {
 		return nil, err
 	}
@@ -120,7 +134,7 @@ func (s *Store) ListModelMessages(ctx context.Context, sessionID string) ([]llm.
 	if err := rows.Err(); err != nil {
 		return nil, classifyOp(err)
 	}
-	msgs, err := sessionlog.ModelMessages(projection)
+	msgs, err := sessionlog.ModelMessagesWithReasoning(projection, includeReasoning)
 	if err != nil {
 		return nil, failure.Wrap(failure.DBCorrupt, err, "project model-visible session context")
 	}

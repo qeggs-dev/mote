@@ -15,6 +15,8 @@ const (
 type contextBudget struct {
 	ContextLimitTokens int
 	CompactAfterTokens int
+	KeepRecentMessages int
+	SendReasoning      bool
 }
 
 // contextBudgetFromEnv reads optional positive-integer overrides. Empty or
@@ -28,8 +30,8 @@ func contextBudgetFromEnv(lookup func(string) (string, bool)) (contextBudget, er
 		}
 		value := strings.TrimSpace(raw)
 		n, err := strconv.Atoi(value)
-		if err != nil || n <= 0 {
-			return 0, fmt.Errorf("invalid %s=%q: must be a positive integer", name, raw)
+		if err != nil || n <= 0 || n > maxContextLimitTokens {
+			return 0, fmt.Errorf("invalid %s=%q: must be a positive integer up to %d", name, raw, maxContextLimitTokens)
 		}
 		return n, nil
 	}

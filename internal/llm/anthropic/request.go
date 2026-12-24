@@ -86,6 +86,13 @@ func buildMessagesRequest(model, effort string, req llm.Request) (messagesReques
 				appendContent(&out.Messages, "user", wireTextBlock{Type: "text", Text: message.Content})
 			}
 		case llm.RoleAssistant:
+			// Anthropic extended-thinking blocks require their original signature
+			// for replay; mote does not persist signatures. When reasoning replay
+			// is explicitly enabled, send the prior reasoning as a plain assistant
+			// text block so the Messages API remains valid everywhere.
+			if req.SendReasoning && message.Reasoning != "" {
+				appendContent(&out.Messages, "assistant", wireTextBlock{Type: "text", Text: message.Reasoning})
+			}
 			if message.Content != "" {
 				appendContent(&out.Messages, "assistant", wireTextBlock{Type: "text", Text: message.Content})
 			}

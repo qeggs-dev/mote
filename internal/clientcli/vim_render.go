@@ -197,6 +197,9 @@ func innerWidth(w int) int {
 }
 
 func styleLogLine(l renderedLog) string {
+	if l.styled != "" {
+		return l.styled
+	}
 	switch l.kind {
 	case logUser:
 		return ansi(ansiBold, l.text)

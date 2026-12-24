@@ -64,8 +64,6 @@ func TestInvalidContextBudgetEnvReturnsConfigurationRequired(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(envContextLimitTokens, tc.limitEnv)
-			t.Setenv(envCompactAfterTokens, tc.afterEnv)
 			a, _ := newTestAPI(t)
 			a.workdir = t.TempDir()
 			h := a.Handler()
@@ -78,6 +76,8 @@ func TestInvalidContextBudgetEnvReturnsConfigurationRequired(t *testing.T) {
 			if err := json.Unmarshal(create.Body.Bytes(), &created); err != nil {
 				t.Fatal(err)
 			}
+			t.Setenv(envContextLimitTokens, tc.limitEnv)
+			t.Setenv(envCompactAfterTokens, tc.afterEnv)
 			w = jsonCall(t, h, http.MethodPost, "/api/v1/sessions/"+created.Session.ID+"/messages", wire.SendMessageRequest{Text: "hi"})
 			if w.Code != http.StatusBadRequest || errorCode(t, w.Body.Bytes()) != failure.ConfigurationRequired {
 				t.Fatalf("send with invalid budget env = %d %s, want 400 CONFIG_REQUIRED", w.Code, w.Body.String())
@@ -123,6 +123,11 @@ func TestHostBuildAgentUsesCompactionBudgetFromEnv(t *testing.T) {
 			}
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("HOST_BRIEF: read note.txt; answer pending", 800, 100))
 		case 3:
+			if tools, _ := decoded["tools"].([]any); len(tools) != 0 {
+				t.Errorf("ack request exposed %d tools", len(tools))
+			}
+			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("Got It", 20, 5))
+		case 4:
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("HOST_FINAL", 50, 10))
 		default:
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("unexpected call", 1, 1))
@@ -132,11 +137,23 @@ func TestHostBuildAgentUsesCompactionBudgetFromEnv(t *testing.T) {
 
 	h := a.Handler()
 	systemPrompt := "SHARED_SYSTEM_PROMPT"
+	keepZero := 0
+	if w := jsonCall(t, h, http.MethodGet, "/api/v1/config", nil); w.Code != http.StatusOK {
+		t.Fatalf("initial config = %d %s", w.Code, w.Body.String())
+	}
 	if w := jsonCall(t, h, http.MethodPut, "/api/v1/config", wire.ConfigUpdateRequest{
 		BaseURL: provider.URL + "/v1", Model: "fake-model", APIKey: "sk-test",
-		SystemPrompt: &systemPrompt,
+		SystemPrompt: &systemPrompt, KeepRecentMessages: &keepZero,
 	}); w.Code != http.StatusOK {
 		t.Fatalf("config = %d %s", w.Code, w.Body.String())
+	} else {
+		var cfg wire.ConfigResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ContextLimitTokens != 30000 || cfg.CompactAfterTokens != 10000 || cfg.KeepRecentMessages != 0 {
+			t.Fatalf("effective env-fallback config = %+v, want 30000/10000/0", cfg)
+		}
 	}
 	created := jsonCall(t, h, http.MethodPost, "/api/v1/sessions", wire.CreateSessionRequest{Title: "env compaction"})
 	var session wire.SessionResponse
@@ -154,11 +171,11 @@ func TestHostBuildAgentUsesCompactionBudgetFromEnv(t *testing.T) {
 	if res.Compactions != 1 || res.Content != "HOST_FINAL" || res.Steps != 2 || res.ToolCalls != 1 {
 		t.Fatalf("result = %+v, want one compaction, 2 main steps, 1 tool", res)
 	}
-	if want := (llm.Usage{PromptTokens: 12850, CompletionTokens: 120, TotalTokens: 12970}); res.Usage != want {
-		t.Fatalf("usage = %+v, want %+v including summary usage", res.Usage, want)
+	if want := (llm.Usage{PromptTokens: 12870, CompletionTokens: 125, TotalTokens: 12995}); res.Usage != want {
+		t.Fatalf("usage = %+v, want %+v including summary and ack usage", res.Usage, want)
 	}
-	if len(res.Messages) != 2 || res.Messages[0].Role != "system" || res.Messages[0].Content != "HOST_BRIEF: read note.txt; answer pending" || res.Messages[1].Role != "assistant" || res.Messages[1].Content != "HOST_FINAL" {
-		t.Fatalf("messages projection = %+v, want summary + final", res.Messages)
+	if len(res.Messages) != 4 || res.Messages[0].Role != "user" || !strings.Contains(res.Messages[0].Content, "HOST_BRIEF: read note.txt; answer pending") || !strings.Contains(res.Messages[0].Content, "Got It") || res.Messages[1].Role != "assistant" || res.Messages[1].Content != "Got It" || res.Messages[2].Role != "user" || res.Messages[2].Content != sessionlog.CompactionContinueMessage || res.Messages[3].Role != "assistant" || res.Messages[3].Content != "HOST_FINAL" {
+		t.Fatalf("messages projection = %+v, want summary user handshake + final", res.Messages)
 	}
 	var boundary sessionlog.SystemMessageData
 	found := 0
@@ -173,7 +190,7 @@ func TestHostBuildAgentUsesCompactionBudgetFromEnv(t *testing.T) {
 			found++
 		}
 	}
-	if found != 1 || boundary.TriggerTokens != 10000 || boundary.OriginalMessages != 3 || boundary.Strategy != sessionlog.CompactionStrategySummary {
+	if found != 1 || boundary.TriggerTokens != 10000 || boundary.OriginalMessages != 3 || boundary.Strategy != sessionlog.CompactionStrategySummary || boundary.Ack != "Got It" || boundary.AckUsage == nil || boundary.AckUsage.TotalTokens != 25 || boundary.ContinueMessage != sessionlog.CompactionContinueMessage {
 		t.Fatalf("persisted compaction boundary = %+v (count %d)", boundary, found)
 	}
 	// The old user/assistant/tool entries are still present before the boundary.
@@ -187,7 +204,7 @@ func TestHostBuildAgentUsesCompactionBudgetFromEnv(t *testing.T) {
 	mu.Lock()
 	count := len(requests)
 	mu.Unlock()
-	if count != 3 {
-		t.Fatalf("provider requests = %d, want main + summary + final", count)
+	if count != 4 {
+		t.Fatalf("provider requests = %d, want main + summary + ack + final", count)
 	}
 }

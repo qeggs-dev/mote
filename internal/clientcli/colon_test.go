@@ -484,7 +484,7 @@ func TestNORMALHistoryFoldsToolsAndReusesEntries(t *testing.T) {
 	}
 	u.runHistory(r)
 	text := renderedLogText(u, innerWidth(80))
-	for _, want := range []string{"[user] show tools", "[assistant] checking", "→ [1] read_file · 读取 a.txt", "[assistant] done"} {
+	for _, want := range []string{"[user] show tools", "[assistant]", "checking", "→ [1] read_file · 读取 a.txt", "done"} {
 		if !strings.Contains(text, want) {
 			t.Errorf(":history transcript missing %q\n%s", want, text)
 		}

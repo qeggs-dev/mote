@@ -101,6 +101,15 @@ func (s *fakeStore) ListModelMessages(ctx context.Context, sessionID string) ([]
 	return sessionlog.ModelMessages(s.entries)
 }
 
+func (s *fakeStore) ListModelMessagesWithReasoning(ctx context.Context, sessionID string) ([]llm.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return sessionlog.ModelMessagesWithReasoning(s.entries, true)
+}
+
 // snapshot returns the model-visible projection of the fake log so the
 // existing persisted-message assertions keep checking what the model sees.
 func (s *fakeStore) snapshot() []llm.Message {

@@ -10,11 +10,11 @@ mote 用 Go 编写：同一个二进制按 `--role` 参数加载 Starter、Host�
 - Starter 只读预检数据库（非 SQLite、版本不兼容、被占用等立即返回稳定错误码），再生成临时令牌并拉起 Host 与 Client。
 - Host 独占 SQLite，公开 `GET /version`，其余接口要求 Bearer 令牌与协议版本头。
 - **Agent 核心**：OpenAI 兼容 `/chat/completions` Provider、受限的工具调用循环、会话持久化；配置（base URL、模型、API Key）存储在 SQLite 中。
-- **APPEND_ONLY Session Log**：schema v3 把每一轮的事件追加到 `session_log`（思维链、assistant 内容、tool/call、tool/result、压缩摘要）；模型上下文只加载 model-visible 投影（不含思维链），其余按需查数据库。
-- **自动上下文压缩**：达到上下文阈值时用当前 Provider 生成持久摘要，以 `compaction:true` 的 `system/message` 重建模型可见投影并继续回合；完整旧日志仍保留。默认预算 128000 / 阈值 96000，可用 `MOTE_CONTEXT_LIMIT_TOKENS`、`MOTE_COMPACT_AFTER_TOKENS` 覆盖，每回合最多 4 次摘要。
+- **APPEND_ONLY Session Log**：schema v3 把每一轮的事件追加到 `session_log`（思维链、assistant 内容、tool/call、tool/result、压缩摘要）；模型上下文只加载 model-visible 投影（默认不含思维链；可按模型开启 `send_reasoning` 回传），其余按需查数据库。
+- **自动上下文压缩**：达到阈值时用当前 Provider 为旧前缀生成持久摘要，随后以 User 消息请求模型确认 "Got It" 并填入 User "Continue the task." 再继续任务；默认保留最近 100 条结构合法的消息（可在尾部回退到完整 tool 配对），旧日志 Append-only 保留。上下文上限 / 阈值 / 保留消息数 / 思维链回传都是**每个模型单独设置**（默认 128000 / 96000 / 100 / false），在 WebUI 设置页可调；`MOTE_CONTEXT_LIMIT_TOKENS`、`MOTE_COMPACT_AFTER_TOKENS` 作为未配置模型的环境回退，每回合最多 4 次压缩。
 - **文件工具与一跳 SubAgent**：`list_dir`、`read_file`、`write_file`、`edit_file`，限定在 Host 的工作目录内，原子写回；每次调用必须带 `description` 操作描述，工具结果带 `Purpose:` 行。父 Agent 另有 `subagent` 工具：创建独立子 session，在全新上下文里同步跑一个只有文件工具的子代理，返回 child session id 与最终报告；子 usage 不计入父回合。
-- CLI Client：默认在交互 TTY 上提供对话优先的全屏多行输入框（Enter 发送、Ctrl+J / Shift+Enter 换行、`/` 开头执行斜杠命令、Tab 补全与候选、`?` 快捷键面板、Thinking spinner 与中断）；Esc 进入 NORMAL 模态（类 Vim 键位：h/j/k/l、dd、yy/p、u…），NORMAL 按 `:` 可用 `:sessions`、`:new`、`:use`、`:history`、`:export [file]`、`:config`、`:status`、`:version`、`:help`、`:quit` 等命令；工具调用与结果默认折叠为仅含编号、工具名与 description 的条目，用 `:tools` / `:expand` / `:collapse` / `:toggle` 查看或改变展开状态；启动时摘要模型配置；`/config`、`/sessions`、`/new`、`/use`、`/history`、`/export`、`/status`、`/version` 等命令与旧版一致；`--cli-vim=false` 或非 TTY 回退原有逐行界面。
-- WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史）、LLM 配置表单；工具调用与结果合并折叠、思维链折叠，折叠摘要显示模型填写的操作描述，卡片更单调且为直角；亮白/暗色主题沿用 DSH 的语义配色、细边框与系统字体栈；输入区下方有 DSH 风格会话统计栏（轮/步、平均 tok/s、输入与缓存命中率、总计、最近上下文 token）；界面 i18n 支持 12 种常见语言（顶栏切换、自动检测、记住选择）；设置中心管理协议（OpenAI 兼容 / Anthropic / Gemini）、API Key、思考强度、自定义系统提示词、亮暗/跟随系统主题、密码与锁定；支持发送中插话、Session Log 导出；设置密码后可锁定 Host 并整个文件加密数据库（未设密码不加密）；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。
+- CLI Client：默认在交互 TTY 上提供对话优先的全屏多行输入框（Enter 发送、Ctrl+J / Shift+Enter 换行、`/` 开头执行斜杠命令、Tab 补全与候选、`?` 快捷键面板、Thinking spinner 与中断）；Esc 进入 NORMAL 模态（类 Vim 键位：h/j/k/l、dd、yy/p、u…），NORMAL 按 `:` 可用 `:sessions`、`:new`、`:use`、`:history`、`:export [file]`、`:config`、`:status`、`:version`、`:help`、`:quit` 等命令；工具调用与结果默认折叠为仅含编号、工具名与 description 的条目，用 `:tools` / `:expand` / `:collapse` / `:toggle` 查看或改变展开状态；默认交互输入框会把 assistant Markdown 渲染为 ANSI SGR（标题/粗体/斜体/行内代码/代码块/列表/引用/链接/分隔线）；仅旧式无 ANSI Escape 的老终端兼容模式用 `--cli-mode=ansi`（或旧别名 `--cli-vim=false`）。启动时摘要模型配置；`/config`、`/sessions`、`/new`、`/use`、`/history`、`/export`、`/status`、`/version` 等命令与旧版一致；非 TTY 自动回退原有逐行界面。
+- WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史）、LLM 配置表单；工具调用与结果合并折叠、思维链折叠，折叠摘要显示模型填写的操作描述，卡片更单调且为直角；亮白/暗色主题沿用 DSH 的语义配色、细边框与系统字体栈；输入区下方有 DSH 风格会话统计栏（轮/步、平均 tok/s、输入与缓存命中率、总计、最近上下文 token）；界面 i18n 支持 12 种常见语言（顶栏切换、自动检测、记住选择）；设置中心管理协议（OpenAI 兼容 / Anthropic / Gemini）、API Key、思考强度、自定义系统提示词、每模型上下文上限/收缩阈值/保留最近消息数、思维链回传开关（send_reasoning）、亮暗/跟随系统主题、密码与锁定；支持发送中插话、Session Log 导出；设置密码后可锁定 Host 并整个文件加密数据库（未设密码不加密）；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。
 - MCP stdio 客户端库（JSON-RPC 2.0、initialize、tools/list、tools/call）已实现；尚未接入 Host。
 - 纯 Go 依赖（含 SQLite），`CGO_ENABLED=0` 可静态构建。
 
@@ -44,7 +44,10 @@ go build -o mote ./cmd/mote
 # 直接输入自然语言；Agent 可调用文件工具修改当前工作目录中的文件
 Read hello.txt and replace world with mote
 
-# 想用原来的逐行界面（mote> 提示符）
+# 老旧终端：无 ANSI Escape 的 ANSI 兼容模式（逐行 mote> 提示符）
+./mote --cli-mode=ansi
+
+# 旧别名（等价于 --cli-mode=ansi）
 ./mote --cli-vim=false
 
 # 同一 cwd 下的另一个数据库，两个实例可并行
@@ -93,17 +96,18 @@ TTY 默认输入框（对话优先）；完整键位、边界与终端差异见 
 
 > 工具条目默认只显示 `→ [编号] 工具名 · description`，不显示参数/结果/字数预览；只有 `:expand` 等命令才会展开完整参数与结果（20k 字符上限）。
 >
-> 管道/重定向/测试自动保持逐行界面；`--cli-vim=false` 可强制回退；直接 `--role client-cli` 时等价开关是 `MOTE_CLI_VIM=0`。
+> 管道/重定向/测试自动保持逐行界面；`--cli-mode=ansi`（或旧别名 `--cli-vim=false`）强制无 ANSI Escape 的逐行模式，直接 `--role client-cli` 对应 `MOTE_CLI_MODE=ansi` / `MOTE_CLI_VIM=0`。默认 `tui` 全屏界面会把 Markdown 渲染为 ANSI SGR。
 
 ## 文档索引
 
 - [架构](docs/architecture.md)：角色、进程树、Agent 回路、文件工具与 MCP 客户端。
 - [HTTP 协议](docs/protocol.md)：`/version`、配置、会话、对话与鉴权。
-- [CLI 交互式输入与 NORMAL 模态键位](docs/cli.md)：对话优先的全屏输入框、斜杠命令补全、多行编辑、NORMAL 模态、`:` 命令、工具条目折叠展开与 `--cli-vim`。
+- [CLI 交互式输入与 NORMAL 模态键位](docs/cli.md)：对话优先的全屏输入框、斜杠命令补全、多行编辑、NORMAL 模态、`:` 命令、工具条目折叠展开、Markdown ANSI 渲染与 `--cli-mode` / `--cli-vim`。
 - [WebUI 客户端与浏览器 API](docs/webui.md)：cookie 登录、同源写校验、界面行为与快捷键。
 - [数据库](docs/database.md)：schema v3、迁移、独占与元数据。
 - [会话日志](docs/session-log.md)：APPEND_ONLY `session_log`、事件类型、model-visible 投影与审计查询。
-- [自动上下文压缩](docs/context-compaction.md)：默认阈值/环境变量、摘要请求、持久化边界、失败语义与已知限制。
+- [自动上下文压缩](docs/context-compaction.md)：每模型上限/阈值/保留最近 100 条、User "Got It" / "Continue the task." 握手、持久化边界、环境回退与已知限制。
+- [LLM 配置与思维链回传](docs/llm.md)：每模型 `send_reasoning` 及 OpenAI / Anthropic / Gemini 的请求差异。
 - [文件工具](docs/tools.md)：`list_dir`、`read_file`、`write_file`、`edit_file`。
 - [SubAgent](docs/subagent.md)：`subagent` 参数、独立 session/新上下文、一跳限制与 usage 口径。
 - [MCP stdio 客户端](docs/mcp.md)：已实现的 MCP 客户端范围与用法。

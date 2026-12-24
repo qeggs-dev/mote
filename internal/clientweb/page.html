@@ -125,6 +125,30 @@
           <textarea id="config-system-prompt" name="system_prompt" rows="4" placeholder="留空使用内置默认提示词" data-i18n-placeholder="config.system_prompt_placeholder" spellcheck="false"></textarea>
         </label>
         <p class="hint" data-i18n="config.system_prompt_hint">留空表示使用内置默认提示词。</p>
+        <h3 class="settings-heading" data-i18n="config.section_context">上下文压缩</h3>
+        <p class="hint" data-i18n="config.context_per_model_hint">这些上下文设置按模型名分别保存；保存时会写入当前模型名下。</p>
+        <label class="field">
+          <span data-i18n="config.context_limit">上下文上限（tokens）</span>
+          <input type="number" id="config-context-limit" name="context_limit_tokens" min="1" max="4000000" step="1" inputmode="numeric" placeholder="128000">
+        </label>
+        <p class="hint" data-i18n="config.context_limit_hint">单次模型请求的上下文预算（1–4,000,000 tokens，默认 128000）。</p>
+        <label class="field">
+          <span data-i18n="config.compact_after">收缩阈值（tokens）</span>
+          <input type="number" id="config-compact-after" name="compact_after_tokens" min="0" max="4000000" step="1" inputmode="numeric" placeholder="96000">
+        </label>
+        <p class="hint" data-i18n="config.compact_after_hint">达到该阈值后自动压缩上下文；0 或留空表示使用上下文上限的 75%（默认 128000 → 96000）。</p>
+        <label class="field">
+          <span data-i18n="config.keep_recent">保留最近消息数</span>
+          <input type="number" id="config-keep-recent" name="keep_recent_messages" min="0" max="1000" step="1" inputmode="numeric" placeholder="100">
+        </label>
+        <p class="hint" data-i18n="config.keep_recent_hint">压缩后保留最近 N 条消息（0–1000，默认 100）；保留尾部会按合法工具调用配对自动调整到安全边界。</p>
+        <label class="field toggle-field">
+          <span class="toggle-copy">
+            <span data-i18n="config.send_reasoning">回传思维链</span>
+            <small class="hint" data-i18n="config.send_reasoning_hint">开启后，后续模型请求会携带此前 assistant 的 reasoning（默认关闭）。</small>
+          </span>
+          <input type="checkbox" id="config-send-reasoning" name="send_reasoning">
+        </label>
         <p class="form-message" id="config-message" role="alert" hidden></p>
         <div class="modal-actions">
           <button type="button" class="btn ghost" id="config-cancel" data-i18n="config.cancel">取消</button>

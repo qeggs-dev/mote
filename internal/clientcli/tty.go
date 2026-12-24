@@ -13,7 +13,8 @@ const (
 
 // isInteractiveTTY reports whether both sides of the CLI are real console /
 // terminal handles. Pipes, files and tests keep the classic line-mode path.
-func isInteractiveTTY(in io.Reader, out io.Writer) bool {
+// It is a variable so tests can simulate an interactive terminal.
+var isInteractiveTTY = func(in io.Reader, out io.Writer) bool {
 	inf, ok := in.(*os.File)
 	if !ok {
 		return false

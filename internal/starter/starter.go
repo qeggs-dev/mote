@@ -72,8 +72,14 @@ type Options struct {
 	StartupTimeout  time.Duration
 	ShutdownTimeout time.Duration
 
-	// DisableCLIVim is passed to the CLI child as MOTE_CLI_VIM=0 so it
-	// keeps the classic line interface instead of the interactive prompt.
+	// CLIMode selects the CLI interface: "tui" (default interactive prompt)
+	// or "ansi" (classic line-oriented mode, no ANSI Escape). Empty derives
+	// from the legacy DisableCLIVim field; otherwise the resolved value is
+	// passed to the CLI child as MOTE_CLI_MODE.
+	CLIMode string
+
+	// DisableCLIVim is the legacy switch kept for existing callers: when
+	// CLIMode is empty, true selects ansi mode and also passes MOTE_CLI_VIM=0.
 	DisableCLIVim bool
 }
 
@@ -103,7 +109,30 @@ func (o *Options) withDefaults() error {
 	if o.ShutdownTimeout <= 0 {
 		o.ShutdownTimeout = 5 * time.Second
 	}
+	mode, err := normalizeStarterCLIMode(o.CLIMode, o.DisableCLIVim)
+	if err != nil {
+		return err
+	}
+	o.CLIMode = mode
 	return nil
+}
+
+// normalizeStarterCLIMode validates CLIMode and maps the legacy DisableCLIVim
+// bool onto the new mode when CLIMode was left empty. An explicit CLIMode wins.
+func normalizeStarterCLIMode(mode string, disableLegacy bool) (string, error) {
+	if strings.TrimSpace(mode) == "" {
+		if disableLegacy {
+			return "ansi", nil
+		}
+		return "tui", nil
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "ansi":
+		return "ansi", nil
+	case "tui":
+		return "tui", nil
+	}
+	return "", failure.New(failure.Usage, "invalid CLI mode %q (want tui or ansi)", mode)
 }
 
 type readyResult struct {
@@ -151,7 +180,7 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	clientEnv := clientEnvironment(opts.Env, hp.url, token, opts.DisableCLIVim)
+	clientEnv := clientEnvironmentMode(opts.Env, hp.url, token, opts.CLIMode)
 	procs := make([]*clientProcess, 0, len(opts.Clients))
 	events := make(chan clientResult, len(opts.Clients))
 	for _, kind := range opts.Clients {
@@ -213,17 +242,33 @@ func Run(ctx context.Context, opts Options) error {
 	return shutdownHost(hp, token, opts.ShutdownTimeout)
 }
 
-// clientEnvironment is the environment handed to every selected Client. The
-// CLI child learns whether to use the interactive prompt from MOTE_CLI_VIM
-// (set by the --cli-vim flag); the token never appears in argv.
+// clientEnvironment is the legacy helper for callers that only know the old
+// bool switch. It maps false -> tui and true -> ansi and still sets
+// MOTE_CLI_VIM for compatibility while also setting MOTE_CLI_MODE.
 func clientEnvironment(base []string, hostURL, token string, disableCLIVim bool) []string {
-	cliVim := "1"
+	mode := "tui"
 	if disableCLIVim {
+		mode = "ansi"
+	}
+	return clientEnvironmentMode(base, hostURL, token, mode)
+}
+
+// clientEnvironmentMode is the environment handed to every selected Client.
+// MOTE_CLI_MODE is the authoritative mode (tui|ansi); MOTE_CLI_VIM remains as
+// the legacy spelling (1 for tui, 0 for ansi). The token never appears in argv.
+func clientEnvironmentMode(base []string, hostURL, token, mode string) []string {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != "ansi" {
+		mode = "tui"
+	}
+	cliVim := "1"
+	if mode == "ansi" {
 		cliVim = "0"
 	}
 	return childenv.Sanitized(base, map[string]string{
 		"MOTE_HOST_URL":   hostURL,
 		"MOTE_HOST_TOKEN": token,
+		"MOTE_CLI_MODE":   mode,
 		"MOTE_CLI_VIM":    cliVim,
 	})
 }

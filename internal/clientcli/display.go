@@ -101,7 +101,9 @@ func sanitizeDisplayLine(s string) string {
 			b.WriteString("    ")
 		case r == '\n' || r == '\r':
 			b.WriteByte(' ')
-		case r < 0x20 || r == 0x7f:
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			// C0, DEL and C1 controls (including the single-byte CSI 0x9b) are
+			// never passed through to the terminal.
 			b.WriteByte(' ')
 		default:
 			b.WriteRune(r)

@@ -1,30 +1,45 @@
 # CLI 交互式输入与 NORMAL 模态键位
 
-mote 的 CLI Client 在**真正交互的 TTY**（stdin 与 stdout 都是控制台）上默认启用
-对话优先的全屏多行输入框，并保留一套类 Vim 的 NORMAL 模态编辑扩展键
-（不是完整 Vim）；在管道、重定向、测试
-或显式 --cli-vim=false 时回退到经典逐行界面 (mote> )，行为与旧版一致。
+mote 的 CLI 有两种接口模式：
 
+- 默认 **tui**：在真正交互的 TTY（stdin 与 stdout 都是控制台）上启用对话优先的
+  全屏多行输入框，并保留一套类 Vim 的 NORMAL 模态编辑扩展键（不是完整 Vim）。
+- **ansi**（旧终端兼容）：无论 stdin/stdout 是否 TTY，都走经典逐行界面（mote> ），
+  不进入 raw 模式/备用屏幕，不输出任何 ANSI Escape，也不做 Markdown SGR 渲染。
+
+在管道、重定向、测试中，tui 模式会自动回退到经典逐行界面。
 交互布局与键位沿用主流终端代理 CLI 的常见约定（Enter 提交、Ctrl+J 换行、
 / 命令、Esc 中断等）；mote 的界面与任何第三方产品无关，也不是其官方组件。
 
-## 启动与回退
+## 启动与模式选择
 
 ```sh
-./mote                      # TTY 上默认进入交互式输入框
-./mote --cli-vim=false      # 强制使用原有逐行界面
+./mote                      # TTY 上默认进入全屏交互输入框（--cli-mode=tui）
+./mote --cli-mode=ansi      # 无 ANSI Escape 的经典逐行兼容模式（TTY/管道皆可）
+./mote --cli-vim=false      # 旧别名，等价于 --cli-mode=ansi
 ./mote --client web         # CLI 不在列表里时不会启动 CLI
-./mote | cat                # stdout 不是 TTY：自动逐行界面
+./mote | cat                # stdout 不是 TTY：tui 自动回退逐行界面
 printf '/status\n/quit\n' | ./mote
 ```
 
-- --cli-vim 是顶层 app flag，默认 true。--help 列出该参数与快捷摘要。
-- Starter 通过环境变量 MOTE_CLI_VIM=1/0 把它传给 --role client-cli 子进程
-  （不会把主机令牌放进 argv）。直接运行 --role client-cli 时可用
-  MOTE_CLI_VIM=0 ./mote --role client-cli 关闭；--cli-vim=false 也会禁用它。
-- 只有 stdin 与 stdout 都是终端句柄才进入全屏界面；否则无论 flag 如何都走逐行
-  模式。终端初始化（raw 模式 / Windows VT 模式）失败时打印 warning 并自动回退
-  逐行模式，不会把终端留在半截状态。
+- `--cli-mode` 是顶层 string flag，值 `tui`（默认）或 `ansi`（大小写不敏感）。
+  非法值返回 usage error。
+- `--cli-vim` 是旧 bool flag（默认 true），仍受支持：`--cli-vim=false` 等价于
+  `--cli-mode=ansi`，`--cli-vim=true` 等价于 `--cli-mode=tui`。**显式同时给两个
+  flag 且互相矛盾**（如 `--cli-mode=tui --cli-vim=false` 或
+  `--cli-mode=ansi --cli-vim=true`）会返回清晰的 usage error；一致时正常接受。
+- 优先级：显式 flag > 环境变量 > 默认 tui。显式 `--cli-mode` / `--cli-vim` 会覆盖环境变量，
+  显式 flag 存在时忽略无效的环境值。
+- Starter：`--cli-mode` / `--cli-vim` 解析后通过环境变量传给 `--role client-cli`
+  子进程：`MOTE_CLI_MODE=tui|ansi`，同时兼容写入 `MOTE_CLI_VIM=1|0`。不会把主机
+  令牌放进 argv。
+- 顶层 starter 与直接运行 `--role client-cli` 都使用同一解析规则：不给 flag 时读取
+  `MOTE_CLI_MODE=ansi|tui`；`MOTE_CLI_VIM=0/false/off/no/classic` 仍作为旧别名
+  等价 ansi。环境里两者同时存在且不一致时以 `MOTE_CLI_MODE` 为准；
+  `MOTE_CLI_MODE` 非法会返回 usage error。（Starter 给子进程总是写一致的两个值。）
+- 只有 tui 模式才检查 stdin 与 stdout 是否都为终端句柄；ansi 模式不依赖 TTY 检测，
+  即使两者都是终端也走逐行模式。终端初始化（raw 模式 / Windows VT 模式）失败时
+  打印 warning 并自动回退逐行模式，不会把终端留在半截状态。
 - 全屏界面使用备用屏幕（alternate screen）。退出（/quit、/exit、EOF、上下文取消、
   错误或 panic 路径）时由 defer 恢复：关闭 bracketed paste、恢复光标显示、离开
   备用屏幕、恢复 Windows 控制台模式或 Linux termios。主屏内容保留。
@@ -43,8 +58,9 @@ printf '/status\n/quit\n' | ./mote
  ● INSERT · 输入 › CHAT  Enter 发送 · Ctrl+J 换行 · ? for shortcuts      Ln 1/1
 ```
 
-- 顶部是 transcript：启动摘要、用户输入回显（❯）、assistant 回答、工具调用与
-  对应结果合并成的折叠工具条目、斜杠命令输出、错误（红色 error: ...）、中断提示。
+- 顶部是 transcript：启动摘要、用户输入回显（❯）、assistant 回答（Markdown → ANSI
+  SGR 渲染）、工具调用与对应结果合并成的折叠工具条目、斜杠命令输出、错误
+  （红色 error: ...）、中断提示。
   工具条目默认单行 `→ [1] read_file · 操作 description`（只有编号、工具名和
   description，不含参数/结果/字数预览），详见“工具条目折叠与展开”。
   transcript 会自动换行并可 PageUp/PageDown 滚动；滚回时状态行显示 "↥ 回溯 N 行"。
@@ -188,6 +204,40 @@ ToolCallID 对应的 tool 结果合成一个工具条目；assistant 文本按�
   transcript 高度变化时自动夹紧滚动。展开命令不会自动滚到底，后续新输出沿用
   原有逻辑滚到底部。
 
+## Markdown 渲染（assistant 文本）
+
+交互式 transcript 中，assistant/model 的普通文本（实时回复与 :history 回放）会经纯 Go
+Markdown → ANSI SGR 渲染；用户回显、命令输出、工具参数/结果、错误与面板保持原样式。
+非 TTY 与 --cli-vim=false 的逐行模式仍是纯文本，不输出任何 ANSI。
+
+| Markdown | 渲染 |
+| --- | --- |
+| `#` .. `######` 标题 | 去掉 # 并加粗（H1 加粗+下划线+青色，H2 加粗青色，H3 加粗洋红，H4-H6 加粗） |
+| `**粗体**`, `__粗体__` | SGR 1（bold） |
+| `*斜体*`, `_斜体_` | SGR 3（italic）；snake_case 内的下划线不当斜体 |
+| `行内代码` | 青色（SGR 36）；代码内容不解析 Markdown |
+| 围栏代码块（三个反引号或 ~~~） | 保留原缩进/空行/多行，整体青色；块内不解析 Markdown；未闭合围栏渲染到消息末尾 |
+| `-` / `*` / `+` 无序列表 | 替换为 `• `（青+粗）；保留缩进、可嵌套；支持 `[ ]` / `[x]` 转 ☐ / ☑ |
+| `1.` / `1)` 有序列表 | 保留原编号，正文按行内 Markdown 渲染 |
+| `> ` 引用 | 青色 `│ ` 前缀（多级 >> 重复），文字 dim；内容按行内 Markdown 渲染 |
+| `[text](url)` / `![alt](url)` / `<url>` | 链接文字青色下划线，后接可读的 ` (url)`；不生成 OSC 8 超链接 |
+| `---` / `***` / `___` 分隔线 | 按当前宽度输出整行 dim 的 ─ |
+| 段落 / 空行 / 删除线 | 保留分行与空行并按宽度折行；`~~删除线~~` 用 SGR 9；未闭合的强调、代码或链接按字面显示 |
+
+- 安全：模型文本先逐行做显示清理（ESC 与 C0/C1/DEL 控制字符替换为空格、tab 展开为
+  空格），之后只由渲染器生成 SGR 序列 `\x1b[...m`。模型自带的 ESC/OSC 序列不会执行，
+  渲染结果里也不会出现非 SGR 的转义。
+- 宽度：每行 `renderedLog.text` 保存纯文本可见内容，折行在纯文本上按
+  `runeCellWidth` 计算（CJK 双宽）；`styled` 只是额外的 ANSI 版本。跨行时样式
+  在下一行重新开启并在行尾 reset；滚动、PageUp/PageDown、工具展开/折叠的行数计算都
+  使用纯文本，不受 ANSI 码影响。
+- 配色：只用标准 16 色 SGR 及粗体/斜体/下划线/删除线等属性，不使用背景色。
+  `NO_COLOR` 非空时只去掉颜色代码（如 36/35），保留粗体、下划线等结构属性。
+- :history 回放同样渲染 Markdown，正文前用 dim 的 `[assistant]` 标签行分隔；
+  INSERT 中的旧 /history 仍保持纯文本摘要格式。
+- 实现全部在 `internal/clientcli/markdown.go`，不引入任何外部依赖。
+
+
 ## NORMAL 模态（类 Vim 键位）
 
 Esc 从 INSERT 进入 NORMAL（光标如常见模态编辑器那样在行内左移一格；空行或列 0 不动）。
@@ -228,14 +278,37 @@ NORMAL 里 / 是"插入斜杠进入 INSERT"而不是搜索，: 打开 NORMAL 命
 Ctrl+C/D/? 等全局键与 INSERT 相同。
 撤销只保留文本与光标快照；不进入 INSERT 的 NORMAL 操作（如 yy）不产生 undo 步。
 
+## ANSI 模式（旧终端兼容：无 ANSI Escape 的经典逐行界面）
+
+`--cli-mode=ansi`（或旧别名 `--cli-vim=false`、`MOTE_CLI_MODE=ansi`、
+`MOTE_CLI_VIM=0`）选择面向极老终端/纯文本模型输出的兼容模式。名字叫 ANSI，
+但它**不发送任何 ANSI Escape**：
+
+- 无论 stdin/stdout 是否 TTY，都强制经典逐行循环（runLineSession）；即使二者都是
+  终端也绝不进入 raw 模式、备用屏幕、全屏 TUI、光标定位或 spinner。
+- 不启用 bracketed paste，不输出任何 ESC 字节，不注入颜色/粗体等 SGR，不发 OSC。
+- **模型回复的 Markdown 原样逐行打印**：`# 标题`、`**粗体**`、反引号、列表、
+  代码块等标记都不被解释，也不调用 Markdown → SGR 渲染；不做颜色高亮。
+- 斜杠命令、chat、`/quit` 等沿用经典逐行逻辑（与旧 `--cli-vim=false` 相同）；
+  `/history` 等输出也保持 classic 格式。
+- 只要 stdin 是终端就显示 ASCII 的 `mote> ` 提示符；stdin 是管道/重定向时
+  不打印提示符（与旧逐行模式一致）。模式选择不依赖 stdout 是否是 TTY。
+- 输出清理沿用既有安全清理（模型原始 ESC/控制字符被替换等）；正常 Unicode 不被剥离。
+  Host 的 ASCII banner 仍可能显示。
+- **兼容性边界**：ANSI 模式只承诺「没有 ANSI Escape」；没有把经典输出中 CLI
+  自生成的 Unicode 符号/箭头（`→`、`←`、`…`、`●` 等）替换成 ASCII，模型
+  原文中的 Unicode（含中文）也原样保留。极老且仅支持 ASCII 的终端需要终端侧做
+  字体/字符映射；这个边界与「无 ESC」是两件事。
+
 ## 经典逐行界面（回退）
 
---cli-vim=false、非 TTY（管道、重定向、测试）或终端初始化失败时走原有路径：
+--cli-mode=ansi（含旧别名 --cli-vim=false）、tui 模式下非 TTY（管道、重定向、测试）或终端初始化失败时走原有路径：
 
 - TTY 上提示符是 mote> ，每行一条输入，不能多行编辑（Esc/Ctrl+C 由终端/系统处理）。
 - 以 / 开头走命令，其他走对话；单行 TrimSpace 后发送。输出格式、错误输出到 stderr、
   配置/会话/历史/状态/版本等行为与旧版一致。
 - 非 TTY 模式与自动化/测试（stdio 管道）完全兼容，不会输出任何 ANSI 控制序列。
+- ANSI 模式（--cli-mode=ansi / 旧别名）在任何 TTY 状态下都保证此逐行行为。
 
 ## 已知边界与测试
 
@@ -243,10 +316,12 @@ Ctrl+C/D/? 等全局键与 INSERT 相同。
   一次；按 Up 可找回（仅保留最近一次的简化实现）。
 - 终端尺寸每 120ms 轮询一次（只在变化时重绘）；不主动监听 SIGWINCH。窗口缩放后
   自动重新折行。
-- 不支持鼠标、剪贴板图片、行内图片、语法高亮；不提供 /terminal-setup。
+- 不支持鼠标、剪贴板图片、行内图片、语言级代码语法高亮（Markdown 代码块只做整体着色）；
+  不提供 /terminal-setup。Markdown 未实现表格、脚注、引用式链接、HTML 渲染与图片加载。
 - 不使用任何外部 TUI 库；仅用标准库和 go.mod 中已有的 golang.org/x/sys
   （Windows 控制台模式、Linux termios/ioctl）。Windows 需要支持 VT 的控制台
   （Windows 10+ / Windows Terminal）；Linux 为 termios 原始模式。
 - 单元测试不依赖真实 TTY 或网络：internal/clientcli 中的 key 解码/编辑缓冲/
   状态机/路由/历史/Ctrl+C/中断/渲染/补全测试使用内存 reader/writer 与假时钟；
-  另有非 TTY 回退、终端检测、flag 与环境变量传递的测试。
+  另有非 TTY 回退、终端检测、flag 与环境变量传递的测试；ANSI 模式通过可替换的
+  终端检测/Options.ForceClassic 在伪 TTY 上验证不走全屏、输出无 ESC、Markdown 原样。

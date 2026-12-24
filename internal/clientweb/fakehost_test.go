@@ -52,11 +52,30 @@ type fakeHost struct {
 	protocol        string
 	reasoningEffort string
 	systemPrompt    string
+	contexts        map[string]fakeModelContext
 	password        string
 	locked          bool
 	activeTurns     map[string]bool
 	nextID          int
 	errors          map[string]*failure.Error
+}
+
+type fakeModelContext struct {
+	ContextLimitTokens int
+	CompactAfterTokens int
+	KeepRecentMessages int
+	SendReasoning      bool
+}
+
+func defaultFakeModelContext() fakeModelContext {
+	return fakeModelContext{ContextLimitTokens: 128000, CompactAfterTokens: 96000, KeepRecentMessages: 100}
+}
+
+func (f *fakeHost) effectiveContextLocked(model string) fakeModelContext {
+	if c, ok := f.contexts[model]; ok {
+		return c
+	}
+	return defaultFakeModelContext()
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
@@ -68,6 +87,7 @@ func newFakeHost(t *testing.T) *fakeHost {
 		model:       "test-model",
 		apiKey:      fakeAPIKey,
 		protocol:    "openai",
+		contexts:    map[string]fakeModelContext{},
 		activeTurns: map[string]bool{},
 		nextID:      1,
 		errors:      map[string]*failure.Error{},
@@ -215,9 +235,12 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	case r.Method == http.MethodGet && path == "/api/v1/config":
 		f.mu.Lock()
+		ctx := f.effectiveContextLocked(f.model)
 		cfg := wire.ConfigResponse{
 			BaseURL: f.baseURL, Model: f.model, APIKeySet: f.apiKey != "",
 			Protocol: f.protocol, ReasoningEffort: f.reasoningEffort, SystemPrompt: f.systemPrompt,
+			ContextLimitTokens: ctx.ContextLimitTokens, CompactAfterTokens: ctx.CompactAfterTokens,
+			KeepRecentMessages: ctx.KeepRecentMessages, SendReasoning: ctx.SendReasoning,
 			PasswordSet: f.password != "",
 		}
 		f.mu.Unlock()
@@ -247,6 +270,18 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if in.ContextLimitTokens != nil && (*in.ContextLimitTokens < 1 || *in.ContextLimitTokens > 4000000) {
+			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid context_limit_tokens"))
+			return
+		}
+		if in.CompactAfterTokens != nil && *in.CompactAfterTokens < 0 {
+			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid compact_after_tokens"))
+			return
+		}
+		if in.KeepRecentMessages != nil && (*in.KeepRecentMessages < 0 || *in.KeepRecentMessages > 1000) {
+			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid keep_recent_messages"))
+			return
+		}
 		f.mu.Lock()
 		f.baseURL = in.BaseURL
 		f.model = in.Model
@@ -262,9 +297,36 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if in.SystemPrompt != nil {
 			f.systemPrompt = *in.SystemPrompt
 		}
+		ctx := f.effectiveContextLocked(in.Model)
+		if in.ContextLimitTokens != nil {
+			ctx.ContextLimitTokens = *in.ContextLimitTokens
+		}
+		if in.CompactAfterTokens != nil {
+			if *in.CompactAfterTokens == 0 {
+				ctx.CompactAfterTokens = ctx.ContextLimitTokens * 3 / 4
+			} else {
+				ctx.CompactAfterTokens = *in.CompactAfterTokens
+			}
+		} else if ctx.CompactAfterTokens > ctx.ContextLimitTokens {
+			ctx.CompactAfterTokens = ctx.ContextLimitTokens * 3 / 4
+		}
+		if in.KeepRecentMessages != nil {
+			ctx.KeepRecentMessages = *in.KeepRecentMessages
+		}
+		if in.SendReasoning != nil {
+			ctx.SendReasoning = *in.SendReasoning
+		}
+		if ctx.CompactAfterTokens > ctx.ContextLimitTokens {
+			f.mu.Unlock()
+			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "compact_after_tokens exceeds context_limit_tokens"))
+			return
+		}
+		f.contexts[in.Model] = ctx
 		cfg := wire.ConfigResponse{
 			BaseURL: f.baseURL, Model: f.model, APIKeySet: f.apiKey != "",
 			Protocol: f.protocol, ReasoningEffort: f.reasoningEffort, SystemPrompt: f.systemPrompt,
+			ContextLimitTokens: ctx.ContextLimitTokens, CompactAfterTokens: ctx.CompactAfterTokens,
+			KeepRecentMessages: ctx.KeepRecentMessages, SendReasoning: ctx.SendReasoning,
 			PasswordSet: f.password != "",
 		}
 		f.mu.Unlock()
