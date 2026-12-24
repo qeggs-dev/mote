@@ -203,11 +203,17 @@ func TestStaticAssetsReachableAndSafe(t *testing.T) {
 	// No HTML injection sinks, no timers/polling, no eval-like dynamic code.
 	for _, banned := range []string{
 		"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
-		"setInterval", "setTimeout", "eval(", "new Function", "localStorage",
+		"setInterval", "setTimeout", "eval(", "new Function",
 		"sessionStorage", "<script", "document.cookie",
 	} {
 		if strings.Contains(appJS, banned) {
 			t.Errorf("app.js must not contain %q", banned)
+		}
+	}
+	// app.js may use localStorage only for the browser-local theme preference.
+	for _, line := range strings.Split(appJS, "\n") {
+		if strings.Contains(line, "localStorage") && !strings.Contains(line, "THEME_STORAGE_KEY") {
+			t.Errorf("app.js localStorage use is not the theme preference: %q", strings.TrimSpace(line))
 		}
 	}
 	// i18n.js is the only asset allowed to persist the locale preference; it must
@@ -229,6 +235,11 @@ func TestStaticAssetsReachableAndSafe(t *testing.T) {
 		"textContent", "createElement", "scrollHeight", "shiftKey", "Escape",
 		"isComposing", "disabled", "encodeURIComponent",
 		"api_key_set", "config-api-key", "entries", "tool-group", "reasoning",
+		"/api/ui/security/password", "/api/ui/lock", "/api/ui/unlock", "/steer", "/export",
+		"mote.theme", "data-theme", "Blob", "URL.createObjectURL", "download",
+		"config-protocol", "config-reasoning", "config-system-prompt", "config-theme",
+		"config-current-password", "config-new-password", "lock-host", "password-save",
+		"password-remove", "export-log", "pending-steer", "send.steer",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Errorf("app.js missing %q", want)

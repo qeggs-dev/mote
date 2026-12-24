@@ -20,7 +20,11 @@ var writeCases = []struct {
 }{
 	{"create session", http.MethodPost, "/api/ui/sessions", `{"title":"x"}`},
 	{"send message", http.MethodPost, "/api/ui/sessions/sess-a/messages", `{"text":"hi"}`},
+	{"steer message", http.MethodPost, "/api/ui/sessions/sess-a/steer", `{"text":"steer"}`},
 	{"update config", http.MethodPut, "/api/ui/config", `{"base_url":"https://a.example.test","model":"m"}`},
+	{"update password", http.MethodPut, "/api/ui/security/password", `{"current_password":"","new_password":"secret"}`},
+	{"lock host", http.MethodPost, "/api/ui/lock", `{}`},
+	{"unlock host", http.MethodPost, "/api/ui/unlock", `{"password":"secret"}`},
 }
 
 func TestAPIAuthAndCSRF(t *testing.T) {
@@ -153,8 +157,11 @@ func TestBrowserAPIFlow(t *testing.T) {
 	}
 	if st.Status != "ok" || st.PID != fakeHostPID || st.StartedAt != "2026-01-02T03:04:05Z" ||
 		st.Version != fakeHostVer || st.Protocol != version.Current.String() ||
-		st.SchemaVersion != 2 || st.WebVersion != version.App {
+		st.SchemaVersion != 2 || st.WebVersion != version.App || st.Locked {
 		t.Errorf("status payload = %+v", st)
+	}
+	if _, ok := rawStatusField(t, w, "locked"); !ok {
+		t.Error("status payload must include the locked boolean")
 	}
 	requireNoHostSecret(t, "GET status", w.Body.String())
 
@@ -170,13 +177,19 @@ func TestBrowserAPIFlow(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &rawCfg); err != nil {
 		t.Fatal(err)
 	}
-	if len(rawCfg) != 3 {
-		t.Errorf("GET config fields = %v, want exactly base_url/model/api_key_set", rawCfg)
+	if len(rawCfg) != 7 {
+		t.Errorf("GET config fields = %v, want exactly the 7 redacted config fields", rawCfg)
 	}
-	for _, k := range []string{"base_url", "model", "api_key_set"} {
+	for _, k := range []string{"base_url", "model", "api_key_set", "protocol", "reasoning_effort", "system_prompt", "password_set"} {
 		if _, ok := rawCfg[k]; !ok {
 			t.Errorf("GET config missing %q", k)
 		}
+	}
+	if _, ok := rawCfg["api_key"]; ok {
+		t.Error("GET config must never expose an api_key field")
+	}
+	if _, ok := rawCfg["password"]; ok {
+		t.Error("GET config must never expose a password field")
 	}
 	var cfg wire.ConfigResponse
 	_ = json.Unmarshal(w.Body.Bytes(), &cfg)
@@ -418,6 +431,53 @@ func TestBrowserAPIFlow(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), newAPIKey) {
 		t.Fatal("GET config after update leaked the key")
+	}
+
+	// Phase 8 settings: protocol, reasoning effort and system prompt travel to
+	// the Host and come back on the redacted config response.
+	w = c.write(http.MethodPut, "/api/ui/config", `{"base_url":"https://next.example.test/v1","model":"next-model","api_key":"","protocol":"gemini","reasoning_effort":"high","system_prompt":"Be terse."}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT config phase 8 fields = %d: %s", w.Code, w.Body.String())
+	}
+	var updated3 wire.ConfigResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &updated3)
+	if updated3.Protocol != "gemini" || updated3.ReasoningEffort != "high" || updated3.SystemPrompt != "Be terse." {
+		t.Errorf("updated phase 8 config = %+v", updated3)
+	}
+	protocolNow, effortNow, promptNow, _ := host.configRuntimeSnapshot()
+	if protocolNow != "gemini" || effortNow != "high" || promptNow != "Be terse." {
+		t.Errorf("Host phase 8 config = %q/%q/%q", protocolNow, effortNow, promptNow)
+	}
+	ev = host.lastEvent()
+	for _, want := range []string{`"protocol":"gemini"`, `"reasoning_effort":"high"`, `"system_prompt":"Be terse."`} {
+		if ev.Method != http.MethodPut || ev.Path != "/api/v1/config" || !strings.Contains(ev.Body, want) {
+			t.Errorf("phase 8 config Host request missing %s: %+v", want, ev)
+		}
+	}
+
+	// Omitting the optional phase 8 fields (older clients) must preserve them.
+	w = c.write(http.MethodPut, "/api/ui/config", `{"base_url":"https://next.example.test/v1","model":"next-model","api_key":""}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT config preserve phase 8 fields = %d: %s", w.Code, w.Body.String())
+	}
+	protocolNow, effortNow, promptNow, _ = host.configRuntimeSnapshot()
+	if protocolNow != "gemini" || effortNow != "high" || promptNow != "Be terse." {
+		t.Errorf("omitted phase 8 fields were not preserved: %q/%q/%q", protocolNow, effortNow, promptNow)
+	}
+
+	// Explicit empty reasoning_effort/system_prompt clear the stored values.
+	w = c.write(http.MethodPut, "/api/ui/config", `{"base_url":"https://next.example.test/v1","model":"next-model","api_key":"","protocol":"anthropic","reasoning_effort":"","system_prompt":""}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT config clear phase 8 fields = %d: %s", w.Code, w.Body.String())
+	}
+	var cleared wire.ConfigResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &cleared)
+	if cleared.Protocol != "anthropic" || cleared.ReasoningEffort != "" || cleared.SystemPrompt != "" {
+		t.Errorf("cleared phase 8 config = %+v", cleared)
+	}
+	protocolNow, effortNow, promptNow, _ = host.configRuntimeSnapshot()
+	if protocolNow != "anthropic" || effortNow != "" || promptNow != "" {
+		t.Errorf("Host cleared phase 8 config = %q/%q/%q", protocolNow, effortNow, promptNow)
 	}
 
 	// Invalid config is rejected by the Host and relayed as 400 BAD_REQUEST.

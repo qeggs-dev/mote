@@ -75,7 +75,7 @@ WebUI 在输入区下方用 `entries` 聚合显示当前会话的轮/步、平�
 
 ### 配置与存储
 
-- `settings` 表（key/value）：`llm.base_url`、`llm.model`、`llm.api_key`。API Key 和其他数据一样按设计明文存 SQLite；`GET /api/v1/config` 只返回 `api_key_set` 布尔值。
+- `settings` 表（key/value）：`llm.base_url`、`llm.model`、`llm.api_key`、`llm.protocol`、`llm.reasoning_effort`、`system.prompt`。API Key 不回显（`GET /api/v1/config` 只返回 `api_key_set`）；不设 Host 密码时数据库按设计明文保存，设置密码并锁定/正常退出后整个数据库文件用 AES-256-GCM 加密，见 [security.md](security.md)。Host 可按 `openai` / `anthropic` / `gemini` 协议构造 Provider，思考强度由 Provider 映射。
 - `sessions` 与 append-only `session_log` 保存全部会话历史（schema v3）；日志事件、模型可见投影与审计查询见 [session-log.md](session-log.md)。
 - 配置 API：`GET /api/v1/config`、`PUT /api/v1/config`。
 

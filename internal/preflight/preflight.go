@@ -16,6 +16,7 @@ type Report struct {
 	Path          string
 	New           bool
 	SchemaVersion int
+	Encrypted     bool
 }
 
 // Inspect resolves dbPath and performs read-only database checks. It returns
@@ -28,6 +29,15 @@ func Inspect(dbPath string) (Report, error) {
 	abs, err := filepath.Abs(dbPath)
 	if err != nil {
 		return Report{}, failure.Wrap(failure.DBPathInvalid, err, "resolve database path")
+	}
+	// An encrypted database cannot be inspected without its password. Host will
+	// start in the locked state and wait for an unlock request.
+	encrypted, err := store.IsEncryptedFile(abs)
+	if err != nil {
+		return Report{}, failure.Wrap(failure.DBPathInvalid, err, "inspect database encryption")
+	}
+	if encrypted {
+		return Report{Path: abs, Encrypted: true}, nil
 	}
 	info, err := store.Inspect(abs)
 	if err != nil {

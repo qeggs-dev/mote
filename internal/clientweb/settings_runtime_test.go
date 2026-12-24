@@ -1,0 +1,956 @@
+package clientweb
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// TestSettingsRuntimeDOM executes the real i18n.js + app.js against a minimal
+// DOM/fetch shim and covers settings population/save payloads, theme persistence,
+// password/lock/unlock, locked startup, steer optimism and export downloads.
+func TestSettingsRuntimeDOM(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available; Go static catalog/markup checks already ran")
+	}
+	appPath, err := filepath.Abs(filepath.Join("assets", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i18nPath, err := filepath.Abs(filepath.Join("assets", "i18n.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pagePath, err := filepath.Abs("page.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	harnessPath := filepath.Join(t.TempDir(), "settings_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(settingsDOMHarness), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(node, harnessPath, appPath, i18nPath, pagePath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node settings harness failed: %v\n%s", err, out)
+	}
+	t.Logf("node settings harness: %s", strings.TrimSpace(string(out)))
+}
+
+func selectBlock(t *testing.T, id string) string {
+	t.Helper()
+	re := regexp.MustCompile("(?s)<select[^>]*id=\"" + regexp.QuoteMeta(id) + "\"[^>]*>.*?</select>")
+	m := re.FindString(pageHTML)
+	if m == "" {
+		t.Fatalf("page.html missing select %q", id)
+	}
+	return m
+}
+
+func TestPhase8SettingsMarkup(t *testing.T) {
+	for _, want := range []string{
+		`id="config-protocol"`, `id="config-reasoning"`, `id="config-system-prompt"`,
+		`id="config-theme"`, `id="config-current-password"`, `id="config-new-password"`,
+		`id="password-save"`, `id="password-remove"`, `id="lock-host"`,
+		`id="lock-screen"`, `id="unlock-password"`, `id="unlock-form"`,
+		`id="export-log"`, `id="app-shell"`, `id="steer-hint"`,
+		`id="config-current-password" name="current_password" autocomplete="current-password"`,
+		`id="config-new-password" name="new_password" autocomplete="new-password"`,
+		`id="unlock-password" name="password" autocomplete="current-password"`,
+		`id="export-log" class="btn ghost" disabled`,
+		`type="password" id="config-api-key" name="api_key" value=""`,
+	} {
+		if !strings.Contains(pageHTML, want) {
+			t.Errorf("page.html missing phase 8 markup %q", want)
+		}
+	}
+	// Password fields never carry an initial value attribute.
+	for _, id := range []string{"config-current-password", "config-new-password", "unlock-password"} {
+		re := regexp.MustCompile("(?s)<input[^>]*id=\"" + regexp.QuoteMeta(id) + "\"[^>]*>")
+		tag := re.FindString(pageHTML)
+		if tag == "" {
+			t.Errorf("missing password input %q", id)
+			continue
+		}
+		if strings.Contains(tag, "value=") {
+			t.Errorf("password input %q must not prefill a value: %s", id, tag)
+		}
+	}
+	protocol := selectBlock(t, "config-protocol")
+	for _, want := range []string{`value="openai"`, `value="anthropic"`, `value="gemini"`} {
+		if !strings.Contains(protocol, want) {
+			t.Errorf("protocol select missing %s", want)
+		}
+	}
+	reasoning := selectBlock(t, "config-reasoning")
+	for _, want := range []string{`value=""`, `value="low"`, `value="medium"`, `value="high"`} {
+		if !strings.Contains(reasoning, want) {
+			t.Errorf("reasoning select missing %s", want)
+		}
+	}
+	theme := selectBlock(t, "config-theme")
+	for _, want := range []string{`value="system"`, `value="light"`, `value="dark"`} {
+		if !strings.Contains(theme, want) {
+			t.Errorf("theme select missing %s", want)
+		}
+	}
+	// The settings modal contains the system prompt textarea with a localized placeholder.
+	if !strings.Contains(pageHTML, `data-i18n-placeholder="config.system_prompt_placeholder"`) {
+		t.Error("system prompt textarea missing localized placeholder hook")
+	}
+	// CSS needs real explicit theme overrides and the lock screen/pending styles.
+	for _, want := range []string{
+		`html[data-theme="dark"] {`, `html[data-theme="light"] { color-scheme: light; }`,
+		`html:not([data-theme="light"]):not([data-theme="dark"])`,
+		`.lock-screen {`, `.msg.pending-steer`, `.settings-section`,
+	} {
+		if !strings.Contains(appCSS, want) {
+			t.Errorf("app.css missing phase 8 rule %q", want)
+		}
+	}
+}
+
+const settingsDOMHarness = `
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const appPath = process.argv[2];
+const i18nPath = process.argv[3];
+const pagePath = process.argv[4];
+const appSource = fs.readFileSync(appPath, 'utf8');
+const i18nSource = fs.readFileSync(i18nPath, 'utf8');
+const pageHtml = fs.readFileSync(pagePath, 'utf8');
+
+class ClassList {
+  constructor(node) { this.node = node; }
+  _names() { return String(this.node.className || '').split(/\s+/).filter(Boolean); }
+  add() {
+    const names = new Set(this._names());
+    for (let i = 0; i < arguments.length; i++) { names.add(arguments[i]); }
+    this.node.className = Array.from(names).join(' ');
+  }
+  remove() {
+    const names = new Set(this._names());
+    for (let i = 0; i < arguments.length; i++) { names.delete(arguments[i]); }
+    this.node.className = Array.from(names).join(' ');
+  }
+  contains(name) { return this._names().indexOf(name) !== -1; }
+}
+
+class FakeNode {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.children = [];
+    this.attrs = {};
+    this.className = '';
+    this._text = '';
+    this.style = {};
+    this.hidden = false;
+    this.value = '';
+    this.disabled = false;
+    this.required = false;
+    this.placeholder = '';
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.parentNode = null;
+    this.listeners = Object.create(null);
+    this.clicked = 0;
+    this.classList = new ClassList(this);
+  }
+  set textContent(value) {
+    this._text = value === undefined || value === null ? '' : String(value);
+    this.children = [];
+  }
+  get textContent() {
+    return this._text + this.children.map(function (child) { return child.textContent; }).join('');
+  }
+  appendChild(child) {
+    if (child && child.tagName === '#FRAGMENT') {
+      const items = child.children.slice();
+      for (let i = 0; i < items.length; i++) {
+        this.children.push(items[i]);
+        items[i].parentNode = this;
+      }
+      child.children = [];
+      return child;
+    }
+    this.children.push(child);
+    if (child) { child.parentNode = this; }
+    return child;
+  }
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) { this.children.splice(idx, 1); child.parentNode = null; }
+    return child;
+  }
+  setAttribute(name, value) { this.attrs[String(name)] = String(value); }
+  getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; }
+  removeAttribute(name) { delete this.attrs[name]; }
+  addEventListener(type, fn) {
+    if (!this.listeners[type]) { this.listeners[type] = []; }
+    this.listeners[type].push(fn);
+  }
+  dispatch(type, ev) {
+    const list = this.listeners[type] || [];
+    const event = ev || { type: type, target: this, defaultPrevented: false, preventDefault: function () { this.defaultPrevented = true; } };
+    for (let i = 0; i < list.length; i++) { list[i](event); }
+    return event;
+  }
+  click() {
+    this.clicked++;
+    if (this._anchorSink) { this._anchorSink(this); }
+    this.dispatch('click', { type: 'click', target: this, currentTarget: this, defaultPrevented: false, preventDefault: function () { this.defaultPrevented = true; } });
+  }
+  focus() {}
+  blur() {}
+  select() {}
+}
+
+function fire(node, type) {
+  const ev = { type: type, target: node, currentTarget: node, defaultPrevented: false, preventDefault: function () { this.defaultPrevented = true; } };
+  node.dispatch(type, ev);
+  return ev;
+}
+
+function waitRounds(rounds) {
+  let chain = Promise.resolve();
+  for (let i = 0; i < (rounds || 14); i++) {
+    chain = chain.then(function () { return new Promise(function (resolve) { setImmediate(resolve); }); });
+  }
+  return chain;
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise(function (res, rej) { resolve = res; reject = rej; });
+  return { promise: promise, resolve: resolve, reject: reject };
+}
+
+function copy(value) { return JSON.parse(JSON.stringify(value)); }
+
+function makeService(opts) {
+  opts = opts || {};
+  const svc = {
+    locked: !!opts.lockedInitially,
+    password: opts.password === undefined ? 'open-sesame' : opts.password,
+    config: {
+      base_url: 'https://api.example.test/v1',
+      model: 'model-a',
+      api_key_set: true,
+      protocol: 'anthropic',
+      reasoning_effort: 'high',
+      system_prompt: 'Be terse.'
+    },
+    sessions: [{ id: 'sess-1', title: 'First session', created_at: '2026-01-02T03:04:05Z', updated_at: '2026-01-03T04:05:06Z' }],
+    entries: [
+      { seq: 1, type: 'user/message', time: '2026-01-02T03:04:05Z', data: { text: 'Hello' } },
+      { seq: 2, type: 'assistant/message', time: '2026-01-02T03:04:06Z', data: { content: 'Hi there' } }
+    ],
+    calls: [],
+    routes: {}
+  };
+  if (opts.config) { Object.assign(svc.config, opts.config); }
+  if (opts.sessions) { svc.sessions = opts.sessions; }
+  if (opts.entries) { svc.entries = opts.entries; }
+  function lockedErr() { return { status: 423, body: { error: { code: 'HOST_LOCKED', message: 'host is locked' } } }; }
+  function configBody() {
+    const cfg = copy(svc.config);
+    cfg.password_set = svc.password !== '';
+    return cfg;
+  }
+  svc.routes = {
+    'GET /api/ui/status': function () {
+      return { status: 200, body: { status: 'ok', pid: 4242, started_at: '2026-01-02T03:04:05Z', version: '0.1.0-test', protocol: '1.0', schema_version: svc.locked ? 0 : 2, web_version: '0.1.0', locked: svc.locked } };
+    },
+    'GET /api/ui/config': function () { return svc.locked ? lockedErr() : { status: 200, body: configBody() }; },
+    'PUT /api/ui/config': function (call) {
+      if (svc.locked) { return lockedErr(); }
+      const b = call.body || {};
+      svc.config.base_url = b.base_url;
+      svc.config.model = b.model;
+      if (typeof b.protocol === 'string' && b.protocol !== '') { svc.config.protocol = b.protocol; }
+      if (b.reasoning_effort !== undefined && b.reasoning_effort !== null) { svc.config.reasoning_effort = b.reasoning_effort; }
+      if (b.system_prompt !== undefined && b.system_prompt !== null) { svc.config.system_prompt = b.system_prompt; }
+      if (b.api_key) { svc.config.api_key_set = true; }
+      return { status: 200, body: configBody() };
+    },
+    'GET /api/ui/sessions': function () { return svc.locked ? lockedErr() : { status: 200, body: { sessions: copy(svc.sessions) } }; },
+    'POST /api/ui/sessions': function (call) {
+      if (svc.locked) { return lockedErr(); }
+      const s = { id: 'sess-new', title: (call.body && call.body.title) || 'New chat', created_at: '2026-01-04T00:00:00Z', updated_at: '2026-01-04T00:00:00Z' };
+      svc.sessions.unshift(s);
+      return { status: 201, body: { session: s } };
+    },
+    'GET /api/ui/sessions/sess-1/messages': function () { return svc.locked ? lockedErr() : { status: 200, body: { session: copy(svc.sessions[0] || {}), messages: [], entries: copy(svc.entries) } }; },
+    'POST /api/ui/sessions/sess-1/messages': function () { return svc.locked ? lockedErr() : { status: 200, body: { content: 'Done', steps: 1, tool_calls: 0, usage: {}, messages: [], entries: copy(svc.entries) } }; },
+    'POST /api/ui/sessions/sess-1/steer': function () { return svc.locked ? lockedErr() : { status: 202, body: { accepted: true } }; },
+    'GET /api/ui/sessions/sess-1/export': function () { return svc.locked ? lockedErr() : { status: 200, body: { format: 'mote-session-log', version: 1, exported_at: '2026-01-06T07:08:09Z', session: copy(svc.sessions[0] || {}), entries: copy(svc.entries) } }; },
+    'PUT /api/ui/security/password': function (call) {
+      if (svc.locked) { return lockedErr(); }
+      const b = call.body || {};
+      if (svc.password !== '' && b.current_password !== svc.password) {
+        return { status: 401, body: { error: { code: 'UNAUTHORIZED', message: 'current password is incorrect' } } };
+      }
+      svc.password = b.new_password || '';
+      return { status: 200, body: { password_set: svc.password !== '' } };
+    },
+    'POST /api/ui/lock': function () {
+      if (svc.locked) { return lockedErr(); }
+      if (svc.password === '') { return { status: 400, body: { error: { code: 'BAD_REQUEST', message: 'a password must be set before locking' } } }; }
+      svc.locked = true;
+      return { status: 200, body: { locked: true } };
+    },
+    'POST /api/ui/unlock': function (call) {
+      const pwd = call.body ? call.body.password : '';
+      if (svc.password !== '' && pwd === svc.password) {
+        svc.locked = false;
+        return { status: 200, body: { locked: false } };
+      }
+      return { status: 401, body: { error: { code: 'UNAUTHORIZED', message: 'incorrect password' } } };
+    }
+  };
+  if (opts.routes) { Object.assign(svc.routes, opts.routes); }
+  return svc;
+}
+
+
+class FakeBlob {
+  constructor(parts, options) {
+    this.parts = Array.from(parts || []);
+    this.type = options && options.type ? options.type : '';
+    this.text = this.parts.join('');
+  }
+}
+
+function createEnv(svc, options) {
+  options = options || {};
+  const storage = Object.assign({}, options.storage || {});
+  const events = { blobs: [], anchors: [], revoked: [], objectURLs: [] };
+  const logs = [];
+  const docListeners = Object.create(null);
+  const nodes = Object.create(null);
+  const sandboxLog = function () { logs.push(Array.from(arguments)); };
+
+  const localStorage = {
+    getItem: function (key) { return Object.prototype.hasOwnProperty.call(storage, key) ? storage[key] : null; },
+    setItem: function (key, value) { storage[String(key)] = String(value); },
+    removeItem: function (key) { delete storage[key]; }
+  };
+
+  let urlSeq = 0;
+  const fakeURL = {
+    createObjectURL: function (blob) {
+      urlSeq++;
+      const url = 'blob:mote-test-' + urlSeq;
+      events.objectURLs.push(url);
+      events.blobs.push(blob);
+      return url;
+    },
+    revokeObjectURL: function (url) { events.revoked.push(url); }
+  };
+
+  function createNode(tag) {
+    const node = new FakeNode(tag);
+    if (String(tag).toLowerCase() === 'a') {
+      node._anchorSink = function (a) {
+        events.anchors.push({ href: a.href, download: a.download, clicked: a.clicked });
+      };
+    }
+    return node;
+  }
+
+  const tagRe = /<[^>]*\bid="([^"]+)"[^>]*>/g;
+  let tm;
+  while ((tm = tagRe.exec(pageHtml)) !== null) {
+    const id = tm[1];
+    if (nodes[id]) { continue; }
+    const tagMatch = /^<([a-zA-Z0-9]+)/.exec(tm[0]);
+    const node = new FakeNode(tagMatch ? tagMatch[1] : 'div');
+    node.id = id;
+    if (/\shidden(?=[\s>])/.test(tm[0])) { node.hidden = true; }
+    if (/\sdisabled(?=[\s>])/.test(tm[0])) { node.disabled = true; }
+    if (/\srequired(?=[\s>])/.test(tm[0])) { node.required = true; }
+    nodes[id] = node;
+  }
+
+  const docEl = new FakeNode('html');
+  docEl.lang = 'zh-CN';
+  const location = { search: '?lang=en', pathname: '/', hash: '' };
+  const document = {
+    readyState: 'complete',
+    documentElement: docEl,
+    activeElement: null,
+    body: new FakeNode('body'),
+    getElementById: function (id) { return nodes[id] || null; },
+    createElement: createNode,
+    createTextNode: function (text) { const n = new FakeNode('#text'); n._text = String(text); return n; },
+    createDocumentFragment: function () { return new FakeNode('#fragment'); },
+    addEventListener: function (type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+    querySelectorAll: function () { return []; },
+    querySelector: function () { return null; }
+  };
+
+  function fetchMock(path, opts) {
+    opts = opts || {};
+    const method = opts.method || 'GET';
+    let parsedBody = null;
+    if (opts.body !== undefined && opts.body !== null) {
+      try { parsedBody = JSON.parse(opts.body); } catch (err) { parsedBody = opts.body; }
+    }
+    const call = { method: method, path: path, headers: opts.headers || {}, body: parsedBody };
+    svc.calls.push(call);
+    const key = method + ' ' + path;
+    const route = svc.routes[key];
+    if (!route) { return Promise.reject(new Error('unexpected fetch ' + key)); }
+    return Promise.resolve(route(call)).then(function (res) {
+      if (!res || typeof res.status !== 'number') { throw new Error('bad mocked response for ' + key); }
+      const text = res.body === undefined ? '' : JSON.stringify(res.body);
+      return { ok: res.status >= 200 && res.status < 300, status: res.status, text: function () { return Promise.resolve(text); } };
+    });
+  }
+
+  const sandbox = {
+    document: document,
+    navigator: { languages: ['en-US', 'en'], language: 'en-US' },
+    location: location,
+    history: {
+      replaceState: function (state, title, url) {
+        const q = String(url).indexOf('?');
+        location.search = q >= 0 ? String(url).slice(q) : '';
+      }
+    },
+    localStorage: localStorage,
+    Blob: FakeBlob,
+    URL: fakeURL,
+    fetch: fetchMock,
+    console: { log: sandboxLog, warn: sandboxLog, error: sandboxLog },
+    Intl: Intl,
+    Date: Date,
+    Promise: Promise
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(i18nSource, sandbox, { filename: 'i18n.js' });
+
+  const exportNames = [
+    'state', 't', 'renderMessages', 'renderEntries', 'normalizeEntries', 'setupLanguage',
+    'handleLocaleChange', 'setupTheme', 'applyTheme', 'readThemePreference', 'openConfig',
+    'closeConfig', 'saveConfig', 'handleSend', 'handleSteer', 'exportCurrentSession',
+    'safeExportFileName', 'updateExportButton', 'handlePasswordSave', 'handlePasswordRemove',
+    'lockHostNow', 'showLockScreen', 'handleUnlock', 'refreshStatus', 'loadConfig',
+    'loadSessions', 'selectSession', 'computeSessionStats', 'renderStats'
+  ];
+  let source = appSource;
+  const closing = source.lastIndexOf('})();');
+  if (closing < 0) { throw new Error('app.js must close its IIFE'); }
+  const exportLines = ['globalThis.__mote = {', '  getEls: function () { return els; },'];
+  for (const name of exportNames) { exportLines.push('  ' + name + ': ' + name + ','); }
+  exportLines.push('};');
+  source = source.slice(0, closing) + '\n' + exportLines.join('\n') + '\n' + source.slice(closing);
+  vm.runInContext(source, sandbox, { filename: 'app.js' });
+  const mote = sandbox.__mote;
+  if (!mote) { throw new Error('app export bridge missing'); }
+  return {
+    sandbox: sandbox,
+    doc: document,
+    docEl: docEl,
+    nodes: nodes,
+    eles: mote.getEls(),
+    get els() { return mote.getEls(); },
+    mote: mote,
+    calls: svc.calls,
+    storage: storage,
+    events: events,
+    logs: logs,
+    svc: svc,
+    i18n: sandbox.MoteI18n
+  };
+}
+
+function callBody(call) { return call.body || {}; }
+
+function lastCall(env, method, path) {
+  for (let i = env.calls.length - 1; i >= 0; i--) {
+    if (env.calls[i].method === method && env.calls[i].path === path) { return env.calls[i]; }
+  }
+  return null;
+}
+
+function countCalls(env, method, path) {
+  let n = 0;
+  for (let i = 0; i < env.calls.length; i++) {
+    if (env.calls[i].method === method && env.calls[i].path === path) { n++; }
+  }
+  return n;
+}
+
+function hasClass(node, name) { return node && node.classList && node.classList.contains(name); }
+
+
+async function testStartupSettingsAndTheme() {
+  const env = createEnv(makeService());
+  await waitRounds();
+  const els = env.els;
+  const t = env.mote.t;
+  assert.equal(env.calls[0].method, 'GET');
+  assert.equal(env.calls[0].path, '/api/ui/status');
+  assert.equal(env.mote.state.locked, false);
+  assert.equal(env.mote.state.currentId, 'sess-1');
+  assert.equal(env.mote.state.sessions.length, 1);
+  assert.equal(env.mote.state.entries.length, 2);
+  assert.equal(els.lockScreen.hidden, true);
+  assert.equal(els.appShell.hidden, false);
+  assert.equal(els.exportLog.disabled, false);
+  assert.equal(env.docEl.getAttribute('data-theme'), 'system');
+  assert.equal(els.configTheme.value, 'system');
+  assert.equal(els.configSummary.textContent.indexOf('model-a') !== -1, true);
+
+  fire(els.configOpen, 'click');
+  await waitRounds();
+  assert.equal(els.configPanel.hidden, false);
+  assert.equal(els.configProtocol.value, 'anthropic');
+  assert.equal(els.configBaseUrl.value, 'https://api.example.test/v1');
+  assert.equal(els.configModel.value, 'model-a');
+  assert.equal(els.configReasoning.value, 'high');
+  assert.equal(els.configSystemPrompt.value, 'Be terse.');
+  assert.equal(els.configApiKey.value, '');
+  assert.equal(els.configCurrentPassword.value, '');
+  assert.equal(els.configNewPassword.value, '');
+  assert.equal(els.passwordStatus.textContent, t('security.status_set'));
+  assert.equal(els.lockHost.disabled, false);
+  assert.equal(els.configCurrentPassword.required, true);
+  assert.equal(els.configCurrentPassword.disabled, false);
+  assert.equal(els.passwordRemove.disabled, false);
+  assert.equal(els.lockHint.textContent, t('security.lock_hint_set'));
+
+  els.configProtocol.value = 'gemini';
+  els.configBaseUrl.value = '  https://gemini.example.test/v1  ';
+  els.configModel.value = '  gemini-pro  ';
+  els.configReasoning.value = 'low';
+  els.configSystemPrompt.value = 'Stay brief.\nNo fluff.';
+  els.configApiKey.value = 'sk-new-ui-secret-123';
+  fire(els.configForm, 'submit');
+  await waitRounds();
+  let put = lastCall(env, 'PUT', '/api/ui/config');
+  assert.ok(put);
+  assert.equal(put.body.base_url, 'https://gemini.example.test/v1');
+  assert.equal(put.body.model, 'gemini-pro');
+  assert.equal(put.body.protocol, 'gemini');
+  assert.equal(put.body.reasoning_effort, 'low');
+  assert.equal(put.body.system_prompt, 'Stay brief.\nNo fluff.');
+  assert.equal(put.body.api_key, 'sk-new-ui-secret-123');
+  assert.equal(els.configApiKey.value, '');
+  assert.equal(env.mote.state.config.protocol, 'gemini');
+  assert.equal(els.configMessage.hidden, false);
+  assert.equal(els.configMessage.textContent, t('config.saved'));
+  assert.equal(hasClass(els.configMessage, 'ok'), true);
+
+  els.configProtocol.value = 'openai';
+  els.configReasoning.value = '';
+  els.configSystemPrompt.value = '';
+  els.configApiKey.value = '';
+  const beforeClear = countCalls(env, 'PUT', '/api/ui/config');
+  fire(els.configForm, 'submit');
+  await waitRounds();
+  assert.equal(countCalls(env, 'PUT', '/api/ui/config'), beforeClear + 1);
+  put = lastCall(env, 'PUT', '/api/ui/config');
+  assert.equal(put.body.protocol, 'openai');
+  assert.equal(put.body.reasoning_effort, '');
+  assert.equal(put.body.system_prompt, '');
+  assert.equal(Object.prototype.hasOwnProperty.call(put.body, 'api_key'), false);
+
+  els.configTheme.value = 'dark';
+  fire(els.configTheme, 'change');
+  assert.equal(env.docEl.getAttribute('data-theme'), 'dark');
+  assert.equal(env.storage['mote.theme'], 'dark');
+  assert.equal(env.mote.state.theme, 'dark');
+  els.configTheme.value = 'light';
+  fire(els.configTheme, 'change');
+  assert.equal(env.docEl.getAttribute('data-theme'), 'light');
+  assert.equal(env.storage['mote.theme'], 'light');
+
+  const env2 = createEnv(makeService(), { storage: env.storage });
+  await waitRounds();
+  assert.equal(env2.docEl.getAttribute('data-theme'), 'light');
+  assert.equal(env2.els.configTheme.value, 'light');
+  assert.equal(env2.storage['mote.theme'], 'light');
+  console.log('testStartupSettingsAndTheme ok');
+}
+
+
+async function testPasswordLockUnlock() {
+  const svc = makeService({ password: '' });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  const t = env.mote.t;
+  assert.equal(env.mote.state.config.password_set, false);
+
+  fire(els.configOpen, 'click');
+  await waitRounds();
+  assert.equal(els.passwordStatus.textContent, t('security.status_unset'));
+  assert.equal(els.lockHost.disabled, true);
+  assert.equal(els.lockHint.textContent, t('security.lock_hint_unset'));
+  assert.equal(els.passwordRemove.disabled, true);
+  assert.equal(els.configCurrentPassword.required, false);
+  assert.equal(els.configCurrentPassword.disabled, true);
+
+  fire(els.passwordSave, 'click');
+  await waitRounds(4);
+  assert.equal(els.securityMessage.hidden, false);
+  assert.equal(els.securityMessage.textContent, t('security.new_required'));
+  assert.equal(countCalls(env, 'PUT', '/api/ui/security/password'), 0);
+
+  els.configCurrentPassword.value = '';
+  els.configNewPassword.value = 'alpha-secret-1';
+  fire(els.passwordSave, 'click');
+  await waitRounds();
+  let put = lastCall(env, 'PUT', '/api/ui/security/password');
+  assert.ok(put);
+  assert.equal(put.body.current_password, '');
+  assert.equal(put.body.new_password, 'alpha-secret-1');
+  assert.equal(svc.password, 'alpha-secret-1');
+  assert.equal(els.configCurrentPassword.value, '');
+  assert.equal(els.configNewPassword.value, '');
+  assert.equal(env.mote.state.config.password_set, true);
+  assert.equal(els.passwordStatus.textContent, t('security.status_set'));
+  assert.equal(els.lockHost.disabled, false);
+  assert.equal(els.passwordRemove.disabled, false);
+  assert.equal(els.configCurrentPassword.required, true);
+  assert.equal(els.configCurrentPassword.disabled, false);
+  assert.equal(els.securityMessage.hidden, false);
+  assert.equal(els.securityMessage.textContent, t('security.saved'));
+  assert.equal(hasClass(els.securityMessage, 'ok'), true);
+
+  // A wrong current password is a localized failure and keeps the typed values.
+  els.configCurrentPassword.value = 'wrong-current';
+  els.configNewPassword.value = 'beta-secret-2';
+  fire(els.passwordSave, 'click');
+  await waitRounds();
+  assert.equal(els.securityMessage.hidden, false);
+  assert.equal(els.securityMessage.textContent, t('security.wrong_current'));
+  assert.equal(svc.password, 'alpha-secret-1');
+  assert.equal(els.configCurrentPassword.value, 'wrong-current');
+  assert.equal(els.configNewPassword.value, 'beta-secret-2');
+
+  els.configCurrentPassword.value = 'alpha-secret-1';
+  els.configNewPassword.value = 'beta-secret-2';
+  fire(els.passwordSave, 'click');
+  await waitRounds();
+  assert.equal(svc.password, 'beta-secret-2');
+  assert.equal(els.configCurrentPassword.value, '');
+  assert.equal(els.configNewPassword.value, '');
+  assert.equal(els.securityMessage.textContent, t('security.saved'));
+
+  els.configCurrentPassword.value = 'beta-secret-2';
+  els.configNewPassword.value = '';
+  const securityPutsBefore = countCalls(env, 'PUT', '/api/ui/security/password');
+  fire(els.passwordSave, 'click');
+  await waitRounds(4);
+  assert.equal(els.securityMessage.textContent, t('security.new_required'));
+  assert.equal(countCalls(env, 'PUT', '/api/ui/security/password'), securityPutsBefore);
+
+  // Explicit remove action sends an empty new_password with the current one.
+  fire(els.passwordRemove, 'click');
+  await waitRounds();
+  put = lastCall(env, 'PUT', '/api/ui/security/password');
+  assert.equal(put.body.current_password, 'beta-secret-2');
+  assert.equal(put.body.new_password, '');
+  assert.equal(svc.password, '');
+  assert.equal(env.mote.state.config.password_set, false);
+  assert.equal(els.configCurrentPassword.value, '');
+  assert.equal(els.configNewPassword.value, '');
+  assert.equal(els.passwordStatus.textContent, t('security.status_unset'));
+  assert.equal(els.lockHost.disabled, true);
+  assert.equal(els.passwordRemove.disabled, true);
+  assert.equal(els.configCurrentPassword.required, false);
+  assert.equal(els.securityMessage.textContent, t('security.removed'));
+
+  // Set a password again through the UI, then lock via the enabled button.
+  els.configCurrentPassword.value = '';
+  els.configNewPassword.value = 'lock-secret-3';
+  fire(els.passwordSave, 'click');
+  await waitRounds();
+  assert.equal(svc.password, 'lock-secret-3');
+  assert.equal(els.lockHost.disabled, false);
+  const configCallsBeforeLock = countCalls(env, 'GET', '/api/ui/config');
+  const sessionCallsBeforeLock = countCalls(env, 'GET', '/api/ui/sessions');
+  fire(els.lockHost, 'click');
+  await waitRounds();
+  assert.equal(svc.locked, true);
+  assert.equal(env.mote.state.locked, true);
+  assert.equal(env.mote.state.sessions.length, 0);
+  assert.equal(env.mote.state.currentId, null);
+  assert.equal(env.mote.state.entries.length, 0);
+  assert.equal(env.mote.state.pendingSteers.length, 0);
+  assert.equal(env.mote.state.config, null);
+  assert.equal(els.lockScreen.hidden, false);
+  assert.equal(els.appShell.hidden, true);
+  assert.equal(els.configPanel.hidden, true);
+  assert.equal(els.messages.children.length, 0);
+  assert.equal(els.messages.textContent, '');
+  assert.equal(els.sessionList.children.length, 0);
+  assert.equal(els.statsBar.hidden, true);
+  assert.equal(els.exportLog.disabled, true);
+  assert.equal(els.configApiKey.value, '');
+  assert.equal(els.configCurrentPassword.value, '');
+  assert.equal(els.configNewPassword.value, '');
+  assert.equal(els.unlockPassword.value, '');
+  assert.equal(countCalls(env, 'GET', '/api/ui/config'), configCallsBeforeLock);
+  assert.equal(countCalls(env, 'GET', '/api/ui/sessions'), sessionCallsBeforeLock);
+
+  // Wrong unlock password: localized error, lock screen stays, password input cleared.
+  els.unlockPassword.value = 'not-the-password';
+  fire(els.unlockForm, 'submit');
+  await waitRounds();
+  assert.equal(env.mote.state.locked, true);
+  assert.equal(els.lockScreen.hidden, false);
+  assert.equal(els.appShell.hidden, true);
+  assert.equal(els.unlockError.hidden, false);
+  assert.equal(els.unlockError.textContent, t('lock.wrong_password'));
+  assert.equal(els.unlockPassword.value, '');
+  assert.equal(els.unlockBtn.disabled, false);
+  assert.equal(countCalls(env, 'GET', '/api/ui/config'), configCallsBeforeLock);
+  assert.equal(countCalls(env, 'GET', '/api/ui/sessions'), sessionCallsBeforeLock);
+
+  // Correct password: hide the lock screen and reload status/config/sessions.
+  const callsBeforeUnlock = env.calls.length;
+  els.unlockPassword.value = 'lock-secret-3';
+  fire(els.unlockForm, 'submit');
+  await waitRounds(20);
+  assert.equal(svc.locked, false);
+  assert.equal(env.mote.state.locked, false);
+  assert.equal(els.lockScreen.hidden, true);
+  assert.equal(els.appShell.hidden, false);
+  assert.equal(els.unlockPassword.value, '');
+  assert.equal(els.unlockError.hidden, true);
+  assert.equal(env.mote.state.currentId, 'sess-1');
+  assert.equal(env.mote.state.sessions.length, 1);
+  assert.equal(env.mote.state.entries.length, 2);
+  assert.equal(env.mote.state.config.password_set, true);
+  assert.equal(els.exportLog.disabled, false);
+  const reloadPaths = env.calls.slice(callsBeforeUnlock).map(function (c) { return c.method + ' ' + c.path; });
+  assert.ok(reloadPaths.indexOf('GET /api/ui/status') !== -1);
+  assert.ok(reloadPaths.indexOf('GET /api/ui/config') !== -1);
+  assert.ok(reloadPaths.indexOf('GET /api/ui/sessions') !== -1);
+  assert.ok(reloadPaths.indexOf('GET /api/ui/sessions/sess-1/messages') !== -1);
+
+  for (const secret of ['alpha-secret-1', 'beta-secret-2', 'lock-secret-3', 'not-the-password']) {
+    assert.equal(JSON.stringify(env.storage).indexOf(secret), -1, 'password must not enter localStorage');
+    assert.equal(JSON.stringify(env.logs).indexOf(secret), -1, 'password must not be logged');
+  }
+  console.log('testPasswordLockUnlock ok');
+}
+
+
+async function testLockedStartup() {
+  const svc = makeService({ lockedInitially: true });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  assert.equal(env.calls.length, 1);
+  assert.equal(env.calls[0].method, 'GET');
+  assert.equal(env.calls[0].path, '/api/ui/status');
+  assert.equal(env.mote.state.locked, true);
+  assert.equal(els.lockScreen.hidden, false);
+  assert.equal(els.appShell.hidden, true);
+  assert.equal(env.mote.state.sessions.length, 0);
+  assert.equal(env.mote.state.currentId, null);
+  assert.equal(env.mote.state.entries.length, 0);
+  assert.equal(els.exportLog.disabled, true);
+  assert.equal(els.hostSchema.textContent, '0');
+  assert.equal(env.mote.state.hostConnected, true);
+
+  els.unlockPassword.value = 'open-sesame';
+  fire(els.unlockForm, 'submit');
+  await waitRounds(20);
+  assert.equal(svc.locked, false);
+  assert.equal(env.mote.state.locked, false);
+  assert.equal(els.lockScreen.hidden, true);
+  assert.equal(els.appShell.hidden, false);
+  assert.equal(env.mote.state.currentId, 'sess-1');
+  assert.equal(env.mote.state.sessions.length, 1);
+  assert.equal(env.mote.state.entries.length, 2);
+  assert.equal(els.hostSchema.textContent, '2');
+  assert.equal(els.exportLog.disabled, false);
+  console.log('testLockedStartup ok');
+}
+
+async function testSteeringOptimisticBubble() {
+  const mainDeferred = deferred();
+  const svc = makeService({
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages': function () { return mainDeferred.promise; },
+      'POST /api/ui/sessions/sess-1/steer': function (call) {
+        if (call.body && call.body.text === 'too late') {
+          return { status: 409, body: { error: { code: 'CONFLICT', message: 'no active turn' } } };
+        }
+        return { status: 202, body: { accepted: true } };
+      }
+    }
+  });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  const t = env.mote.t;
+  assert.equal(env.mote.state.currentId, 'sess-1');
+  assert.equal(els.messages.children.length, 2);
+
+  els.input.value = 'hello';
+  fire(els.composer, 'submit');
+  await waitRounds(4);
+  assert.equal(env.mote.state.sending, true);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/messages'), 1);
+  assert.equal(els.sendBtn.disabled, false);
+  assert.equal(els.input.disabled, false);
+  assert.equal(els.sendBtn.textContent, t('send.steer'));
+  assert.equal(els.sendingIndicator.hidden, false);
+  assert.equal(els.sendingSteerHint.hidden, false);
+  assert.equal(els.input.value, '');
+
+  // An empty interjection is ignored and does not call the steer endpoint.
+  els.input.value = '   ';
+  fire(els.composer, 'submit');
+  await waitRounds(3);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/steer'), 0);
+  assert.equal(env.mote.state.pendingSteers.length, 0);
+
+  els.input.value = 'steer one';
+  fire(els.composer, 'submit');
+  await waitRounds();
+  const steerCall = lastCall(env, 'POST', '/api/ui/sessions/sess-1/steer');
+  assert.ok(steerCall);
+  assert.equal(steerCall.body.text, 'steer one');
+  assert.equal(env.mote.state.pendingSteers.length, 1);
+  assert.equal(env.mote.state.pendingSteers[0], 'steer one');
+  assert.equal(els.input.value, '');
+  let lastMessage = els.messages.children[els.messages.children.length - 1];
+  assert.equal(lastMessage.getAttribute('data-pending-steer'), 'true');
+  assert.equal(lastMessage.getAttribute('data-log-seq'), null);
+  assert.equal(hasClass(lastMessage, 'pending-steer'), true);
+  assert.ok(lastMessage.textContent.indexOf('steer one') !== -1);
+  assert.equal(els.messages.children.length, 3);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/messages'), 1);
+
+  // CONFLICT keeps the entered text and shows the localized conflict message.
+  els.input.value = 'too late';
+  fire(els.composer, 'submit');
+  await waitRounds();
+  assert.equal(els.input.value, 'too late');
+  assert.equal(els.chatError.hidden, false);
+  assert.equal(els.chatError.textContent, t('steer.conflict'));
+  assert.equal(env.mote.state.pendingSteers.length, 1);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/messages'), 1);
+
+  els.input.value = 'steer two';
+  fire(els.composer, 'submit');
+  await waitRounds();
+  assert.equal(env.mote.state.pendingSteers.length, 2);
+  assert.equal(els.input.value, '');
+  let pending = Array.from(els.messages.children).filter(function (n) { return n.getAttribute && n.getAttribute('data-pending-steer') === 'true'; });
+  assert.equal(pending.length, 2);
+  assert.ok(pending[1].textContent.indexOf('steer two') !== -1);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/messages'), 1);
+
+  const finalEntries = [
+    { seq: 1, type: 'user/message', time: '2026-01-02T03:04:05Z', data: { text: 'hello' } },
+    { seq: 2, type: 'assistant/message', time: '2026-01-02T03:04:06Z', data: { content: 'working' } },
+    { seq: 3, type: 'user/message', time: '2026-01-02T03:04:07Z', data: { text: 'steer one' } },
+    { seq: 4, type: 'user/message', time: '2026-01-02T03:04:08Z', data: { text: 'steer two' } },
+    { seq: 5, type: 'assistant/message', time: '2026-01-02T03:04:09Z', data: { content: 'done' } }
+  ];
+  svc.entries = finalEntries;
+  mainDeferred.resolve({ status: 200, body: { content: 'done', steps: 1, tool_calls: 0, usage: {}, messages: [], entries: finalEntries } });
+  await waitRounds(20);
+  assert.equal(env.mote.state.sending, false);
+  assert.equal(env.mote.state.pendingSteers.length, 0);
+  assert.equal(env.mote.state.entries.length, 5);
+  assert.equal(els.sendBtn.textContent, t('send'));
+  assert.equal(els.sendBtn.disabled, false);
+  assert.equal(els.input.disabled, false);
+  assert.equal(els.sendingIndicator.hidden, true);
+  assert.equal(els.sendingSteerHint.hidden, true);
+  pending = Array.from(els.messages.children).filter(function (n) { return n.getAttribute && n.getAttribute('data-pending-steer') === 'true'; });
+  assert.equal(pending.length, 0);
+  assert.equal(els.messages.children.length, 5);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/messages'), 1);
+  console.log('testSteeringOptimisticBubble ok');
+}
+
+async function testExportDownload() {
+  const exportDeferred = deferred();
+  const svc = makeService({
+    routes: {
+      'GET /api/ui/sessions/sess-1/export': function () { return exportDeferred.promise; }
+    }
+  });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  const t = env.mote.t;
+  assert.equal(els.exportLog.disabled, false);
+  fire(els.exportLog, 'click');
+  await waitRounds(3);
+  assert.equal(countCalls(env, 'GET', '/api/ui/sessions/sess-1/export'), 1);
+  assert.equal(els.exportLog.disabled, true);
+
+  const exportDoc = {
+    format: 'mote-session-log', version: 1, exported_at: '2026-01-06T07:08:09Z',
+    session: { id: 'sess-1', title: 'First session' },
+    entries: [{ seq: 1, type: 'user/message', data: { text: 'Hello' } }]
+  };
+  exportDeferred.resolve({ status: 200, body: exportDoc });
+  await waitRounds();
+  assert.equal(els.exportLog.disabled, false);
+  assert.equal(env.events.blobs.length, 1);
+  assert.equal(env.events.blobs[0].type, 'application/json');
+  assert.deepEqual(JSON.parse(env.events.blobs[0].text), exportDoc);
+  assert.equal(env.events.anchors.length, 1);
+  assert.equal(env.events.anchors[0].download, 'mote-session-sess-1.json');
+  assert.equal(env.events.anchors[0].href, env.events.objectURLs[0]);
+  assert.equal(env.events.anchors[0].clicked, 1);
+  assert.deepEqual(env.events.revoked, [env.events.objectURLs[0]]);
+  assert.equal(env.doc.body.children.length, 0);
+  assert.equal(els.chatError.hidden, false);
+  assert.equal(hasClass(els.chatError, 'ok'), true);
+  assert.equal(els.chatError.textContent, t('export.ready', { filename: 'mote-session-sess-1.json' }));
+  assert.equal(env.mote.safeExportFileName('a/b c'), 'mote-session-a_b_c.json');
+  assert.equal(env.mote.safeExportFileName('../x').indexOf('/'), -1);
+
+  svc.routes['GET /api/ui/sessions/sess-1/export'] = function () {
+    return { status: 500, body: { error: { code: 'INTERNAL', message: 'boom' } } };
+  };
+  fire(els.exportLog, 'click');
+  await waitRounds();
+  assert.equal(env.events.anchors.length, 1);
+  assert.equal(env.events.blobs.length, 1);
+  assert.equal(els.exportLog.disabled, false);
+  assert.equal(els.chatError.hidden, false);
+  assert.equal(hasClass(els.chatError, 'ok'), false);
+  const expected = t('export.failed', { message: t('error.code_message', { code: 'INTERNAL', message: 'boom' }) });
+  assert.equal(els.chatError.textContent, expected);
+  console.log('testExportDownload ok');
+}
+
+(async function () {
+  try {
+    await testStartupSettingsAndTheme();
+    await testPasswordLockUnlock();
+    await testLockedStartup();
+    await testSteeringOptimisticBubble();
+    await testExportDownload();
+    console.log(JSON.stringify({ ok: true, scenarios: 5 }));
+    process.exit(0);
+  } catch (err) {
+    console.error(err && err.stack ? err.stack : err);
+    process.exit(1);
+  }
+})();
+`

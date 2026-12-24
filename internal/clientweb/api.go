@@ -27,6 +27,11 @@ import (
 //	POST /api/ui/sessions                     -> {"session":store.Session} (201)
 //	GET  /api/ui/sessions/{id}/messages       -> wire.MessageListResponse
 //	POST /api/ui/sessions/{id}/messages       -> wire.SendMessageResponse
+//	POST /api/ui/sessions/{id}/steer          -> wire.SteerResponse (202)
+//	GET  /api/ui/sessions/{id}/export         -> wire.SessionExport
+//	PUT  /api/ui/security/password           -> wire.PasswordResponse
+//	POST /api/ui/lock                         -> wire.LockResponse
+//	POST /api/ui/unlock                       -> wire.UnlockResponse
 //
 // Every write (POST/PUT) must carry the custom header X-Mote-Web: 1. When the
 // browser sends Origin or Sec-Fetch-Site they must also describe a same-origin
@@ -46,6 +51,7 @@ type statusAPIResponse struct {
 	Protocol      string `json:"protocol"`
 	SchemaVersion int    `json:"schema_version"`
 	WebVersion    string `json:"web_version"`
+	Locked        bool   `json:"locked"`
 }
 
 type sessionsAPIResponse struct {
@@ -61,9 +67,12 @@ type createSessionAPIRequest struct {
 }
 
 type updateConfigAPIRequest struct {
-	BaseURL string `json:"base_url"`
-	Model   string `json:"model"`
-	APIKey  string `json:"api_key"`
+	BaseURL         string  `json:"base_url"`
+	Model           string  `json:"model"`
+	APIKey          string  `json:"api_key"`
+	Protocol        string  `json:"protocol"`
+	ReasoningEffort *string `json:"reasoning_effort"`
+	SystemPrompt    *string `json:"system_prompt"`
 }
 
 type sendMessageAPIRequest struct {
@@ -103,41 +112,88 @@ func (h *webHandler) serveAPI(w http.ResponseWriter, r *http.Request) {
 		default:
 			methodNotAllowedAPI(w, "GET, POST")
 		}
+	case rest == "security/password":
+		if r.Method != http.MethodPut {
+			methodNotAllowedAPI(w, "PUT")
+			return
+		}
+		if !h.requireSameOriginWrite(w, r) {
+			return
+		}
+		h.handleUpdatePassword(w, r)
+	case rest == "lock":
+		if r.Method != http.MethodPost {
+			methodNotAllowedAPI(w, "POST")
+			return
+		}
+		if !h.requireSameOriginWrite(w, r) {
+			return
+		}
+		h.handleLock(w, r)
+	case rest == "unlock":
+		if r.Method != http.MethodPost {
+			methodNotAllowedAPI(w, "POST")
+			return
+		}
+		if !h.requireSameOriginWrite(w, r) {
+			return
+		}
+		h.handleUnlock(w, r)
 	default:
-		if id, ok := sessionMessagesID(rest); ok {
-			switch r.Method {
-			case http.MethodGet:
-				h.handleListMessages(w, r, id)
-			case http.MethodPost:
+		if id, action, ok := sessionResource(rest); ok {
+			switch action {
+			case "messages":
+				switch r.Method {
+				case http.MethodGet:
+					h.handleListMessages(w, r, id)
+				case http.MethodPost:
+					if !h.requireSameOriginWrite(w, r) {
+						return
+					}
+					h.handleSendMessage(w, r, id)
+				default:
+					methodNotAllowedAPI(w, "GET, POST")
+				}
+				return
+			case "steer":
+				if r.Method != http.MethodPost {
+					methodNotAllowedAPI(w, "POST")
+					return
+				}
 				if !h.requireSameOriginWrite(w, r) {
 					return
 				}
-				h.handleSendMessage(w, r, id)
-			default:
-				methodNotAllowedAPI(w, "GET, POST")
+				h.handleSteerMessage(w, r, id)
+				return
+			case "export":
+				if r.Method != http.MethodGet {
+					methodNotAllowedAPI(w, "GET")
+					return
+				}
+				h.handleExportSession(w, r, id)
+				return
 			}
-			return
 		}
 		writeAPIError(w, http.StatusNotFound, failure.New(failure.NotFound, "no such WebUI API endpoint"))
 	}
 }
 
-// sessionMessagesID parses the escaped path segment after /api/ui/ as
-// sessions/{id}/messages and returns the decoded session id.
-func sessionMessagesID(escaped string) (string, bool) {
+// sessionResource parses the escaped path segment after /api/ui/ as
+// sessions/{id}/{action} and returns the decoded session id and action.
+func sessionResource(escaped string) (string, string, bool) {
 	rest, found := strings.CutPrefix(escaped, "sessions/")
 	if !found {
-		return "", false
+		return "", "", false
 	}
 	idPart, tail, hasTail := strings.Cut(rest, "/")
-	if idPart == "" || !hasTail || tail != "messages" {
-		return "", false
+	if idPart == "" || !hasTail || tail == "" || strings.Contains(tail, "/") {
+		return "", "", false
 	}
 	id, err := url.PathUnescape(idPart)
 	if err != nil || id == "" {
-		return "", false
+		return "", "", false
 	}
-	return id, true
+	return id, tail, true
 }
 
 // requireSameOriginWrite enforces the CSRF boundary for browser writes. The
@@ -200,8 +256,16 @@ func statusForHostError(err error) int {
 	switch failure.CodeOf(err) {
 	case failure.BadRequest, failure.Usage, failure.ConfigurationRequired:
 		return http.StatusBadRequest
+	case failure.Unauthorized:
+		return http.StatusUnauthorized
 	case failure.NotFound:
 		return http.StatusNotFound
+	case failure.MethodNotAllowed:
+		return http.StatusMethodNotAllowed
+	case failure.Conflict:
+		return http.StatusConflict
+	case failure.Locked:
+		return http.StatusLocked
 	default:
 		return http.StatusBadGateway
 	}
@@ -243,6 +307,7 @@ func (h *webHandler) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Protocol:      st.Protocol.String(),
 		SchemaVersion: st.SchemaVersion,
 		WebVersion:    version.App,
+		Locked:        st.Locked,
 	})
 }
 
@@ -264,7 +329,14 @@ func (h *webHandler) handleUpdateConfig(w http.ResponseWriter, r *http.Request) 
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	cfg, err := h.api.UpdateConfig(ctx, wire.ConfigUpdateRequest{BaseURL: in.BaseURL, Model: in.Model, APIKey: in.APIKey})
+	cfg, err := h.api.UpdateConfig(ctx, wire.ConfigUpdateRequest{
+		BaseURL:         in.BaseURL,
+		Model:           in.Model,
+		APIKey:          in.APIKey,
+		Protocol:        in.Protocol,
+		ReasoningEffort: in.ReasoningEffort,
+		SystemPrompt:    in.SystemPrompt,
+	})
 	if err != nil {
 		h.writeHostError(w, err)
 		return

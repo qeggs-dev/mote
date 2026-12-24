@@ -8,9 +8,15 @@ type Session struct {
 	UpdatedAt string `json:"updated_at"`
 }
 
-// Session settings keys used by the Host (plain text by design, like all mote data).
+// Session settings keys used by the Host. When a Host password is set the
+// whole database file is encrypted at rest while locked; otherwise all data is
+// plain text by design.
 const (
-	SettingLLMBaseURL = "llm.base_url"
-	SettingLLMModel   = "llm.model"
-	SettingLLMAPIKey  = "llm.api_key"
+	SettingLLMBaseURL         = "llm.base_url"
+	SettingLLMModel           = "llm.model"
+	SettingLLMAPIKey          = "llm.api_key"
+	SettingLLMProtocol        = "llm.protocol"
+	SettingLLMReasoningEffort = "llm.reasoning_effort"
+	SettingSystemPrompt       = "system.prompt"
+	SettingPasswordSet        = "security.password_set"
 )

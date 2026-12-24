@@ -24,14 +24,19 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 | 方法与路径 | 鉴权 | 说明 |
 |---|---|---|
 | `GET /version` | 无 | 可读版本与协议三元组；也是就绪探针 |
-| `GET /api/v1/status` | 是 | Host 状态：PID、启动时间、版本、协议、schema 版本 |
+| `GET /api/v1/status` | 是 | Host 状态：PID、启动时间、版本、协议、schema 版本、`locked`（锁定时仍可用） |
 | `POST /api/v1/shutdown` | 是 | 请求 Host 优雅关停，返回 202 与 `{"status":"shutting_down"}` |
-| `GET /api/v1/config` | 是 | 脱敏后的模型配置（`base_url`、`model`、`api_key_set`） |
-| `PUT /api/v1/config` | 是 | 写入模型配置；`api_key` 为空时保留原 key |
+| `GET /api/v1/config` | 是 | 脱敏配置：`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、`password_set` |
+| `PUT /api/v1/config` | 是 | 写入模型/协议/思考强度/初始提示词；`api_key` 为空时保留原 key |
 | `GET /api/v1/sessions` | 是 | 会话列表（`updated_at` 降序） |
 | `POST /api/v1/sessions` | 是 | 创建会话；body 可选 `{"title":"..."}`；返回 201 |
 | `GET /api/v1/sessions/{id}/messages` | 是 | 会话元数据 + 模型可见消息 `messages` + 完整日志 `entries`（`seq` 升序） |
 | `POST /api/v1/sessions/{id}/messages` | 是 | 运行一轮 Agent（同步，非流式），返回最终回答与历史 |
+| `POST /api/v1/sessions/{id}/steer` | 是 | 向进行中的回合插话（202 `{"accepted":true}`；没有活跃回合一 → 409 `CONFLICT`） |
+| `GET /api/v1/sessions/{id}/export` | 是 | 导出完整 Session Log JSON（`wire.SessionExport`） |
+| `PUT /api/v1/security/password` | 是 | 设置/修改/移除 Host 密码（需当前密码若已设置；响应只有 `password_set`） |
+| `POST /api/v1/lock` | 是 | 锁定 Host 并加密数据库（需要已设置密码）；返回 `{"locked":true}` |
+| `POST /api/v1/unlock` | 是 | 用密码解锁并解密数据库；body `{"password":"…"}`；错误 401 |
 
 受保护请求必须同时带：
 
@@ -55,7 +60,8 @@ X-Mote-Protocol: 0.2.0
   "started_at": "2026-01-02T03:04:05Z",
   "version": "0.2.0-dev",
   "protocol": { "major": 0, "minor": 2, "patch": 0 },
-  "schema_version": 3
+  "schema_version": 3,
+  "locked": false
 }
 ```
 
@@ -64,18 +70,27 @@ X-Mote-Protocol: 0.2.0
 `GET /api/v1/config`：
 
 ```json
-{"base_url":"https://api.example.test/v1","model":"example-model","api_key_set":true}
+{"base_url":"https://api.example.test/v1","model":"example-model","api_key_set":true,"protocol":"openai","reasoning_effort":"high","system_prompt":"","password_set":false}
 ```
 
 `PUT /api/v1/config` 请求体：
 
 ```json
-{"base_url":"https://api.example.test/v1","model":"example-model","api_key":"sk-..."}
+{"base_url":"https://api.example.test/v1","model":"example-model","api_key":"sk-...","protocol":"openai","reasoning_effort":"high","system_prompt":"You are a focused pair programmer."}
 ```
 
 - `base_url` 与 `model` 必填；`base_url` 必须是带 host 的 http(s) URL。
 - `api_key` 可选；为空/省略表示保留已保存的 key。响应从不包含 key，只有 `api_key_set`。
-- 配置存入 SQLite 的 `settings`（明文，按设计）。未配置时对话返回 400 `CONFIG_REQUIRED`。
+- `protocol` 可选：`openai`（默认）/`anthropic`/`gemini`；省略保持原值。`reasoning_effort` 可选 `low`/`medium`/`high` 或显式空串清除；`system_prompt` 空串恢复内置默认。两者省略/null 保持原值，校验失败返回 400 且不写入任何字段。
+- 配置存入 SQLite 的 `settings`；设置密码并锁定/正常退出后数据库整体加密，未设置密码则保持明文。未配置时对话返回 400 `CONFIG_REQUIRED`。
+- 锁定状态：除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock`、`POST /api/v1/shutdown` 之外的受保护端点返回 423 `HOST_LOCKED`。
+
+### 插话、导出与锁定
+
+- **插话**：`POST /api/v1/sessions/{id}/steer` 只在同一 session 的 `POST .../messages` 回合进行中接受（202）。消息不会立即写日志，而是在 Agent 下一个步骤边界作为 `user/message` 追加并进入下一轮模型上下文；若当前响应原本就要结束回合，Host 会再执行一步处理插话。无活跃回合、会话不符或队列满 → 409 `CONFLICT`。
+- **导出**：`GET /api/v1/sessions/{id}/export` 返回 `{"format":"mote-session-log","version":1,"exported_at":"…Z","session":{…},"entries":[…]}`；`entries` 是完整 append-only log。不包含 API Key 或 Host bearer。
+- **锁定/解锁/密码**：详见 [security.md](security.md)。`POST /api/v1/lock` 关闭 SQLite 连接、加密数据库文件并返回 `locked:true`；`POST /api/v1/unlock` 用密码解密并恢复，错密码 401 `UNAUTHORIZED`；`PUT /api/v1/security/password` 管理密码。密码只保存在 Host 进程内存，不写数据库/日志/响应。
+
 
 ### 会话与消息
 
@@ -126,6 +141,8 @@ X-Mote-Protocol: 0.2.0
 - 对话是**同步**的：Provider 与工具调用全部完成后才返回；没有 SSE/streaming。
 - Host 以全局轮次互斥串行处理对话请求，避免同一时刻交错写入消息历史。
 - 如果客户端断开，请求 context 被取消，Agent 停止在下一个检查点。
+
+新增错误码：`CONFLICT`（409，无活跃回合/插话队列满）、`HOST_LOCKED`（423，Host 已锁定）。
 
 ## 错误响应
 

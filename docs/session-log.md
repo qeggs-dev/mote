@@ -98,5 +98,9 @@ SELECT json_extract(data, '$.call_id') AS call_id,
 ## 边界
 
 - 这是「会话内 append-only」；没有修改/删除单条日志的操作。删除整个 session 会级联删除其日志（当前 HTTP API 未暴露删除会话）。
-- 审计内容按原样写入数据库（包括工具参数、工具结果和思维链）；所有数据仍按设计以明文保存，见 [database.md](database.md)。
+- 审计内容按原样写入数据库（包括工具参数、工具结果和思维链）；未设置 Host 密码时数据库为明文；设置密码并锁定/正常退出后整个数据库文件加密，见 [security.md](security.md)。
+
+## 导出
+
+`GET /api/v1/sessions/{id}/export` 返回 `{"format":"mote-session-log","version":1,"exported_at":"…Z","session":{…},"entries":[…]}`，`entries` 就是该会话完整 append-only 日志。WebUI 顶栏「导出会话日志」会下载 `mote-session-<id>.json`。导出不包含 Host bearer、API Key 或密码；其余审计边界同 [database.md](database.md)。
 - 日志不会自动裁剪/压缩；目前没有分页 API，完整 entries 会随 session 增长，直接查询数据库或后续扩展分页是预期的演进方向。

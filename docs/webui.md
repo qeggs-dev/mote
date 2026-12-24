@@ -12,12 +12,12 @@ mote web: http://127.0.0.1:<port>/?key=<browser-key>
 
 ## 界面
 
-- 顶部：Host 状态条（版本、协议、schema、PID、启动时间）与「配置」入口。
+- 顶部：Host 状态条（版本、协议、schema、PID、启动时间）、「导出会话日志」按钮（有当前会话时可用）与「设置」入口（原配置弹窗扩展）。
 - 左侧：会话列表、新建会话、模型配置摘要。
 - 主区：按 `seq` 渲染完整 `session_log` 的 `entries`（不是只用模型可见的 `messages`）：`user/message` 为用户气泡；`assistant/message` 显示正文，并在 `reasoning` 非空时先显示一个默认折叠的「思维链 · 单行预览」块：summary 展示推理原文的**单行预览**（所有换行/连续空白折叠为空格，所以换行后直接接着显示下一行开头），超宽时用省略号截断且不换行；点击展开后显示原始多行全文（保留换行）。`tool/call` 用 `call_id` 找对应的 `tool/result`，把调用名、参数、结果全文放进**同一个**默认折叠的 `<details class="tool-group">` 卡片组；summary 形如「工具调用 · 编辑文件 · 更新 greeting.txt 的问候语」（工具名按界面语言本地化；操作描述取 `tool/call.data.arguments` JSON 的必填 `description` 字段，旧日志没有时回退「工具调用 · 工具名 · 参数摘要」），展开后包含「操作描述 / 调用参数 / 结果」三段、seq/time/call id 与错误/未完成/无对应调用的状态标注。没有对应结果的 call 和没有对应 call 的 result 都不会被丢弃。未知类型的未来日志行仍以折叠的原始 JSON 显示，便于审计。
-- 输入区：多行 textarea，`Enter` 发送、`Shift+Enter` 换行；`Esc` 关闭配置面板，或在输入框聚焦时清空草稿；输入框随内容自动长高（上限 200px 后内部滚动）。
+- 输入区：多行 textarea，`Enter` 发送、`Shift+Enter` 换行；`Esc` 关闭配置面板，或在输入框聚焦时清空草稿；输入框随内容自动长高（上限 200px 后内部滚动）。 回合进行中（发送按钮显示「插话」）输入框与按钮保持可用：按 Enter 不再开第二个回合，而是 `POST /api/ui/sessions/{id}/steer`；成功后清空输入、在消息末尾乐观显示带「插话」标签的用户气泡，等待原回合的最终响应返回后再按完整 `entries` 重绘。若回合刚好结束（409 `CONFLICT`）则显示提示并保留输入。
 - 底部会话统计栏：输入区下方的 `#stats-bar` 以四个指标组显示当前会话的轮/步与平均 tok/s、输入 token 与缓存命中率、总计 token、最近一次请求的上下文 token；无当前会话或尚无日志时隐藏。详见下节。
-- 配置面板：`base_url`、`model`、`api_key` 表单。API key 输入框始终为空（placeholder 提示已设置/未设置）；留空保存表示保留旧 key。配置响应只包含 `api_key_set`，不包含 key 明文。
+- 设置面板：原「配置」弹窗扩展成含模型协议、Base URL、Model、API Key、思考强度、初始提示词、主题与 Host 密码/锁定的设置中心。API key 输入框始终为空（placeholder 提示已设置/未设置）；留空保存表示保留旧 key，响应只含 `api_key_set`，不含 key 明文。详见下节「设置、主题与 Host 锁定」。
 - 主题：亮白与暗色两套，跟随 `prefers-color-scheme`；配色、细描边、圆角与系统字体栈对齐 DSH 的亮/暗视觉（见下节）。窄屏可用，无外部 CDN/字体/图片。
 
 ## 主题（对齐 DSH 视觉）
@@ -45,9 +45,21 @@ WebUI 的亮色主题以**亮白画布**为底（`#ffffff`），侧栏与低层 
 
 缓存命中 token 的解析：DeepSeek 顶层 `usage.prompt_cache_hit_tokens` 优先，否则 OpenAI `usage.prompt_tokens_details.cached_tokens`，统一映射为 `llm.Usage.cache_hit_tokens`。每项带一个内联 SVG 小图标（activity / database / sigma / ring），沿用主题 token，不引入外部资源；数字使用 `Intl.NumberFormat` 按 locale 格式化/紧凑缩写。统计栏在会话加载、发送完成和切换语言后重绘。旧日志没有 usage 时只显示轮/步。
 
+## 设置、主题与 Host 锁定
+
+顶栏「设置」打开扩展后的设置弹窗（原 `#config-panel` 模态，内部滚动分组）：
+
+- **模型**：协议 `<select id="config-protocol">`（`openai` 兼容 Chat Completions / `anthropic` Messages / `gemini` generateContent）、Base URL、Model、API Key（始终空白，留空保持旧 key，不回显）、思考强度 `<select id="config-reasoning">`（默认 / low / medium / high）、初始系统提示词 `<textarea id="config-system-prompt">`（空=内置默认；非空覆盖角色描述但 Host 仍追加每次工具调用必须带 `description` 的规则）。保存走 `PUT /api/ui/config`；GET 回填新字段；`password_set` 决定安全区状态。
+- **外观**：`<select id="config-theme">` 跟随系统 / 浅色 / 深色，保存在 `localStorage["mote.theme"]`，即时在 `<html data-theme="…">` 生效并在下次打开恢复；`system` 使用 `prefers-color-scheme`。CSS 对 `data-theme` 强制亮/暗 token，保留与 DSH 相同的配色、细描边与系统字体。
+- **安全**：显示 `password_set` 状态；当前密码（已设置时必填）与新密码（password input，均不写 localStorage/日志；提交后清空）。「保存密码」调用 `PUT /api/ui/security/password`；「移除密码」提交空 `new_password`。已设置后改密码/移除都要当前密码。「立即锁定 Host」在已设密码时可用：`POST /api/ui/lock` 成功后清空界面会话、消息与密码字段，进入全屏锁定屏。
+- **锁定屏** `#lock-screen`：页面启动 `GET /api/ui/status` 若 `locked:true`（包括 Host 因加密数据库重启后直接处于锁定态），或刚点立即锁定，即显示密码输入与解锁按钮。此时只调用 `POST /api/ui/unlock`；错误显示本地化错误，成功后重新拉 status / config / 会话并恢复 UI。锁定时 status 的 `schema_version` 为 0。
+- **导出**：顶栏「导出会话日志」在无当前会话时禁用；点击通过 `GET /api/ui/sessions/{id}/export` 获取 `wire.SessionExport` JSON，用 Blob 下载 `mote-session-<id>.json`，不包含 API Key/bearer/密码。格式与字段见 [security.md](security.md#相关-api新增) 与 [protocol.md](protocol.md)。
+
+设置、锁定、解锁、插话与导出要求的 Host 行为、密码处理和加密边界见 [security.md](security.md)。
+
 ## 界面语言（i18n）
 
-WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，在页面中先于 app.js 加载）里，支持 **12 种常见语言**：`zh-CN` 简体中文、`zh-TW` 繁體中文、`en` English、`ja` 日本語、`ko` 한국어、`es` Español、`fr` Français、`de` Deutsch、`it` Italiano、`pt-BR` Português (Brasil)、`ru` Русский、`vi` Tiếng Việt。英文是最终 fallback；每个 locale 有同一套 97 个 key，支持 `{name}` 占位符插值、缺失 key 回退英文、显式指定 locale 后立即重绘。
+WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，在页面中先于 app.js 加载）里，支持 **12 种常见语言**：`zh-CN` 简体中文、`zh-TW` 繁體中文、`en` English、`ja` 日本語、`ko` 한국어、`es` Español、`fr` Français、`de` Deutsch、`it` Italiano、`pt-BR` Português (Brasil)、`ru` Русский、`vi` Tiếng Việt。英文是最终 fallback；每个 locale 有同一套 145 个 key，支持 `{name}` 占位符插值、缺失 key 回退英文、显式指定 locale 后立即重绘。
 
 - **locale 选择优先级**：URL 查询参数 `?lang=…`（允许 `zh`、`zh-Hans`、`zh-Hant`、`zh-HK`、`pt`、`en-US` 等别名）→ 上次选择保存在 `localStorage["mote.locale"]`（只存语言偏好）→ `navigator.languages / navigator.language` → 英文。首次 `/?key=…&lang=ja` 的 key 兑换 303 会只去掉 `key` 并保留 `lang` 等查询参数；加载时与切换后都用 `history.replaceState` 把 `lang` 写入当前 URL（不增加历史项），并同步 `<html lang>`。
 - 顶栏的 `<select id="lang-select">` 用各自 native 名称列出 12 种语言，切换时即时更新状态条、会话列表/空态、消息折叠块的提示与按钮、配置面板、错误与占位文案，以及日期/数字格式（`toLocaleString`），不 reload 页面。页面 HTML 中保留中文 fallback 文本与 `data-i18n` / `data-i18n-placeholder` / `data-i18n-aria-label` 属性，脚本加载后按当前 locale 应用。
@@ -77,6 +89,6 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 
 ## 测试
 
-`go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程（含 `entries`）、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env；`theme_test.go` 固定 DSH 亮/暗 token；`log_render_test.go` 同时做源码级断言和 Node 最小 DOM harness（node 不存在时跳过），验证工具调用+结果在同一 `<details class="tool-group">` 默认折叠、思维链默认折叠且 summary 为折叠空白后的单行预览（含换行后下一行开头、无实际换行符）、展开 pre 的原文精确保留、孤儿/未完成/错误/截断标注、seq 顺序、summary 的单行省略 CSS、直角单调样式、折叠摘要中 description 展示和旧数据回退、底部统计栏的 `computeSessionStats`/渲染断言；i18n 测试见下节。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图；设置 `MOTE_EDGE_FORCE_DARK=1` 会加 `--force-dark-mode` 验证暗色主题；设置 `MOTE_WEBUI_LANG`（如 `en`、`ja`、`zh-CN`）会加到 WebUI URL 的 `lang` 查询参数并在 DOM 中断言相应语言的标签。2026-12-24 已用此方式在 Edge headless 下验证 zh-CN 亮色、en 亮色与 ja 暗色界面（含操作描述摘要与底部统计栏的本地化数值），并保存截图。2026-12-24 亮色与暗色都在本机 Edge headless 下通过了 DOM 冒烟并截图检查（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动差异回归。
+`go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程（含 `entries`）、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env；`theme_test.go` 固定 DSH 亮/暗 token；`log_render_test.go` 同时做源码级断言和 Node 最小 DOM harness（node 不存在时跳过），验证工具调用+结果在同一 `<details class="tool-group">` 默认折叠、思维链默认折叠且 summary 为折叠空白后的单行预览（含换行后下一行开头、无实际换行符）、展开 pre 的原文精确保留、孤儿/未完成/错误/截断标注、seq 顺序、summary 的单行省略 CSS、直角单调样式、折叠摘要中 description 展示和旧数据回退、底部统计栏的 `computeSessionStats`/渲染断言；i18n 测试见下节；`settings_runtime_test.go` 的 Node harness 在 mock DOM 上覆盖设置字段回填与保存、主题切换持久化、密码/锁定/解锁、锁定态启动、插话乐观气泡与导出下载。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图；设置 `MOTE_EDGE_FORCE_DARK=1` 会加 `--force-dark-mode` 验证暗色主题；设置 `MOTE_WEBUI_LANG`（如 `en`、`ja`、`zh-CN`）会加到 WebUI URL 的 `lang` 查询参数并在 DOM 中断言相应语言的标签。2026-12-24 已用此方式在 Edge headless 下验证 zh-CN 亮色、en 亮色与 ja 暗色界面（含操作描述摘要与底部统计栏的本地化数值），并保存截图。2026-12-24 亮色与暗色都在本机 Edge headless 下通过了 DOM 冒烟并截图检查（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动差异回归。
 
 `internal/e2e.TestWebUIBrowserAPIDrivesRealHostAndEditsFile` 用真实编译的 `mote` Host 进程 + 回环 WebUI 运行 + `httptest` 假 OpenAI 服务验证：cookie 登录 → 配置 → 创建会话 → 发消息 → Agent 调用 `edit_file` 改写工作目录文件 → 历史持久化；假 Provider 的 usage 带 `prompt_cache_hit_tokens`，并验证 `duration_ms`、cache 聚合和浏览器 DOM 中的统计栏（1 轮 2 步、80% 缓存命中、总计 38、上下文 20 tok）。

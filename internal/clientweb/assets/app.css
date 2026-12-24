@@ -41,7 +41,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  html:not([data-theme="light"]):not([data-theme="dark"]) {
     color-scheme: dark;
 
     /* DSH dark palette: near-black canvas, layered charcoal cards, soft blue accent. */
@@ -80,6 +80,51 @@
     --scrollbar: #3c3c3d;
   }
 }
+
+/* Explicit appearance choices override the OS preference without changing
+   either DSH token set: light is the default root palette; dark is repeated
+   under the explicit data-theme attribute. */
+html[data-theme="light"] { color-scheme: light; }
+html[data-theme="dark"] {
+
+    color-scheme: dark;
+
+    /* DSH dark palette: near-black canvas, layered charcoal cards, soft blue accent. */
+    --bg: #151517;
+    --surface: #1b1b1c;
+    --surface-subtle: #232324;
+    --card: #232324;
+    --field-bg: #1b1b1c;
+    --ink: #f9fafb;
+    --ink-secondary: #cfd3d6;
+    --muted: #adb2b8;
+    --faint: #81858c;
+    --line: rgba(255, 255, 255, 0.10);
+    --line-strong: rgba(255, 255, 255, 0.16);
+    --accent: #7aaaff;
+    --accent-hover: #98bcff;
+    --accent-ink: #0f1115;
+    --accent-soft: #34415b;
+    --accent-line: #405a85;
+    --hover: rgba(255, 255, 255, 0.08);
+    --selected: rgba(255, 255, 255, 0.12);
+    --user: #26344d;
+    --user-line: #3b4d6e;
+    --pre: #1b1b1c;
+    --ok: #22c55e;
+    --ok-ink: #4ade80;
+    --ok-soft: rgba(34, 197, 94, 0.12);
+    --ok-line: rgba(34, 197, 94, 0.30);
+    --warn: #f59e0b;
+    --err: #f25a5a;
+    --err-soft: rgba(242, 90, 90, 0.10);
+    --err-line: rgba(242, 90, 90, 0.35);
+    --backdrop: rgba(0, 0, 0, 0.58);
+    --shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.6), 0 8px 24px rgba(0, 0, 0, 0.35);
+    --input-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+    --scrollbar: #3c3c3d;
+}
+
 
 [hidden] { display: none !important; }
 * { box-sizing: border-box; scrollbar-color: var(--scrollbar) transparent; scrollbar-width: thin; }
@@ -271,7 +316,10 @@ pre {
 #message-input:focus-visible { outline: none; }
 #send-btn { min-width: 72px; height: 40px; border-radius: 12px; padding: 0 16px; }
 .chat-error { max-width: var(--content-width); margin: 0 auto 8px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--err-line); background: var(--err-soft); color: var(--err); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
-.progress { display: flex; align-items: center; gap: 8px; max-width: var(--content-width); margin: 8px auto 0; color: var(--muted); font-size: 12px; }
+.chat-error.ok { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok-ink); }
+.progress { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; max-width: var(--content-width); margin: 8px auto 0; color: var(--muted); font-size: 12px; }
+.steer-hint { color: var(--muted); }
+.msg.pending-steer .msg-content { opacity: 0.72; border-style: dashed; }
 .stats-bar {
   display: flex; flex-wrap: wrap; align-items: center; gap: 5px 20px;
   width: 100%; max-width: var(--content-width); margin: 10px auto 0; padding: 8px 4px 0;
@@ -288,7 +336,7 @@ pre {
   background: var(--backdrop); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);
 }
 .modal {
-  width: min(560px, 100%); max-height: 90vh; overflow: auto;
+  width: min(620px, 100%); max-height: 90vh; overflow: auto;
   background: var(--card); border: 1px solid var(--line); border-radius: 20px;
   padding: 22px 24px 24px; box-shadow: var(--shadow);
 }
@@ -297,22 +345,37 @@ pre {
 .config-form { display: flex; flex-direction: column; gap: 12px; }
 .field { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
 .field > span { font-weight: 500; font-size: 12px; color: var(--ink-secondary); }
-.field input {
+.field input, .field select, .field textarea {
   width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line-strong);
   background: var(--field-bg); color: var(--ink); font-size: 14px;
   transition: border-color 0.12s ease, box-shadow 0.12s ease;
 }
-.field input::placeholder { color: var(--faint); opacity: 1; }
-.field input:focus { border-color: var(--accent); }
-.field input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.field select { height: 42px; cursor: pointer; }
+.field textarea { min-height: 88px; resize: vertical; line-height: 1.5; }
+.field input::placeholder, .field textarea::placeholder { color: var(--faint); opacity: 1; }
+.field input:focus, .field select:focus, .field textarea:focus { border-color: var(--accent); }
+.field input:focus-visible, .field select:focus-visible, .field textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.field input:disabled { opacity: 0.6; cursor: default; }
 .hint { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.55; }
 .form-message { margin: 0; padding: 8px 11px; border-radius: 10px; font-size: 13px; border: 1px solid var(--err-line); background: var(--err-soft); color: var(--err); overflow-wrap: anywhere; }
 .form-message.ok { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok-ink); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 4px; }
+.settings-section { display: flex; flex-direction: column; gap: 12px; padding-top: 16px; margin-top: 16px; border-top: 1px solid var(--line); }
+.config-form > .settings-section:first-child { padding-top: 0; margin-top: 0; border-top: 0; }
+.settings-heading { margin: 0; font-size: 13px; font-weight: 600; color: var(--ink); letter-spacing: 0.01em; }
+.security-lock-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.btn.danger { color: var(--err); border-color: var(--err-line); background: var(--err-soft); box-shadow: none; }
+.btn.danger:hover:not(:disabled) { border-color: var(--err); background: var(--err-soft); color: var(--err); }
+
+.lock-screen { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; padding: 18px; background: var(--bg); }
+.lock-card { width: min(420px, 100%); display: flex; flex-direction: column; gap: 12px; padding: 24px; border-radius: 20px; border: 1px solid var(--line); background: var(--card); box-shadow: var(--shadow); }
+.lock-card h2 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
+.lock-form { display: flex; flex-direction: column; gap: 12px; }
+#unlock-btn { width: 100%; min-height: 42px; }
 
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation: none; }
-  .btn, .session-item, .composer, .field input { transition: none; }
+  .btn, .session-item, .composer, .field input, .field select, .field textarea { transition: none; }
 }
 
 @media (max-width: 760px) {

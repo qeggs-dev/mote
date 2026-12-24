@@ -50,14 +50,18 @@
 | `BAD_REQUEST` | 非法 JSON、缺少必填字段、空消息、无效 LLM base URL（HTTP 400） |
 | `NOT_FOUND` | 未知 HTTP 路径或 session |
 | `METHOD_NOT_ALLOWED` | HTTP 方法不支持（带 `Allow` 头） |
+| `CONFLICT` | 插话时该 session 没有活跃的 Agent 回合或队列已满（HTTP 409） |
+| `HOST_LOCKED` | Host 已锁定，除 status/unlock/lock/shutdown 之外的受保护端点被拒绝（HTTP 423） |
 
 ## HTTP 状态映射
 
 - 400：`BAD_REQUEST`（非法 JSON/空文本/配置无效）、`CONFIG_REQUIRED`（未配置模型）、缺失/非法 `X-Mote-Protocol`。
-- 401：Bearer 令牌缺失/错误（Host 也为无 cookie 的 WebUI 浏览器 API 返回该错误）。
+- 401：Bearer 令牌缺失/错误（Host 也为无 cookie 的 WebUI 浏览器 API 返回该错误）；解锁密码错误也返回 401 `UNAUTHORIZED`。
 - 403（WebUI 浏览器 API）：缺少 `X-Mote-Web` 或写请求非同源。
 - 404：未知路径、session 不存在。
 - 405：方法不支持。
+- 409：`CONFLICT`（无活跃回合可插话 / 插话队列满）。
+- 423：`HOST_LOCKED`（Host 已锁定）。
 - 426：协议三元组合法但不兼容；响应头 `X-Mote-Protocol` 为 Host 当前协议。
 - 500：`INTERNAL`，例如 Provider 网络错误、Agent 超步数。
 

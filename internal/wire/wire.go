@@ -27,6 +27,7 @@ type StatusResponse struct {
 	Version       string           `json:"version"`
 	Protocol      version.Protocol `json:"protocol"`
 	SchemaVersion int              `json:"schema_version"`
+	Locked        bool             `json:"locked"`
 }
 
 // ShutdownResponse is the POST /api/v1/shutdown body.

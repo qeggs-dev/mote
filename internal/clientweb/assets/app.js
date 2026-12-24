@@ -3,6 +3,8 @@
 
   var MAX_INPUT_HEIGHT = 200;
   var MAX_TOOL_TEXT = 20000;
+  var THEME_STORAGE_KEY = 'mote.theme';
+  var THEMES = ['system', 'light', 'dark'];
 
   // i18n.js is loaded (deferred) before this script. It owns locale selection,
   // persistence, URL sync and static DOM translation; this file only uses t().
@@ -19,8 +21,16 @@
     hostError: null,
     loadingMessages: false,
     sending: false,
+    steering: false,
     selectSeq: 0,
-    configSaving: false
+    configSaving: false,
+    passwordSaving: false,
+    locking: false,
+    unlocking: false,
+    exporting: false,
+    locked: false,
+    theme: 'system',
+    pendingSteers: []
   };
 
   function t(key, vars) { return i18n.t(key, vars); }
@@ -54,7 +64,28 @@
       configKeyHint: byId('config-key-hint'),
       configMessage: byId('config-message'),
       configSave: byId('config-save'),
+      configProtocol: byId('config-protocol'),
+      configReasoning: byId('config-reasoning'),
+      configSystemPrompt: byId('config-system-prompt'),
+      configTheme: byId('config-theme'),
       configSummary: byId('config-summary'),
+      passwordStatus: byId('password-status'),
+      configCurrentPassword: byId('config-current-password'),
+      configNewPassword: byId('config-new-password'),
+      passwordSave: byId('password-save'),
+      passwordRemove: byId('password-remove'),
+      securityMessage: byId('security-message'),
+      lockHost: byId('lock-host'),
+      lockHint: byId('lock-hint'),
+      lockMessage: byId('lock-message'),
+      appShell: byId('app-shell'),
+      exportLog: byId('export-log'),
+      lockScreen: byId('lock-screen'),
+      unlockForm: byId('unlock-form'),
+      unlockPassword: byId('unlock-password'),
+      unlockBtn: byId('unlock-btn'),
+      unlockError: byId('unlock-error'),
+      sendingSteerHint: byId('steer-hint'),
       newSession: byId('new-session'),
       sessionsError: byId('sessions-error'),
       sessionList: byId('session-list'),
@@ -103,6 +134,7 @@
           var err = new Error(info && info.message ? info.message : t('error.http', { status: res.status }));
           err.code = info && info.code ? info.code : ('HTTP_' + res.status);
           err.status = res.status;
+          if (err.code === 'HOST_LOCKED') { showLockScreen(); }
           throw err;
         }
         return data;
@@ -147,6 +179,43 @@
   function refreshAlert(el) {
     if (!el || el.hidden || !el._moteAlert) { return; }
     el.textContent = t(el._moteAlert.key, el._moteAlert.vars);
+  }
+
+  // ---- appearance theme ---------------------------------------------------
+  // Theme is a browser-local preference (mote.theme). The CSS honours the OS
+  // preference for "system" and overrides it through html[data-theme=...].
+  function normalizeTheme(value) {
+    return THEMES.indexOf(value) >= 0 ? value : 'system';
+  }
+
+  function readThemePreference() {
+    try { return normalizeTheme(window.localStorage.getItem(THEME_STORAGE_KEY)); }
+    catch (err) { return 'system'; }
+  }
+
+  function writeThemePreference(theme) {
+    try { window.localStorage.setItem(THEME_STORAGE_KEY, normalizeTheme(theme)); }
+    catch (err) {}
+  }
+
+  function applyTheme(theme) {
+    var next = normalizeTheme(theme);
+    state.theme = next;
+    if (document.documentElement && typeof document.documentElement.setAttribute === 'function') {
+      document.documentElement.setAttribute('data-theme', next);
+    }
+    if (els.configTheme) { els.configTheme.value = next; }
+    return next;
+  }
+
+  function setupTheme() {
+    applyTheme(readThemePreference());
+    if (els.configTheme) {
+      els.configTheme.addEventListener('change', function () {
+        applyTheme(els.configTheme.value);
+        writeThemePreference(state.theme);
+      });
+    }
   }
 
   function formatTime(raw) {
@@ -196,18 +265,21 @@
       state.hostChecked = true;
       state.hostConnected = true;
       state.hostError = null;
+      state.locked = !!(st && st.locked);
       renderHostState();
-      setText(els.hostVersion, st.version);
-      setText(els.hostProtocol, st.protocol);
-      setText(els.hostSchema, st.schema_version);
-      setText(els.hostPid, st.pid);
-      setText(els.hostStarted, st.started_at);
-      setText(els.webVersion, st.web_version);
+      setText(els.hostVersion, st && st.version);
+      setText(els.hostProtocol, st && st.protocol);
+      setText(els.hostSchema, st && st.schema_version);
+      setText(els.hostPid, st && st.pid);
+      setText(els.hostStarted, st && st.started_at);
+      setText(els.webVersion, st && st.web_version);
+      return state.locked;
     }).catch(function (err) {
       state.hostChecked = true;
       state.hostConnected = false;
       state.hostError = err;
       renderHostState();
+      return state.locked;
     });
   }
 
@@ -231,7 +303,9 @@
       state.config = cfg;
       state.configError = null;
       renderConfigSummary();
+      updateConfigMeta();
     }).catch(function (err) {
+      if (err && err.code === 'HOST_LOCKED') { return; }
       state.configError = err;
       renderConfigSummary();
     });
@@ -243,24 +317,60 @@
       els.configApiKey.placeholder = set ? t('config.key_placeholder_set') : t('config.key_placeholder_unset');
     }
     setText(els.configKeyHint, set ? t('config.key_hint_set') : t('config.key_hint_unset'));
+    updatePasswordMeta();
+  }
+
+  function updatePasswordMeta() {
+    var set = !!(state.config && state.config.password_set);
+    setText(els.passwordStatus, set ? t('security.status_set') : t('security.status_unset'));
+    if (els.configCurrentPassword) {
+      els.configCurrentPassword.disabled = !set;
+      els.configCurrentPassword.required = set;
+    }
+    if (els.passwordRemove) { els.passwordRemove.disabled = !set || state.passwordSaving; }
+    if (els.passwordSave) { els.passwordSave.disabled = !!state.passwordSaving; }
+    if (els.lockHost) { els.lockHost.disabled = !set || state.locking; }
+    setText(els.lockHint, set ? t('security.lock_hint_set') : t('security.lock_hint_unset'));
+  }
+
+  function clearPasswordFields() {
+    if (els.configCurrentPassword) { els.configCurrentPassword.value = ''; }
+    if (els.configNewPassword) { els.configNewPassword.value = ''; }
+  }
+
+  function fillConfigForm(cfg) {
+    if (!cfg) { return; }
+    if (els.configBaseUrl) { els.configBaseUrl.value = cfg.base_url || ''; }
+    if (els.configModel) { els.configModel.value = cfg.model || ''; }
+    if (els.configProtocol) { els.configProtocol.value = cfg.protocol || 'openai'; }
+    if (els.configReasoning) { els.configReasoning.value = cfg.reasoning_effort || ''; }
+    if (els.configSystemPrompt) { els.configSystemPrompt.value = cfg.system_prompt || ''; }
+    if (els.configApiKey) { els.configApiKey.value = ''; }
   }
 
   function openConfig() {
-    if (!els.configPanel) { return; }
+    if (!els.configPanel || state.locked) { return; }
     hideAlert(els.configMessage);
+    hideAlert(els.securityMessage);
+    hideAlert(els.lockMessage);
     els.configPanel.hidden = false;
-    els.configApiKey.value = '';
+    if (els.configApiKey) { els.configApiKey.value = ''; }
+    clearPasswordFields();
+    if (els.configTheme) { els.configTheme.value = state.theme; }
     updateConfigMeta();
     api('GET', '/api/ui/config').then(function (cfg) {
+      if (state.locked) { return; }
       state.config = cfg;
-      els.configBaseUrl.value = cfg.base_url || '';
-      els.configModel.value = cfg.model || '';
-      els.configApiKey.value = '';
+      fillConfigForm(cfg);
+      clearPasswordFields();
       updateConfigMeta();
       renderConfigSummary();
-      els.configBaseUrl.focus();
-      els.configBaseUrl.select();
+      if (els.configBaseUrl) {
+        els.configBaseUrl.focus();
+        els.configBaseUrl.select();
+      }
     }).catch(function (err) {
+      if (err && err.code === 'HOST_LOCKED') { return; }
       showAlert(els.configMessage, 'config.load_failed', { message: formatError(err) });
     });
   }
@@ -268,8 +378,11 @@
   function closeConfig() {
     if (!els.configPanel) { return; }
     els.configPanel.hidden = true;
-    els.configApiKey.value = '';
+    if (els.configApiKey) { els.configApiKey.value = ''; }
+    clearPasswordFields();
     hideAlert(els.configMessage);
+    hideAlert(els.securityMessage);
+    hideAlert(els.lockMessage);
   }
 
   function saveConfig(ev) {
@@ -280,21 +393,122 @@
     hideAlert(els.configMessage);
     var payload = {
       base_url: els.configBaseUrl.value.trim(),
-      model: els.configModel.value.trim()
+      model: els.configModel.value.trim(),
+      protocol: els.configProtocol ? els.configProtocol.value : 'openai',
+      reasoning_effort: els.configReasoning ? els.configReasoning.value : '',
+      system_prompt: els.configSystemPrompt ? els.configSystemPrompt.value : ''
     };
     var keyValue = els.configApiKey.value;
     if (keyValue !== '') { payload.api_key = keyValue; }
     api('PUT', '/api/ui/config', payload).then(function (cfg) {
       state.config = cfg;
-      els.configApiKey.value = '';
+      if (els.configApiKey) { els.configApiKey.value = ''; }
       updateConfigMeta();
       renderConfigSummary();
       showOk(els.configMessage, 'config.saved');
     }).catch(function (err) {
+      if (err && err.code === 'HOST_LOCKED') { return; }
       showAlert(els.configMessage, 'config.save_failed', { message: formatError(err) });
     }).then(function () {
       state.configSaving = false;
       els.configSave.disabled = false;
+    });
+  }
+
+  function submitPassword(currentPassword, newPassword, removing) {
+    state.passwordSaving = true;
+    updatePasswordMeta();
+    hideAlert(els.securityMessage);
+    api('PUT', '/api/ui/security/password', { current_password: currentPassword, new_password: newPassword }).then(function (res) {
+      if (state.locked) { return undefined; }
+      if (state.config) { state.config.password_set = !!(res && res.password_set); }
+      clearPasswordFields();
+      updateConfigMeta();
+      if (removing) {
+        showOk(els.securityMessage, 'security.removed');
+      } else {
+        showOk(els.securityMessage, 'security.saved');
+      }
+      return loadConfig().then(function () { updatePasswordMeta(); });
+    }).catch(function (err) {
+      if (err && err.code === 'HOST_LOCKED') { return; }
+      if (err && (err.status === 401 || err.code === 'UNAUTHORIZED')) {
+        showAlert(els.securityMessage, 'security.wrong_current');
+      } else {
+        showAlert(els.securityMessage, 'security.failed', { message: formatError(err) });
+      }
+    }).then(function () {
+      state.passwordSaving = false;
+      updatePasswordMeta();
+    });
+  }
+
+  function handlePasswordSave() {
+    if (state.passwordSaving) { return; }
+    var set = !!(state.config && state.config.password_set);
+    var current = els.configCurrentPassword ? els.configCurrentPassword.value : '';
+    var next = els.configNewPassword ? els.configNewPassword.value : '';
+    hideAlert(els.securityMessage);
+    if (set && current === '') {
+      showAlert(els.securityMessage, 'security.current_required');
+      return;
+    }
+    if (next === '') {
+      showAlert(els.securityMessage, 'security.new_required');
+      return;
+    }
+    submitPassword(current, next, false);
+  }
+
+  function handlePasswordRemove() {
+    if (state.passwordSaving) { return; }
+    var set = !!(state.config && state.config.password_set);
+    var current = els.configCurrentPassword ? els.configCurrentPassword.value : '';
+    hideAlert(els.securityMessage);
+    if (!set) { return; }
+    if (current === '') {
+      showAlert(els.securityMessage, 'security.current_required');
+      return;
+    }
+    submitPassword(current, '', true);
+  }
+
+  function updateExportButton() {
+    if (!els.exportLog) { return; }
+    els.exportLog.disabled = state.locked || !state.currentId || state.exporting;
+  }
+
+  function safeExportFileName(id) {
+    return 'mote-session-' + String(id).replace(/[^A-Za-z0-9._-]/g, '_') + '.json';
+  }
+
+  function exportCurrentSession() {
+    if (!state.currentId || state.exporting || state.locked) { return; }
+    var id = state.currentId;
+    state.exporting = true;
+    updateExportButton();
+    api('GET', '/api/ui/sessions/' + encodeURIComponent(id) + '/export').then(function (data) {
+      if (state.locked) { return; }
+      var filename = safeExportFileName(id);
+      var blob = new Blob([JSON.stringify(data, null, 2) + '\n'], { type: 'application/json' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      if (document.body && typeof document.body.appendChild === 'function') { document.body.appendChild(a); }
+      a.click();
+      if (a.parentNode && typeof a.parentNode.removeChild === 'function') { a.parentNode.removeChild(a); }
+      else if (document.body && typeof document.body.removeChild === 'function') {
+        try { document.body.removeChild(a); } catch (err) {}
+      }
+      try { URL.revokeObjectURL(url); } catch (err) {}
+      showOk(els.chatError, 'export.ready', { filename: filename });
+    }).catch(function (err) {
+      if (state.locked || (err && err.code === 'HOST_LOCKED')) { return; }
+      showAlert(els.chatError, 'export.failed', { message: formatError(err) });
+    }).then(function () {
+      state.exporting = false;
+      updateExportButton();
     });
   }
 
@@ -320,6 +534,7 @@
       li.appendChild(btn);
       els.sessionList.appendChild(li);
     });
+    updateExportButton();
   }
 
   function updateSession(session) {
@@ -827,6 +1042,18 @@
     setText(els.statContext, hasContext ? t('stats.context', { tokens: t('stats.tokens', { tokens: formatCompactNumber(stats.contextTokens) }) }) : '');
   }
 
+  function renderPendingSteer(text) {
+    var wrap = document.createElement('article');
+    wrap.className = 'msg role-user pending-steer';
+    wrap.setAttribute('data-pending-steer', 'true');
+    var label = document.createElement('div');
+    label.className = 'msg-role';
+    label.textContent = t('role.user') + ' · ' + t('steer.pending');
+    wrap.appendChild(label);
+    appendMessageContent(wrap, text);
+    return wrap;
+  }
+
   function renderMessages() {
     renderStats();
     if (!els.messages) { return; }
@@ -838,31 +1065,38 @@
       showPlaceholder(t('messages.loading_session'));
       return;
     }
-    if (!state.entries || state.entries.length === 0) {
+    var entryCount = state.entries ? state.entries.length : 0;
+    var pending = state.pendingSteers || [];
+    if (entryCount === 0 && pending.length === 0) {
       showPlaceholder(t('messages.empty_session'));
       return;
     }
     els.messages.textContent = '';
-    els.messages.appendChild(renderEntries(state.entries));
+    if (entryCount > 0) { els.messages.appendChild(renderEntries(state.entries)); }
+    for (var i = 0; i < pending.length; i++) {
+      els.messages.appendChild(renderPendingSteer(pending[i]));
+    }
     els.messages.scrollTop = els.messages.scrollHeight;
   }
 
   function selectSession(id) {
     if (state.sending) { return; }
     state.currentId = id;
+    state.pendingSteers = [];
     renderSessions();
     var seq = ++state.selectSeq;
     hideAlert(els.chatError);
     state.loadingMessages = true;
     renderMessages();
     return api('GET', '/api/ui/sessions/' + encodeURIComponent(id) + '/messages').then(function (data) {
-      if (seq !== state.selectSeq) { return; }
+      if (seq !== state.selectSeq || state.locked) { return; }
       state.loadingMessages = false;
       state.entries = data && Array.isArray(data.entries) ? data.entries : [];
       if (data && data.session) { updateSession(data.session); }
       renderMessages();
     }).catch(function (err) {
-      if (seq !== state.selectSeq) { return; }
+      if (seq !== state.selectSeq || state.locked) { return; }
+      if (err && err.code === 'HOST_LOCKED') { return; }
       state.loadingMessages = false;
       state.entries = [];
       renderMessages();
@@ -872,10 +1106,12 @@
 
   function loadSessions() {
     return api('GET', '/api/ui/sessions').then(function (data) {
+      if (state.locked) { return undefined; }
       state.sessions = data && Array.isArray(data.sessions) ? data.sessions : [];
       if (state.currentId && !state.sessions.some(function (s) { return s.id === state.currentId; })) {
         state.currentId = null;
         state.entries = [];
+        state.pendingSteers = [];
         state.loadingMessages = false;
       }
       hideAlert(els.sessionsError);
@@ -888,6 +1124,7 @@
       }
       return undefined;
     }).catch(function (err) {
+      if (state.locked || (err && err.code === 'HOST_LOCKED')) { return; }
       showAlert(els.sessionsError, 'sessions.load_failed', { message: formatError(err) });
       renderMessages();
     });
@@ -898,16 +1135,19 @@
     hideAlert(els.chatError);
     hideAlert(els.sessionsError);
     return api('POST', '/api/ui/sessions', { title: '' }).then(function (data) {
+      if (state.locked) { return; }
       var s = data.session;
       state.sessions.unshift(s);
       state.currentId = s.id;
       state.entries = [];
+      state.pendingSteers = [];
       state.loadingMessages = false;
       state.selectSeq++;
       renderSessions();
       renderMessages();
-      els.input.focus();
+      if (els.input) { els.input.focus(); }
     }).catch(function (err) {
+      if (state.locked || (err && err.code === 'HOST_LOCKED')) { return; }
       showAlert(els.sessionsError, 'session.new_failed', { message: formatError(err) });
     });
   }
@@ -920,30 +1160,65 @@
   }
 
   function setSending(on) {
-    state.sending = on;
-    if (els.sendBtn) {
-      els.sendBtn.disabled = on;
-      els.sendBtn.textContent = on ? t('send.sending') : t('send');
-    }
-    if (els.input) { els.input.disabled = on; }
+    state.sending = !!on;
+    if (!on) { state.steering = false; }
+    if (els.sendBtn) { els.sendBtn.disabled = false; }
+    if (els.input) { els.input.disabled = false; }
     if (els.sendingIndicator) { els.sendingIndicator.hidden = !on; }
+    if (els.sendingSteerHint) { els.sendingSteerHint.hidden = !on; }
+    updateSendButtonLabel();
+  }
+
+  function handleSteer() {
+    if (!state.sending || state.steering || !state.currentId) { return; }
+    var text = els.input.value.trim();
+    if (!text) { return; }
+    hideAlert(els.chatError);
+    state.steering = true;
+    var sessionId = state.currentId;
+    return api('POST', '/api/ui/sessions/' + encodeURIComponent(sessionId) + '/steer', { text: text }).then(function () {
+      if (state.locked) { return; }
+      if (state.sending && state.currentId === sessionId) {
+        state.pendingSteers.push(text);
+        if (els.input && els.input.value.trim() === text) {
+          els.input.value = '';
+          autoGrow();
+        }
+        renderMessages();
+      }
+    }).catch(function (err) {
+      if (state.locked || (err && err.code === 'HOST_LOCKED')) { return; }
+      if (err && err.code === 'CONFLICT') {
+        showAlert(els.chatError, 'steer.conflict');
+      } else {
+        showAlert(els.chatError, 'steer.failed', { message: formatError(err) });
+      }
+    }).then(function () {
+      state.steering = false;
+    });
   }
 
   function handleSend() {
-    if (state.sending) { return; }
+    if (state.sending) { return handleSteer(); }
     var text = els.input.value.trim();
     if (!text) { return; }
     hideAlert(els.chatError);
     setSending(true);
+    if (els.input) {
+      els.input.value = '';
+      autoGrow();
+    }
     var sessionId = state.currentId;
     var createdHere = false;
     var chain = Promise.resolve();
     if (!sessionId) {
       chain = api('POST', '/api/ui/sessions', { title: makeTitle(text) }).then(function (data) {
+        if (state.locked) { return; }
         var s = data.session;
         state.sessions.unshift(s);
         state.currentId = s.id;
         state.entries = [];
+        state.pendingSteers = [];
         state.loadingMessages = false;
         state.selectSeq++;
         sessionId = s.id;
@@ -953,19 +1228,126 @@
       });
     }
     return chain.then(function () {
+      if (state.locked) { return null; }
       return api('POST', '/api/ui/sessions/' + encodeURIComponent(sessionId) + '/messages', { text: text });
     }).then(function (data) {
+      if (state.locked || data === null) { return undefined; }
       state.entries = data && Array.isArray(data.entries) ? data.entries : [];
-      els.input.value = '';
-      autoGrow();
+      state.pendingSteers = [];
       renderMessages();
       return loadSessions();
     }).catch(function (err) {
+      if (state.locked || (err && err.code === 'HOST_LOCKED')) { return; }
+      if (els.input && els.input.value === '') {
+        els.input.value = text;
+        autoGrow();
+      }
       showAlert(els.chatError, 'messages.send_failed', { message: formatError(err) });
       if (createdHere) { renderMessages(); }
     }).then(function () {
       setSending(false);
-      if (els.input) { els.input.focus(); }
+      if (els.input && !state.locked) { els.input.focus(); }
+    });
+  }
+
+  function clearSensitiveUi() {
+    if (els.configApiKey) { els.configApiKey.value = ''; }
+    clearPasswordFields();
+    if (els.input) { els.input.value = ''; }
+    if (els.unlockPassword) { els.unlockPassword.value = ''; }
+    if (els.configPanel) { els.configPanel.hidden = true; }
+    hideAlert(els.configMessage);
+    hideAlert(els.securityMessage);
+    hideAlert(els.lockMessage);
+    hideAlert(els.chatError);
+    hideAlert(els.sessionsError);
+    hideAlert(els.unlockError);
+  }
+
+  function showLockScreen() {
+    state.locked = true;
+    state.sessions = [];
+    state.currentId = null;
+    state.entries = [];
+    state.pendingSteers = [];
+    state.config = null;
+    state.configError = null;
+    state.loadingMessages = false;
+    state.selectSeq++;
+    state.exporting = false;
+    state.passwordSaving = false;
+    state.locking = false;
+    setSending(false);
+    clearSensitiveUi();
+    if (els.sessionList) { els.sessionList.textContent = ''; }
+    if (els.messages) { els.messages.textContent = ''; }
+    if (els.statsBar) { els.statsBar.hidden = true; }
+    if (els.exportLog) { els.exportLog.disabled = true; }
+    updateExportButton();
+    updatePasswordMeta();
+    if (els.appShell) { els.appShell.hidden = true; }
+    if (els.lockScreen) { els.lockScreen.hidden = false; }
+    if (els.unlockPassword) {
+      try { els.unlockPassword.focus(); } catch (err) {}
+    }
+  }
+
+  function lockHostNow() {
+    if (state.locking || state.locked) { return; }
+    if (!state.config || !state.config.password_set) { return; }
+    state.locking = true;
+    hideAlert(els.lockMessage);
+    updatePasswordMeta();
+    return api('POST', '/api/ui/lock').then(function () {
+      showLockScreen();
+    }).catch(function (err) {
+      if (err && err.code === 'HOST_LOCKED') {
+        showLockScreen();
+        return;
+      }
+      showAlert(els.lockMessage, 'lock.failed', { message: formatError(err) });
+    }).then(function () {
+      state.locking = false;
+      updatePasswordMeta();
+    });
+  }
+
+  function handleUnlock(ev) {
+    if (ev && typeof ev.preventDefault === 'function') { ev.preventDefault(); }
+    if (state.unlocking) { return; }
+    var password = els.unlockPassword ? els.unlockPassword.value : '';
+    hideAlert(els.unlockError);
+    state.unlocking = true;
+    if (els.unlockBtn) { els.unlockBtn.disabled = true; }
+    api('POST', '/api/ui/unlock', { password: password }).then(function () {
+      state.locked = false;
+      if (els.unlockPassword) { els.unlockPassword.value = ''; }
+      if (els.lockScreen) { els.lockScreen.hidden = true; }
+      if (els.appShell) { els.appShell.hidden = false; }
+      return refreshStatus().then(function (stillLocked) {
+        if (stillLocked) {
+          showLockScreen();
+          return undefined;
+        }
+        return loadConfig().then(function () { return loadSessions(); });
+      });
+    }).catch(function (err) {
+      if (err && err.code === 'HOST_LOCKED') {
+        showLockScreen();
+        return;
+      }
+      if (err && (err.status === 401 || err.code === 'UNAUTHORIZED')) {
+        showAlert(els.unlockError, 'lock.wrong_password');
+      } else {
+        showAlert(els.unlockError, 'lock.failed', { message: formatError(err) });
+      }
+      if (els.unlockPassword) {
+        els.unlockPassword.value = '';
+        try { els.unlockPassword.focus(); } catch (focusErr) {}
+      }
+    }).then(function () {
+      state.unlocking = false;
+      if (els.unlockBtn) { els.unlockBtn.disabled = false; }
     });
   }
 
@@ -977,6 +1359,7 @@
 
   function onGlobalKeydown(ev) {
     if (ev.key !== 'Escape') { return; }
+    if (state.locked) { return; }
     if (els.configPanel && !els.configPanel.hidden) {
       ev.preventDefault();
       closeConfig();
@@ -1007,7 +1390,7 @@
 
   function updateSendButtonLabel() {
     if (!els.sendBtn) { return; }
-    els.sendBtn.textContent = state.sending ? t('send.sending') : t('send');
+    els.sendBtn.textContent = state.sending ? t('send.steer') : t('send');
   }
 
   function handleLocaleChange() {
@@ -1018,6 +1401,9 @@
     refreshAlert(els.chatError);
     refreshAlert(els.sessionsError);
     refreshAlert(els.configMessage);
+    refreshAlert(els.securityMessage);
+    refreshAlert(els.lockMessage);
+    refreshAlert(els.unlockError);
     renderSessions();
     renderMessages();
     updateSendButtonLabel();
@@ -1054,16 +1440,30 @@
     els.configPanel.addEventListener('click', function (ev) {
       if (ev.target === els.configPanel) { closeConfig(); }
     });
+    els.exportLog.addEventListener('click', exportCurrentSession);
+    els.passwordSave.addEventListener('click', handlePasswordSave);
+    els.passwordRemove.addEventListener('click', handlePasswordRemove);
+    els.lockHost.addEventListener('click', lockHostNow);
+    els.unlockForm.addEventListener('submit', handleUnlock);
   }
 
   function startup() {
     bindEls();
     bindEvents();
     setupLanguage();
+    setupTheme();
     autoGrow();
-    refreshStatus();
-    loadConfig();
-    loadSessions();
+    updateExportButton();
+    updatePasswordMeta();
+    updateSendButtonLabel();
+    refreshStatus().then(function (locked) {
+      if (locked) {
+        showLockScreen();
+        return;
+      }
+      loadConfig();
+      loadSessions();
+    });
   }
 
   if (document.readyState === 'loading') {

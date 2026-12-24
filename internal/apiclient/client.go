@@ -179,6 +179,43 @@ func (c *Client) SendMessage(ctx context.Context, sessionID, text string) (wire.
 	return out, err
 }
 
+// SteerMessage injects a user message into an active turn (202 Accepted).
+func (c *Client) SteerMessage(ctx context.Context, sessionID, text string) (wire.SteerResponse, error) {
+	var out wire.SteerResponse
+	path := "/api/v1/sessions/" + url.PathEscape(sessionID) + "/steer"
+	err := c.request(ctx, http.MethodPost, path, true, wire.SteerRequest{Text: text}, &out)
+	return out, err
+}
+
+// ExportSession reads the portable session-log export document.
+func (c *Client) ExportSession(ctx context.Context, sessionID string) (wire.SessionExport, error) {
+	var out wire.SessionExport
+	path := "/api/v1/sessions/" + url.PathEscape(sessionID) + "/export"
+	err := c.do(ctx, http.MethodGet, path, true, &out)
+	return out, err
+}
+
+// UpdatePassword sets, changes or removes the Host lock password.
+func (c *Client) UpdatePassword(ctx context.Context, in wire.PasswordUpdateRequest) (wire.PasswordResponse, error) {
+	var out wire.PasswordResponse
+	err := c.request(ctx, http.MethodPut, "/api/v1/security/password", true, in, &out)
+	return out, err
+}
+
+// Lock switches the Host into the locked state and encrypts its database.
+func (c *Client) Lock(ctx context.Context) (wire.LockResponse, error) {
+	var out wire.LockResponse
+	err := c.do(ctx, http.MethodPost, "/api/v1/lock", true, &out)
+	return out, err
+}
+
+// Unlock verifies the password, decrypts the database and resumes the Host.
+func (c *Client) Unlock(ctx context.Context, password string) (wire.UnlockResponse, error) {
+	var out wire.UnlockResponse
+	err := c.request(ctx, http.MethodPost, "/api/v1/unlock", true, wire.UnlockRequest{Password: password}, &out)
+	return out, err
+}
+
 // DebugString describes the client without exposing its bearer token.
 func (c *Client) DebugString() string {
 	return fmt.Sprintf("mote client %s (%s)", c.BaseURL, c.Protocol)

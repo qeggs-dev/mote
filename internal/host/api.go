@@ -17,6 +17,8 @@ import (
 	"github.com/qeggs-dev/mote/internal/auth"
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/llm"
+	"github.com/qeggs-dev/mote/internal/llm/anthropic"
+	"github.com/qeggs-dev/mote/internal/llm/gemini"
 	"github.com/qeggs-dev/mote/internal/llm/openai"
 	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/store"
@@ -32,11 +34,30 @@ const defaultSystemPrompt = "You are mote, a small local coding agent running in
 type api struct {
 	token        string
 	store        *store.Store
+	dbPath       string
 	startedAt    time.Time
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
 	turnMu       sync.Mutex
 	workdir      string
+
+	// stateMu protects store/locked/passwordSet/password across state changes.
+	// Normal request handlers hold RLock for the whole request; lock/unlock and
+	// password updates run without the read lock and acquire Lock themselves.
+	stateMu     sync.RWMutex
+	locked      bool
+	password    string // in-memory only; never persisted, logged or returned
+	passwordSet bool
+
+	turnsMu     sync.Mutex
+	activeTurns map[string]*activeTurn
+}
+
+// activeTurn is the in-flight Agent turn that may accept steer messages.
+type activeTurn struct {
+	mu     sync.Mutex
+	closed bool
+	steer  chan string
 }
 
 func newAPI(st *store.Store, token string, startedAt time.Time) *api {
@@ -51,13 +72,18 @@ func newAPIWithWorkdir(st *store.Store, token string, startedAt time.Time, workd
 	if abs, err := filepath.Abs(workdir); err == nil {
 		workdir = abs
 	}
-	return &api{
-		token:      token,
-		store:      st,
-		startedAt:  startedAt,
-		shutdownCh: make(chan struct{}),
-		workdir:    workdir,
+	a := &api{
+		token:       token,
+		store:       st,
+		startedAt:   startedAt,
+		shutdownCh:  make(chan struct{}),
+		workdir:     workdir,
+		activeTurns: map[string]*activeTurn{},
 	}
+	if st != nil {
+		a.dbPath = st.Path()
+	}
+	return a
 }
 
 func (a *api) requestShutdown() {
@@ -72,6 +98,35 @@ func (a *api) Handler() http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set(wire.ProtocolHeader, version.Current.String())
 		path := r.URL.Path
+		// These three routes mutate lock/password state and therefore run with
+		// the exclusive state lock acquired inside their handlers.
+		switch path {
+		case "/api/v1/lock":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w, http.MethodPost)
+				return
+			}
+			a.protect(a.handleLock).ServeHTTP(w, r)
+			return
+		case "/api/v1/unlock":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w, http.MethodPost)
+				return
+			}
+			a.protect(a.handleUnlock).ServeHTTP(w, r)
+			return
+		case "/api/v1/security/password":
+			if r.Method != http.MethodPut {
+				methodNotAllowed(w, http.MethodPut)
+				return
+			}
+			a.protect(a.handlePasswordUpdate).ServeHTTP(w, r)
+			return
+		}
+		// Every normal route runs with the read lock so stateMu.Lock in the
+		// lock/unlock handlers waits for in-flight requests (including a turn).
+		a.stateMu.RLock()
+		defer a.stateMu.RUnlock()
 		switch path {
 		case "/version":
 			if r.Method != http.MethodGet {
@@ -139,17 +194,30 @@ func sessionPath(path string) (id, sub string, ok bool) {
 }
 
 func (a *api) routeSession(w http.ResponseWriter, r *http.Request, id, sub string) {
-	if sub != "messages" {
-		writeError(w, http.StatusNotFound, failure.New(failure.NotFound, "no such endpoint: %s", r.URL.Path))
-		return
-	}
-	switch r.Method {
-	case http.MethodGet:
-		a.protect(a.listMessages(id)).ServeHTTP(w, r)
-	case http.MethodPost:
-		a.protect(a.sendMessage(id)).ServeHTTP(w, r)
+	switch sub {
+	case "messages":
+		switch r.Method {
+		case http.MethodGet:
+			a.protect(a.listMessages(id)).ServeHTTP(w, r)
+		case http.MethodPost:
+			a.protect(a.sendMessage(id)).ServeHTTP(w, r)
+		default:
+			methodNotAllowed(w, "GET, POST")
+		}
+	case "steer":
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		a.protect(a.handleSteer(id)).ServeHTTP(w, r)
+	case "export":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, http.MethodGet)
+			return
+		}
+		a.protect(a.handleExport(id)).ServeHTTP(w, r)
 	default:
-		methodNotAllowed(w, "GET, POST")
+		writeError(w, http.StatusNotFound, failure.New(failure.NotFound, "no such endpoint: %s", r.URL.Path))
 	}
 }
 
@@ -180,8 +248,22 @@ func (a *api) protect(next http.HandlerFunc) http.Handler {
 			writeError(w, http.StatusUpgradeRequired, failure.New(failure.ProtocolIncompatible, "%v", err))
 			return
 		}
+		// Security routes are always allowed through authentication; other
+		// protected routes are rejected with 423 while the Host is locked.
+		if !lockedRouteAllowed(r.URL.Path) && a.locked {
+			writeError(w, http.StatusLocked, failure.New(failure.Locked, "host is locked; unlock first"))
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func lockedRouteAllowed(path string) bool {
+	switch path {
+	case "/api/v1/status", "/api/v1/shutdown", "/api/v1/lock", "/api/v1/unlock":
+		return true
+	}
+	return false
 }
 
 func (a *api) handleVersion(w http.ResponseWriter) {
@@ -189,13 +271,18 @@ func (a *api) handleVersion(w http.ResponseWriter) {
 }
 
 func (a *api) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	schema := 0
+	if a.store != nil {
+		schema = a.store.SchemaVersion()
+	}
 	writeJSON(w, http.StatusOK, wire.StatusResponse{
 		Status:        "ok",
 		PID:           os.Getpid(),
 		StartedAt:     a.startedAt.Format(time.RFC3339),
 		Version:       version.App,
 		Protocol:      version.Current,
-		SchemaVersion: a.store.SchemaVersion(),
+		SchemaVersion: schema,
+		Locked:        a.locked,
 	})
 }
 
@@ -204,10 +291,37 @@ func (a *api) handleShutdown(w http.ResponseWriter, _ *http.Request) {
 	a.requestShutdown()
 }
 
+const (
+	llmProtocolOpenAI    = "openai"
+	llmProtocolAnthropic = "anthropic"
+	llmProtocolGemini    = "gemini"
+	maxSystemPromptRunes = 20000
+)
+
 type llmConfig struct {
-	BaseURL string
-	Model   string
-	APIKey  string
+	BaseURL         string
+	Model           string
+	APIKey          string
+	Protocol        string
+	ReasoningEffort string
+	SystemPrompt    string
+	PasswordSet     bool
+}
+
+func validLLMProtocol(v string) bool {
+	switch v {
+	case llmProtocolOpenAI, llmProtocolAnthropic, llmProtocolGemini:
+		return true
+	}
+	return false
+}
+
+func validReasoningEffort(v string) bool {
+	switch v {
+	case "", "low", "medium", "high":
+		return true
+	}
+	return false
 }
 
 func (a *api) readLLMConfig(ctx context.Context) (llmConfig, error) {
@@ -223,7 +337,34 @@ func (a *api) readLLMConfig(ctx context.Context) (llmConfig, error) {
 	if err != nil {
 		return llmConfig{}, err
 	}
-	return llmConfig{BaseURL: base, Model: model, APIKey: key}, nil
+	protocol, _, err := a.store.GetSetting(ctx, store.SettingLLMProtocol)
+	if err != nil {
+		return llmConfig{}, err
+	}
+	if protocol == "" {
+		protocol = llmProtocolOpenAI
+	}
+	effort, _, err := a.store.GetSetting(ctx, store.SettingLLMReasoningEffort)
+	if err != nil {
+		return llmConfig{}, err
+	}
+	prompt, _, err := a.store.GetSetting(ctx, store.SettingSystemPrompt)
+	if err != nil {
+		return llmConfig{}, err
+	}
+	return llmConfig{
+		BaseURL: base, Model: model, APIKey: key,
+		Protocol: protocol, ReasoningEffort: effort, SystemPrompt: prompt,
+		PasswordSet: a.passwordSet,
+	}, nil
+}
+
+func configResponseOf(cfg llmConfig) wire.ConfigResponse {
+	return wire.ConfigResponse{
+		BaseURL: cfg.BaseURL, Model: cfg.Model, APIKeySet: cfg.APIKey != "",
+		Protocol: cfg.Protocol, ReasoningEffort: cfg.ReasoningEffort,
+		SystemPrompt: cfg.SystemPrompt, PasswordSet: cfg.PasswordSet,
+	}
 }
 
 func (a *api) handleGetConfig(w http.ResponseWriter, r *http.Request) {
@@ -232,7 +373,7 @@ func (a *api) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, wire.ConfigResponse{BaseURL: cfg.BaseURL, Model: cfg.Model, APIKeySet: cfg.APIKey != ""})
+	writeJSON(w, http.StatusOK, configResponseOf(cfg))
 }
 
 func validLLMBaseURL(raw string) bool {
@@ -261,16 +402,64 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if err := a.store.SetSetting(ctx, store.SettingLLMBaseURL, in.BaseURL); err != nil {
+	existing, err := a.readLLMConfig(ctx)
+	if err != nil {
 		writeFailure(w, err)
 		return
 	}
-	if err := a.store.SetSetting(ctx, store.SettingLLMModel, in.Model); err != nil {
-		writeFailure(w, err)
-		return
+	protocol := existing.Protocol
+	if p := strings.ToLower(strings.TrimSpace(in.Protocol)); p != "" {
+		if !validLLMProtocol(p) {
+			writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "protocol must be openai, anthropic or gemini"))
+			return
+		}
+		protocol = p
+	}
+	effort := existing.ReasoningEffort
+	effortChanged := false
+	if in.ReasoningEffort != nil {
+		candidate := strings.ToLower(strings.TrimSpace(*in.ReasoningEffort))
+		if !validReasoningEffort(candidate) {
+			writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "reasoning_effort must be empty, low, medium or high"))
+			return
+		}
+		effort = candidate
+		effortChanged = true
+	}
+	systemPrompt := existing.SystemPrompt
+	if in.SystemPrompt != nil {
+		candidate := strings.TrimSpace(*in.SystemPrompt)
+		if len([]rune(candidate)) > maxSystemPromptRunes {
+			writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "system_prompt must be at most %d characters", maxSystemPromptRunes))
+			return
+		}
+		systemPrompt = candidate
+	}
+	// All validation passed; apply the update.
+	for _, kv := range []struct{ key, value string }{
+		{store.SettingLLMBaseURL, in.BaseURL},
+		{store.SettingLLMModel, in.Model},
+		{store.SettingLLMProtocol, protocol},
+	} {
+		if err := a.store.SetSetting(ctx, kv.key, kv.value); err != nil {
+			writeFailure(w, err)
+			return
+		}
 	}
 	if in.APIKey != "" {
 		if err := a.store.SetSetting(ctx, store.SettingLLMAPIKey, in.APIKey); err != nil {
+			writeFailure(w, err)
+			return
+		}
+	}
+	if effortChanged {
+		if err := a.store.SetSetting(ctx, store.SettingLLMReasoningEffort, effort); err != nil {
+			writeFailure(w, err)
+			return
+		}
+	}
+	if in.SystemPrompt != nil {
+		if err := a.store.SetSetting(ctx, store.SettingSystemPrompt, systemPrompt); err != nil {
 			writeFailure(w, err)
 			return
 		}
@@ -280,7 +469,7 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, wire.ConfigResponse{BaseURL: cfg.BaseURL, Model: cfg.Model, APIKeySet: cfg.APIKey != ""})
+	writeJSON(w, http.StatusOK, configResponseOf(cfg))
 }
 
 func (a *api) handleListSessions(w http.ResponseWriter, r *http.Request) {
@@ -340,6 +529,21 @@ func (a *api) listMessages(id string) http.HandlerFunc {
 	}
 }
 
+const toolDescriptionRequirement = "Every tool call must include a non-empty, single-line `description` parameter stating the purpose of that call (max 500 characters); tool results begin with a Purpose line."
+
+func buildLLMProvider(cfg llmConfig) (llm.Provider, error) {
+	switch cfg.Protocol {
+	case "", llmProtocolOpenAI:
+		return openai.New(openai.Config{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, Model: cfg.Model, ReasoningEffort: cfg.ReasoningEffort}), nil
+	case llmProtocolAnthropic:
+		return anthropic.New(anthropic.Config{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, Model: cfg.Model, ReasoningEffort: cfg.ReasoningEffort}), nil
+	case llmProtocolGemini:
+		return gemini.New(gemini.Config{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, Model: cfg.Model, ReasoningEffort: cfg.ReasoningEffort}), nil
+	default:
+		return nil, failure.New(failure.ConfigurationRequired, "unsupported LLM protocol %q", cfg.Protocol)
+	}
+}
+
 func (a *api) buildAgent(ctx context.Context) (*agent.Agent, error) {
 	cfg, err := a.readLLMConfig(ctx)
 	if err != nil {
@@ -348,13 +552,22 @@ func (a *api) buildAgent(ctx context.Context) (*agent.Agent, error) {
 	if cfg.BaseURL == "" || cfg.Model == "" {
 		return nil, failure.New(failure.ConfigurationRequired, "LLM endpoint is not configured; set base_url and model through PUT /api/v1/config")
 	}
-	prov := openai.New(openai.Config{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, Model: cfg.Model})
+	prov, err := buildLLMProvider(cfg)
+	if err != nil {
+		return nil, err
+	}
 	registry := agent.NewRegistry(files.New(a.workdir).Tools()...)
+	systemPrompt := defaultSystemPrompt
+	if custom := strings.TrimSpace(cfg.SystemPrompt); custom != "" {
+		// A custom initial prompt replaces the default persona/workspace text
+		// but the tool-call description requirement still applies.
+		systemPrompt = custom + "\n\n" + toolDescriptionRequirement
+	}
 	return agent.New(agent.Options{
 		Provider:     prov,
 		Store:        a.store,
 		Tools:        registry,
-		SystemPrompt: defaultSystemPrompt,
+		SystemPrompt: systemPrompt,
 		MaxSteps:     defaultMaxSteps,
 	})
 }
@@ -383,7 +596,9 @@ func (a *api) sendMessage(id string) http.HandlerFunc {
 			writeFailure(w, err)
 			return
 		}
-		result, err := ag.Send(ctx, id, text)
+		turn := a.registerTurn(id)
+		defer a.unregisterTurn(id, turn)
+		result, err := ag.SendWithSteer(ctx, id, text, turn.steer)
 		if err != nil {
 			writeFailure(w, err)
 			return
@@ -439,6 +654,10 @@ func statusForFailure(err error) int {
 		return http.StatusNotFound
 	case failure.Unauthorized:
 		return http.StatusUnauthorized
+	case failure.Conflict:
+		return http.StatusConflict
+	case failure.Locked:
+		return http.StatusLocked
 	}
 	return http.StatusInternalServerError
 }

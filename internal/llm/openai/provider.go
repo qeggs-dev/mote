@@ -21,10 +21,11 @@ const (
 
 // Config configures a Provider.
 type Config struct {
-	BaseURL    string
-	APIKey     string
-	Model      string
-	HTTPClient *http.Client
+	BaseURL         string
+	APIKey          string
+	Model           string
+	ReasoningEffort string
+	HTTPClient      *http.Client
 }
 
 // Provider calls an OpenAI-compatible /chat/completions endpoint.
@@ -75,11 +76,12 @@ type wireToolFunction struct {
 }
 
 type chatRequest struct {
-	Model     string        `json:"model"`
-	Messages  []wireMessage `json:"messages"`
-	Tools     []wireTool    `json:"tools,omitempty"`
-	Stream    bool          `json:"stream"`
-	MaxTokens int           `json:"max_tokens,omitempty"`
+	Model           string        `json:"model"`
+	Messages        []wireMessage `json:"messages"`
+	Tools           []wireTool    `json:"tools,omitempty"`
+	Stream          bool          `json:"stream"`
+	MaxTokens       int           `json:"max_tokens,omitempty"`
+	ReasoningEffort string        `json:"reasoning_effort,omitempty"`
 }
 
 type promptTokensDetails struct {
@@ -147,10 +149,11 @@ func (p *Provider) Chat(ctx context.Context, req llm.Request) (llm.Response, err
 	}
 
 	payload := chatRequest{
-		Model:     model,
-		Messages:  make([]wireMessage, 0, len(req.Messages)),
-		Stream:    false,
-		MaxTokens: req.MaxOutputTokens,
+		Model:           model,
+		Messages:        make([]wireMessage, 0, len(req.Messages)),
+		Stream:          false,
+		MaxTokens:       req.MaxOutputTokens,
+		ReasoningEffort: strings.TrimSpace(p.cfg.ReasoningEffort),
 	}
 	for _, m := range req.Messages {
 		wm := wireMessage{

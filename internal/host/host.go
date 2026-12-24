@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -44,22 +45,37 @@ func Run(ctx context.Context, opts Options) error {
 		opts.Stderr = os.Stderr
 	}
 
-	st, err := store.Open(opts.DBPath)
+	encrypted, err := store.IsEncryptedFile(opts.DBPath)
 	if err != nil {
-		return err
+		return failure.Wrap(failure.DBPathInvalid, err, "inspect database encryption")
 	}
-	closed := false
-	closeStore := func() {
-		if !closed {
-			closed = true
-			_ = st.Close()
+	var api *api
+	if encrypted {
+		// A locked database is waiting for POST /api/v1/unlock before any
+		// SQLite connection is opened. /status still works while locked.
+		api = newLockedAPI(opts.DBPath, opts.Token, time.Now().UTC())
+	} else {
+		st, err := store.Open(opts.DBPath)
+		if err != nil {
+			return err
+		}
+		api = newAPI(st, opts.Token, time.Now().UTC())
+	}
+	storageClosed := false
+	closeStorage := func() {
+		if storageClosed {
+			return
+		}
+		storageClosed = true
+		if err := api.shutdownStorage(); err != nil {
+			_, _ = fmt.Fprintf(opts.Stderr, "mote host: shutdown storage: %v\n", err)
 		}
 	}
-	defer closeStore()
+	defer closeStorage()
 
-	api := newAPI(st, opts.Token, time.Now().UTC())
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
+		closeStorage()
 		return failure.Wrap(failure.HostStartFailed, err, "listen on loopback")
 	}
 	srv := &http.Server{
@@ -97,5 +113,6 @@ func Run(ctx context.Context, opts Options) error {
 			runErr = failure.Wrap(failure.HostShutdownFailed, err, "shut down http server")
 		}
 	}
+	closeStorage()
 	return runErr
 }

@@ -88,3 +88,51 @@ func cssDecl(block, name string) string {
 	}
 	return strings.TrimSpace(m[1])
 }
+
+// TestThemeExplicitDataThemeOverrides verifies that the persisted app.js
+// preference (html[data-theme]) truly overrides the OS media query in both
+// directions: an explicit dark choice repeats the whole DSH dark token set and
+// an explicit light choice blocks the dark media query while forcing light
+// browser controls. The system media rule must not apply to explicit choices.
+func TestThemeExplicitDataThemeOverrides(t *testing.T) {
+	darkSelector := `html[data-theme="dark"] {`
+	darkAt := strings.Index(appCSS, darkSelector)
+	if darkAt < 0 {
+		t.Fatal("app.css missing the explicit html[data-theme=dark] token block")
+	}
+	explicitDark := appCSS[darkAt:]
+	wantDark := map[string]string{
+		"--bg":            "#151517",
+		"--surface":       "#1b1b1c",
+		"--card":          "#232324",
+		"--ink":           "#f9fafb",
+		"--ink-secondary": "#cfd3d6",
+		"--muted":         "#adb2b8",
+		"--accent":        "#7aaaff",
+		"--accent-soft":   "#34415b",
+		"--ok":            "#22c55e",
+		"--err":           "#f25a5a",
+	}
+	for name, want := range wantDark {
+		if got := cssDecl(explicitDark, name); !strings.EqualFold(got, want) {
+			t.Errorf("explicit dark %s = %q, want %q", name, got, want)
+		}
+	}
+	if !strings.Contains(explicitDark, "color-scheme: dark;") {
+		t.Error("explicit dark theme must force color-scheme: dark")
+	}
+	if !strings.Contains(appCSS, `html[data-theme="light"] { color-scheme: light; }`) {
+		t.Error("explicit light theme must override color-scheme: light")
+	}
+	mediaAt := strings.Index(appCSS, "@media (prefers-color-scheme: dark)")
+	if mediaAt < 0 || mediaAt > darkAt {
+		t.Fatal("dark media block must precede the explicit data-theme override block")
+	}
+	mediaBlock := appCSS[mediaAt:darkAt]
+	if !strings.Contains(mediaBlock, `html:not([data-theme="light"]):not([data-theme="dark"])`) {
+		t.Error("system dark media rule must skip html nodes with an explicit light/dark data-theme")
+	}
+	if strings.Contains(mediaBlock, "  :root {") {
+		t.Error("system dark media rule must not clobber explicit data-theme choices via :root")
+	}
+}

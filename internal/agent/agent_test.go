@@ -776,3 +776,47 @@ func TestSendRecordsProviderDurationAndCacheUsage(t *testing.T) {
 		t.Fatalf("logged duration_ms = %d, want positive", assistant.DurationMs)
 	}
 }
+
+// TestSendWithSteerInjectsAtStepBoundary covers a steer that arrives during a
+// provider call whose response had no tool calls: it must still be appended as
+// a user/message and trigger another provider step before the turn finishes.
+func TestSendWithSteerInjectsAtStepBoundary(t *testing.T) {
+	st := &fakeStore{}
+	steer := make(chan string, 1)
+	p := &fakeProvider{fn: func(ctx context.Context, call int, req llm.Request) (llm.Response, error) {
+		if call == 0 {
+			steer <- "also check notes.txt"
+			return textResp("first answer", llm.Usage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6}), nil
+		}
+		return textResp("handled steer", llm.Usage{PromptTokens: 9, CompletionTokens: 3, TotalTokens: 12}), nil
+	}}
+	a, err := agent.New(agent.Options{Provider: p, Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.SendWithSteer(context.Background(), "ses_steer", "start", steer)
+	if err != nil {
+		t.Fatalf("SendWithSteer: %v", err)
+	}
+	if res.Content != "handled steer" || res.Steps != 2 || p.callCount() != 2 {
+		t.Fatalf("result = %+v, provider calls=%d", res, p.callCount())
+	}
+	entries := st.logEntries()
+	if len(entries) != 4 || entries[0].Type != sessionlog.TypeUser || entries[1].Type != sessionlog.TypeAssistant || entries[2].Type != sessionlog.TypeUser || entries[3].Type != sessionlog.TypeAssistant {
+		t.Fatalf("steer log order = %+v", entries)
+	}
+	var steered sessionlog.UserMessageData
+	if err := sessionlog.DecodeData(entries[2], &steered); err != nil || steered.Text != "also check notes.txt" {
+		t.Fatalf("steered user entry = %+v, err=%v", steered, err)
+	}
+	second := p.request(1)
+	found := false
+	for _, m := range second.Messages {
+		if m.Role == llm.RoleUser && m.Content == "also check notes.txt" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("second provider request missing steered message: %+v", second.Messages)
+	}
+}

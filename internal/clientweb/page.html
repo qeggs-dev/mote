@@ -10,7 +10,7 @@
 <script defer src="/assets/app.js"></script>
 </head>
 <body>
-<div class="app">
+<div class="app" id="app-shell">
   <header class="topbar">
     <div class="brand">
       <h1>mote</h1>
@@ -28,7 +28,8 @@
       </dl>
     </div>
     <select id="lang-select" class="lang-select" aria-label="语言" data-i18n-aria-label="lang.label"></select>
-    <button type="button" id="config-open" class="btn ghost" data-i18n="config.open">配置</button>
+    <button type="button" id="export-log" class="btn ghost" disabled data-i18n="export.button">导出会话日志</button>
+    <button type="button" id="config-open" class="btn ghost" data-i18n="config.open">设置</button>
   </header>
 
   <div class="workspace">
@@ -55,7 +56,7 @@
           <textarea id="message-input" rows="1" placeholder="输入消息… Enter 发送，Shift+Enter 换行" data-i18n-placeholder="composer.placeholder" aria-label="消息输入框" data-i18n-aria-label="composer.label"></textarea>
           <button type="submit" id="send-btn" class="btn primary" data-i18n="send">发送</button>
         </form>
-        <div class="progress" id="sending-indicator" role="status" hidden><span class="spinner" aria-hidden="true"></span><span data-i18n="sending.indicator">正在等待 Host 回复…</span></div>
+        <div class="progress" id="sending-indicator" role="status" hidden><span class="spinner" aria-hidden="true"></span><span data-i18n="sending.indicator">正在等待 Host 回复…</span><span class="steer-hint" id="steer-hint" data-i18n="sending.steer_hint" hidden>可继续输入，按 Enter 插话。</span></div>
         <footer class="stats-bar" id="stats-bar" aria-label="会话统计" data-i18n-aria-label="stats.aria_label" hidden>
           <span class="stat-item" id="stat-activity-item">
             <svg class="stat-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"></circle><path d="M8 4.5V8l2.5 1.5"></path></svg>
@@ -82,29 +83,104 @@
 <div class="modal-backdrop" id="config-panel" hidden>
   <section class="modal" role="dialog" aria-modal="true" aria-labelledby="config-title">
     <div class="modal-head">
-      <h2 id="config-title" data-i18n="config.title">LLM 配置</h2>
-      <button type="button" class="btn ghost small" id="config-close" aria-label="关闭配置" data-i18n-aria-label="config.close.label" data-i18n="config.close">关闭</button>
+      <h2 id="config-title" data-i18n="config.title">设置</h2>
+      <button type="button" class="btn ghost small" id="config-close" aria-label="关闭设置" data-i18n-aria-label="config.close.label" data-i18n="config.close">关闭</button>
     </div>
     <form id="config-form" class="config-form" autocomplete="off">
+      <section class="settings-section">
+        <h3 class="settings-heading" data-i18n="config.section_llm">LLM 配置</h3>
+        <label class="field">
+          <span data-i18n="config.protocol">API 协议</span>
+          <select id="config-protocol" name="protocol">
+            <option value="openai" data-i18n="protocol.openai">OpenAI 兼容</option>
+            <option value="anthropic" data-i18n="protocol.anthropic">Anthropic</option>
+            <option value="gemini" data-i18n="protocol.gemini">Google Gemini</option>
+          </select>
+        </label>
+        <label class="field">
+          <span data-i18n="config.base_url">Base URL</span>
+          <input type="text" id="config-base-url" name="base_url" placeholder="https://api.example.com/v1" spellcheck="false">
+        </label>
+        <label class="field">
+          <span data-i18n="config.model">模型</span>
+          <input type="text" id="config-model" name="model" placeholder="gpt-4o-mini" spellcheck="false">
+        </label>
+        <label class="field">
+          <span data-i18n="config.api_key">API Key</span>
+          <input type="password" id="config-api-key" name="api_key" value="" autocomplete="new-password" spellcheck="false">
+          <small id="config-key-hint" class="hint"></small>
+        </label>
+        <p class="hint" data-i18n="config.hint">API Key 输入框始终为空；留空表示保持已保存的 Key 不变。</p>
+        <label class="field">
+          <span data-i18n="config.reasoning">思考强度</span>
+          <select id="config-reasoning" name="reasoning_effort">
+            <option value="" data-i18n="reasoning.default">默认</option>
+            <option value="low" data-i18n="reasoning.low">低</option>
+            <option value="medium" data-i18n="reasoning.medium">中</option>
+            <option value="high" data-i18n="reasoning.high">高</option>
+          </select>
+        </label>
+        <label class="field">
+          <span data-i18n="config.system_prompt">系统提示词</span>
+          <textarea id="config-system-prompt" name="system_prompt" rows="4" placeholder="留空使用内置默认提示词" data-i18n-placeholder="config.system_prompt_placeholder" spellcheck="false"></textarea>
+        </label>
+        <p class="hint" data-i18n="config.system_prompt_hint">留空表示使用内置默认提示词。</p>
+        <p class="form-message" id="config-message" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button type="button" class="btn ghost" id="config-cancel" data-i18n="config.cancel">取消</button>
+          <button type="submit" class="btn primary" id="config-save" data-i18n="config.save">保存配置</button>
+        </div>
+      </section>
+    </form>
+    <section class="settings-section">
+      <h3 class="settings-heading" data-i18n="appearance.title">外观</h3>
       <label class="field">
-        <span data-i18n="config.base_url">Base URL</span>
-        <input type="text" id="config-base-url" name="base_url" placeholder="https://api.example.com/v1" spellcheck="false">
+        <span data-i18n="appearance.theme">主题</span>
+        <select id="config-theme" name="theme">
+          <option value="system" data-i18n="theme.system">跟随系统</option>
+          <option value="light" data-i18n="theme.light">浅色</option>
+          <option value="dark" data-i18n="theme.dark">深色</option>
+        </select>
+      </label>
+      <p class="hint" data-i18n="appearance.hint">主题仅保存在此浏览器中。</p>
+    </section>
+    <section class="settings-section">
+      <h3 class="settings-heading" data-i18n="security.title">安全与锁定</h3>
+      <p class="hint" id="password-status"></p>
+      <label class="field">
+        <span data-i18n="security.current">当前密码</span>
+        <input type="password" id="config-current-password" name="current_password" autocomplete="current-password">
       </label>
       <label class="field">
-        <span data-i18n="config.model">模型</span>
-        <input type="text" id="config-model" name="model" placeholder="gpt-4o-mini" spellcheck="false">
+        <span data-i18n="security.new">新密码</span>
+        <input type="password" id="config-new-password" name="new_password" autocomplete="new-password">
       </label>
-      <label class="field">
-        <span data-i18n="config.api_key">API Key</span>
-        <input type="password" id="config-api-key" name="api_key" value="" autocomplete="new-password" spellcheck="false">
-        <small id="config-key-hint" class="hint"></small>
-      </label>
-      <p class="hint" data-i18n="config.hint">API Key 输入框始终为空；留空表示保持已保存的 Key 不变。</p>
-      <p class="form-message" id="config-message" role="alert" hidden></p>
+      <p class="hint" data-i18n="security.hint">密码仅用于锁定此 Host；保存后输入框会清空。</p>
+      <p class="form-message" id="security-message" role="alert" hidden></p>
       <div class="modal-actions">
-        <button type="button" class="btn ghost" id="config-cancel" data-i18n="config.cancel">取消</button>
-        <button type="submit" class="btn primary" id="config-save" data-i18n="config.save">保存配置</button>
+        <button type="button" class="btn ghost" id="password-remove" data-i18n="security.remove">移除密码</button>
+        <button type="button" class="btn" id="password-save" data-i18n="security.save">保存密码</button>
       </div>
+      <div class="security-lock-row">
+        <button type="button" class="btn danger" id="lock-host" data-i18n="security.lock">立即锁定 Host</button>
+        <span class="hint" id="lock-hint" data-i18n="security.lock_hint_unset">请先设置密码后再锁定。</span>
+      </div>
+      <p class="form-message" id="lock-message" role="alert" hidden></p>
+    </section>
+  </section>
+</div>
+
+<div class="lock-screen" id="lock-screen" hidden>
+  <section class="lock-card" role="dialog" aria-modal="true" aria-labelledby="lock-title">
+    <h2 id="lock-title" data-i18n="lock.title">Host 已锁定</h2>
+    <p class="hint" data-i18n="lock.description">请输入 Host 密码以解锁并恢复会话。</p>
+    <form id="unlock-form" class="lock-form" autocomplete="off">
+      <label class="field">
+        <span data-i18n="lock.password">密码</span>
+        <input type="password" id="unlock-password" name="password" autocomplete="current-password">
+      </label>
+      <p class="form-message" id="unlock-error" role="alert" hidden></p>
+      <button type="submit" class="btn primary" id="unlock-btn" data-i18n="lock.unlock">解锁</button>
     </form>
   </section>
 </div>

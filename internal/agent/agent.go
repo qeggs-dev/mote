@@ -78,6 +78,14 @@ func New(opts Options) (*Agent, error) {
 // is appended as its own log entry; only the model-visible projection is ever
 // loaded into llm.Request messages.
 func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, error) {
+	return a.SendWithSteer(ctx, sessionID, userText, nil)
+}
+
+// SendWithSteer is Send with an optional steering queue. Messages received
+// while a turn is running are appended as user/message log entries at the next
+// step boundary (before the next provider call, or before finishing after a
+// would-be final answer) and become part of the visible history.
+func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, steer <-chan string) (Result, error) {
 	var result Result
 	if ctx == nil {
 		ctx = context.Background()
@@ -97,6 +105,32 @@ func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, e
 	}
 	history = append([]llm.Message(nil), history...)
 
+	// drainSteer appends queued steer messages as soon as the current step is
+	// complete. Appending here (not when the HTTP steer request arrives) keeps
+	// the session log order aligned with the model conversation.
+	drainSteer := func() (bool, error) {
+		if steer == nil {
+			return false, nil
+		}
+		added := false
+		for {
+			select {
+			case text := <-steer:
+				text = strings.TrimSpace(text)
+				if text == "" {
+					continue
+				}
+				if _, err := a.store.AppendLog(ctx, sessionID, sessionlog.TypeUser, sessionlog.UserMessageData{Text: text}); err != nil {
+					return false, fmt.Errorf("agent: append steer message: %w", err)
+				}
+				history = append(history, llm.Message{Role: llm.RoleUser, Content: text})
+				added = true
+			default:
+				return added, nil
+			}
+		}
+	}
+
 	var definitions []llm.ToolSpec
 	if a.tools != nil {
 		definitions = a.tools.Definitions()
@@ -105,6 +139,9 @@ func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, e
 	for step := 0; step < a.maxSteps; step++ {
 		if err := ctx.Err(); err != nil {
 			return result, fmt.Errorf("agent: step %d: %w", step+1, err)
+		}
+		if _, err := drainSteer(); err != nil {
+			return result, err
 		}
 
 		messages := make([]llm.Message, 0, len(history)+1)
@@ -163,8 +200,17 @@ func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, e
 		history = append(history, visible)
 
 		if len(assistant.ToolCalls) == 0 {
-			result.Content = assistant.Content
-			return result, nil
+			// A steer that arrived during the provider call must not be lost just
+			// because this response had no tool calls. Re-run the loop instead.
+			added, err := drainSteer()
+			if err != nil {
+				return result, err
+			}
+			if !added {
+				result.Content = assistant.Content
+				return result, nil
+			}
+			continue
 		}
 
 		for _, call := range assistant.ToolCalls {

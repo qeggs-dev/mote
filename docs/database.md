@@ -60,7 +60,7 @@ BEGIN
 END;
 ```
 
-- `settings`：`llm.base_url`、`llm.model`、`llm.api_key`（明文，按用户设计）。
+- `settings`：`llm.base_url`、`llm.model`、`llm.api_key`、`llm.protocol`、`llm.reasoning_effort`、`system.prompt`。未设置 Host 密码时为明文；设置密码并锁定/正常退出后整个数据库文件加密（见 [security.md](security.md)）。
 - `sessions.id` 形如 `ses_<24 hex>`；`session_log` 是完整的 append-only 会话日志（推理、工具调用/结果与模型可见消息都在其中），详见 [session-log.md](session-log.md)。
 - 时间戳为 UTC RFC3339Nano 文本；`Store.AppendLog` 在同一事务中插入一行并更新 `sessions.updated_at`。没有修改或删除单条日志的 API（数据库触发器拒绝 UPDATE）；删除整个 session 会级联删除其日志。
 - 旧的 `messages` 表已由 schema v3 移除；模型上下文由 `ListModelMessages` 从日志投影得到。
@@ -92,4 +92,4 @@ schema 1 的数据库由新 Host 在事务中迁移到 2，再迁移到 3；sche
 
 ## 安全边界（刻意选择）
 
-所有数据（包括 model API Key、完整日志和思维链）按设计以明文保存在数据库文件中，不做静态加密。请依靠文件系统和用户账户权限保护数据库；不要提交数据库、不要把它放进共享目录。临时 Host 令牌不写入数据库。
+未设置 Host 密码时，所有数据（包括 model API Key、完整日志和思维链）按原设计以明文保存在数据库文件中，不做静态加密。设置密码并锁定或带密码正常退出后，整个数据库文件为 AES-256-GCM 密文（`MOTEDB01` 信封）；解锁后运行的连接使用原路径明文文件，因此仍请依靠文件系统和用户账户权限保护数据库，不要提交数据库或把它放进共享目录。不要手动编辑/复制运行中的数据库；边界说明见 [security.md](security.md)。密码与临时 Host 令牌不写入数据库。

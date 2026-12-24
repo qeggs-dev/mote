@@ -8,18 +8,25 @@ import (
 
 // ConfigResponse is the redacted GET /api/v1/config body.
 type ConfigResponse struct {
-	BaseURL   string `json:"base_url"`
-	Model     string `json:"model"`
-	APIKeySet bool   `json:"api_key_set"`
+	BaseURL         string `json:"base_url"`
+	Model           string `json:"model"`
+	APIKeySet       bool   `json:"api_key_set"`
+	Protocol        string `json:"protocol"`
+	ReasoningEffort string `json:"reasoning_effort"`
+	SystemPrompt    string `json:"system_prompt"`
+	PasswordSet     bool   `json:"password_set"`
 }
 
-// ConfigUpdateRequest is the PUT /api/v1/config body. An empty APIKey keeps
-// the existing key so callers can change the endpoint or model without
-// resending a secret.
+// ConfigUpdateRequest updates model, prompt and reasoning settings. ReasoningEffort
+// and SystemPrompt are pointers so older clients can omit them without clearing a
+// saved value; an explicit JSON null also leaves them unchanged.
 type ConfigUpdateRequest struct {
-	BaseURL string `json:"base_url"`
-	Model   string `json:"model"`
-	APIKey  string `json:"api_key,omitempty"`
+	BaseURL         string  `json:"base_url"`
+	Model           string  `json:"model"`
+	APIKey          string  `json:"api_key,omitempty"`
+	Protocol        string  `json:"protocol,omitempty"`
+	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
+	SystemPrompt    *string `json:"system_prompt,omitempty"`
 }
 
 // SessionListResponse is the GET /api/v1/sessions body.
@@ -63,4 +70,53 @@ type SendMessageResponse struct {
 	Usage     llm.Usage          `json:"usage"`
 	Messages  []llm.Message      `json:"messages"`
 	Entries   []sessionlog.Entry `json:"entries"`
+}
+
+// SteerRequest injects a user message into an in-flight turn at the next step
+// boundary. SteerResponse is returned with 202 Accepted.
+type SteerRequest struct {
+	Text string `json:"text"`
+}
+
+// SteerResponse confirms that a steer message was queued for the active turn.
+type SteerResponse struct {
+	Accepted bool `json:"accepted"`
+}
+
+// SessionExport is the downloadable JSON document for one session log.
+type SessionExport struct {
+	Format     string             `json:"format"`
+	Version    int                `json:"version"`
+	ExportedAt string             `json:"exported_at"`
+	Session    store.Session      `json:"session"`
+	Entries    []sessionlog.Entry `json:"entries"`
+}
+
+// LockResponse is returned by POST /api/v1/lock and POST /api/v1/unlock.
+type LockResponse struct {
+	Locked bool `json:"locked"`
+}
+
+// UnlockRequest carries the password that decrypts the locked database.
+type UnlockRequest struct {
+	Password string `json:"password"`
+}
+
+// UnlockResponse is the successful POST /api/v1/unlock body.
+type UnlockResponse struct {
+	Locked bool `json:"locked"`
+}
+
+// PasswordUpdateRequest sets, changes or removes the Host password. A non-empty
+// NewPassword enables database encryption for subsequent locks/shutdowns; an
+// empty NewPassword removes the password. CurrentPassword is required whenever
+// a password is already set.
+type PasswordUpdateRequest struct {
+	CurrentPassword string `json:"current_password,omitempty"`
+	NewPassword     string `json:"new_password"`
+}
+
+// PasswordResponse is returned after a password update.
+type PasswordResponse struct {
+	PasswordSet bool `json:"password_set"`
 }

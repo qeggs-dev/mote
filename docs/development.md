@@ -64,6 +64,7 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 - `internal/clientweb`：cookie 登录/CSRF/XSS、浏览器 API 全流程、静态资源（含 `/assets/i18n.js`）、`Run` 的 URL 打印与停止；日志渲染测试检查工具调用+结果在同一折叠、思维链单行预览（换行扁平化、超宽省略）及展开多行原文、单调直角卡片、description 操作描述展示与旧数据回退、底部统计栏的聚合/格式化/语言切换断言；`i18n_test.go` 校验 12 语言、key/占位符一致性、别名/优先级/持久化与 Node DOM 语言切换。
 - `internal/e2e` 的 `TestMain` 在 Go 临时目录编译一次 `./cmd/mote`；现有测试含 CLI 全链路、预检失败、锁竞争、同 cwd 多数据库，`TestAgentEditsWorkspaceFileThroughCLI`（真实二进制 + CLI + 假 Provider → `edit_file` 改写文件，模型可见 4 条消息 + 5 行完整日志且 reasoning 不进入请求）和 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`（真实 Host 进程 + WebUI 浏览器 API + 假 Provider → 编辑文件，校验 entries、cache usage、duration_ms 与统计栏 DOM 数值）。
 - 可选真实浏览器冒烟：设置 `MOTE_EDGE_PATH`（以及可选的 `MOTE_WEBUI_SCREENSHOT`、`MOTE_EDGE_FORCE_DARK=1`）后只跑该测试；默认测试不依赖浏览器，未设置时该分支不执行。`internal/clientweb/theme_test.go` 校验 DSH 亮白/暗色 token 与旧暖色不得回归。
+- 阶段 8：`internal/llm/anthropic` / `internal/llm/gemini` 用 httptest 测多协议请求/响应/工具调用/thinking/usage cache；`internal/store/encrypt_test.go` 测加解密往返/错密码不改文件/重复加密；`internal/host` 测 config 新字段验证、密码锁定/解锁（含模拟重启与真正 `Run` 加密库启动）、Host 退出重加密、steer 队列/409、Session Log 导出；`internal/clientweb/settings_runtime_test.go` 的 Node mock DOM 覆盖设置保存、主题、锁定屏、插话与导出。
 - 测试里的错误码断言用 `failure.CodeOf`；不要匹配 message 文本。
 
 ## 加入新的角色模块
@@ -83,4 +84,4 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 - 不引入 CGO、不引入 Web 框架；路由用 `net/http`。
 - 所有状态写入都由 Host 执行；Client 无状态、只走 HTTP。
 - 启动预检只读；任何写 schema 的动作在 Host 取到独占锁后进行。
-- 数据库中的数据和 Key 按设计为明文；不要把它改成隐式加密而改变“删文件即清空”的语义。
+- 不设置密码时数据库和 Key 按设计为明文（删除数据库文件仍清空全部）；只有用户显式设置 Host 密码后才在锁定/正常退出时加密整个数据库文件（`internal/store/encrypt.go`，AES-256-GCM + PBKDF2），不要改成默认隐式加密。

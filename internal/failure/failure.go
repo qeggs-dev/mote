@@ -41,6 +41,8 @@ const (
 	BadRequest            Code = "BAD_REQUEST"
 	NotFound              Code = "NOT_FOUND"
 	MethodNotAllowed      Code = "METHOD_NOT_ALLOWED"
+	Conflict              Code = "CONFLICT"
+	Locked                Code = "HOST_LOCKED"
 )
 
 // Error is a mote failure. Message is for humans; Code is for programs.

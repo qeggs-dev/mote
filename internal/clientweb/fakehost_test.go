@@ -24,6 +24,7 @@ const (
 	fakeHostPID = 4242
 	fakeAPIKey  = "sk-host-stored-secret-7f3a"
 	newAPIKey   = "sk-updated-agent-secret-b91c"
+	fakeNewPass = "correct horse battery staple"
 )
 
 // hostEvent is one request observed by the fake Host.
@@ -41,27 +42,35 @@ type fakeHost struct {
 	t   *testing.T
 	srv *httptest.Server
 
-	mu       sync.Mutex
-	events   []hostEvent
-	sessions []store.Session
-	entries  map[string][]sessionlog.Entry
-	baseURL  string
-	model    string
-	apiKey   string
-	nextID   int
-	errors   map[string]*failure.Error
+	mu              sync.Mutex
+	events          []hostEvent
+	sessions        []store.Session
+	entries         map[string][]sessionlog.Entry
+	baseURL         string
+	model           string
+	apiKey          string
+	protocol        string
+	reasoningEffort string
+	systemPrompt    string
+	password        string
+	locked          bool
+	activeTurns     map[string]bool
+	nextID          int
+	errors          map[string]*failure.Error
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
 	t.Helper()
 	f := &fakeHost{
-		t:       t,
-		entries: map[string][]sessionlog.Entry{},
-		baseURL: "https://llm.example.test/v1",
-		model:   "test-model",
-		apiKey:  fakeAPIKey,
-		nextID:  1,
-		errors:  map[string]*failure.Error{},
+		t:           t,
+		entries:     map[string][]sessionlog.Entry{},
+		baseURL:     "https://llm.example.test/v1",
+		model:       "test-model",
+		apiKey:      fakeAPIKey,
+		protocol:    "openai",
+		activeTurns: map[string]bool{},
+		nextID:      1,
+		errors:      map[string]*failure.Error{},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serveHTTP))
 	t.Cleanup(f.srv.Close)
@@ -123,6 +132,31 @@ func (f *fakeHost) configSnapshot() (baseURL, model, apiKey string) {
 	return f.baseURL, f.model, f.apiKey
 }
 
+// configRuntimeSnapshot returns the settings added in phase 8.
+func (f *fakeHost) configRuntimeSnapshot() (protocol, reasoningEffort, systemPrompt string, passwordSet bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.protocol, f.reasoningEffort, f.systemPrompt, f.password != ""
+}
+
+func (f *fakeHost) setActiveTurn(id string, active bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.activeTurns[id] = active
+}
+
+func (f *fakeHost) setPassword(password string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.password = password
+}
+
+func (f *fakeHost) setLocked(locked bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.locked = locked
+}
+
 func (f *fakeHost) findSessionLocked(id string) (store.Session, bool) {
 	for _, s := range f.sessions {
 		if s.ID == id {
@@ -158,16 +192,34 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeTestError(w, http.StatusInternalServerError, injected)
 		return
 	}
+	f.mu.Lock()
+	locked := f.locked
+	f.mu.Unlock()
+	if locked && !(r.Method == http.MethodGet && path == "/api/v1/status") && !(r.Method == http.MethodPost && path == "/api/v1/unlock") {
+		writeTestError(w, http.StatusLocked, failure.New(failure.Locked, "host is locked"))
+		return
+	}
 
 	switch {
 	case r.Method == http.MethodGet && path == "/api/v1/status":
+		f.mu.Lock()
+		locked = f.locked
+		schema := 2
+		if locked {
+			schema = 0
+		}
+		f.mu.Unlock()
 		writeTestJSON(w, http.StatusOK, wire.StatusResponse{
 			Status: "ok", PID: fakeHostPID, StartedAt: "2026-01-02T03:04:05Z",
-			Version: fakeHostVer, Protocol: version.Current, SchemaVersion: 2,
+			Version: fakeHostVer, Protocol: version.Current, SchemaVersion: schema, Locked: locked,
 		})
 	case r.Method == http.MethodGet && path == "/api/v1/config":
 		f.mu.Lock()
-		cfg := wire.ConfigResponse{BaseURL: f.baseURL, Model: f.model, APIKeySet: f.apiKey != ""}
+		cfg := wire.ConfigResponse{
+			BaseURL: f.baseURL, Model: f.model, APIKeySet: f.apiKey != "",
+			Protocol: f.protocol, ReasoningEffort: f.reasoningEffort, SystemPrompt: f.systemPrompt,
+			PasswordSet: f.password != "",
+		}
 		f.mu.Unlock()
 		writeTestJSON(w, http.StatusOK, cfg)
 	case r.Method == http.MethodPut && path == "/api/v1/config":
@@ -183,15 +235,83 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "base_url and model are required"))
 			return
 		}
+		if in.Protocol != "" && in.Protocol != "openai" && in.Protocol != "anthropic" && in.Protocol != "gemini" {
+			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "unsupported protocol"))
+			return
+		}
+		if in.ReasoningEffort != nil {
+			switch *in.ReasoningEffort {
+			case "", "low", "medium", "high":
+			default:
+				writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid reasoning_effort"))
+				return
+			}
+		}
 		f.mu.Lock()
 		f.baseURL = in.BaseURL
 		f.model = in.Model
 		if in.APIKey != "" {
 			f.apiKey = in.APIKey
 		}
-		cfg := wire.ConfigResponse{BaseURL: f.baseURL, Model: f.model, APIKeySet: f.apiKey != ""}
+		if in.Protocol != "" {
+			f.protocol = in.Protocol
+		}
+		if in.ReasoningEffort != nil {
+			f.reasoningEffort = *in.ReasoningEffort
+		}
+		if in.SystemPrompt != nil {
+			f.systemPrompt = *in.SystemPrompt
+		}
+		cfg := wire.ConfigResponse{
+			BaseURL: f.baseURL, Model: f.model, APIKeySet: f.apiKey != "",
+			Protocol: f.protocol, ReasoningEffort: f.reasoningEffort, SystemPrompt: f.systemPrompt,
+			PasswordSet: f.password != "",
+		}
 		f.mu.Unlock()
 		writeTestJSON(w, http.StatusOK, cfg)
+	case r.Method == http.MethodPut && path == "/api/v1/security/password":
+		var in wire.PasswordUpdateRequest
+		if err := json.Unmarshal(bodyBytes, &in); err != nil {
+			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid JSON request body"))
+			return
+		}
+		f.mu.Lock()
+		if f.password != "" && in.CurrentPassword != f.password {
+			f.mu.Unlock()
+			writeTestError(w, http.StatusUnauthorized, failure.New(failure.Unauthorized, "current password is incorrect"))
+			return
+		}
+		f.password = in.NewPassword
+		set := f.password != ""
+		f.mu.Unlock()
+		writeTestJSON(w, http.StatusOK, wire.PasswordResponse{PasswordSet: set})
+	case r.Method == http.MethodPost && path == "/api/v1/lock":
+		f.mu.Lock()
+		if f.password == "" {
+			f.mu.Unlock()
+			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "a password must be set before locking"))
+			return
+		}
+		f.locked = true
+		f.mu.Unlock()
+		writeTestJSON(w, http.StatusOK, wire.LockResponse{Locked: true})
+	case r.Method == http.MethodPost && path == "/api/v1/unlock":
+		var in wire.UnlockRequest
+		if err := json.Unmarshal(bodyBytes, &in); err != nil {
+			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid JSON request body"))
+			return
+		}
+		f.mu.Lock()
+		ok := f.password != "" && in.Password == f.password
+		if ok {
+			f.locked = false
+		}
+		f.mu.Unlock()
+		if !ok {
+			writeTestError(w, http.StatusUnauthorized, failure.New(failure.Unauthorized, "incorrect password"))
+			return
+		}
+		writeTestJSON(w, http.StatusOK, wire.UnlockResponse{Locked: false})
 	case r.Method == http.MethodGet && path == "/api/v1/sessions":
 		f.mu.Lock()
 		list := append([]store.Session{}, f.sessions...)
@@ -224,6 +344,58 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		writeTestJSON(w, http.StatusCreated, wire.SessionResponse{Session: sess})
 	default:
+		if id, ok := testSessionActionPath(path, "steer"); ok {
+			if r.Method != http.MethodPost {
+				writeTestError(w, http.StatusMethodNotAllowed, failure.New(failure.MethodNotAllowed, "method not allowed"))
+				return
+			}
+			var in wire.SteerRequest
+			if err := json.Unmarshal(bodyBytes, &in); err != nil {
+				writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid JSON request body"))
+				return
+			}
+			text := strings.TrimSpace(in.Text)
+			if text == "" {
+				writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "text is required"))
+				return
+			}
+			f.mu.Lock()
+			_, found := f.findSessionLocked(id)
+			active := f.activeTurns[id]
+			f.mu.Unlock()
+			if !found {
+				writeTestError(w, http.StatusNotFound, failure.New(failure.NotFound, "session not found: %s", id))
+				return
+			}
+			if !active {
+				writeTestError(w, http.StatusConflict, failure.New(failure.Conflict, "no active turn"))
+				return
+			}
+			writeTestJSON(w, http.StatusAccepted, wire.SteerResponse{Accepted: true})
+			return
+		}
+		if id, ok := testSessionActionPath(path, "export"); ok {
+			if r.Method != http.MethodGet {
+				writeTestError(w, http.StatusMethodNotAllowed, failure.New(failure.MethodNotAllowed, "method not allowed"))
+				return
+			}
+			f.mu.Lock()
+			sess, found := f.findSessionLocked(id)
+			entries := append([]sessionlog.Entry{}, f.entries[id]...)
+			f.mu.Unlock()
+			if !found {
+				writeTestError(w, http.StatusNotFound, failure.New(failure.NotFound, "session not found: %s", id))
+				return
+			}
+			if entries == nil {
+				entries = []sessionlog.Entry{}
+			}
+			writeTestJSON(w, http.StatusOK, wire.SessionExport{
+				Format: "mote-session-log", Version: 1, ExportedAt: "2026-01-06T07:08:09Z",
+				Session: sess, Entries: entries,
+			})
+			return
+		}
 		id, ok := testSessionMessagesID(path)
 		if !ok {
 			writeTestError(w, http.StatusNotFound, failure.New(failure.NotFound, "no such endpoint: %s", path))
@@ -300,6 +472,16 @@ func testSessionMessagesID(path string) (string, bool) {
 	}
 	id, tail, ok := strings.Cut(rest, "/")
 	return id, ok && id != "" && tail == "messages"
+}
+
+// testSessionActionPath mirrors one-phase-8 Host session subresource route.
+func testSessionActionPath(path, action string) (string, bool) {
+	rest, ok := strings.CutPrefix(path, "/api/v1/sessions/")
+	if !ok {
+		return "", false
+	}
+	id, tail, ok := strings.Cut(rest, "/")
+	return id, ok && id != "" && tail == action
 }
 
 func writeTestJSON(w http.ResponseWriter, status int, v any) {
