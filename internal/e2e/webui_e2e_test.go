@@ -35,7 +35,7 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	toolCall := `{"id":"chatcmpl-web-tool","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"I should change greeting.txt to hello webui.","tool_calls":[{"id":"call_web_edit","type":"function","function":{"name":"edit_file","arguments":"{\"description\":\"Update greeting.txt to say hello webui\",\"path\":\"greeting.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello webui\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+	toolCall := `{"id":"chatcmpl-web-tool","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"I should change greeting.txt to hello webui.\nIt currently says hello world.\nThen I will replace the line, verify the file, and report the result.\nThis additional sentence makes the single-line preview long enough that the summary must show an ellipsis instead of wrapping onto a second visual line.","tool_calls":[{"id":"call_web_edit","type":"function","function":{"name":"edit_file","arguments":"{\"description\":\"Update greeting.txt to say hello webui\",\"path\":\"greeting.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello webui\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
 	final := `{"id":"chatcmpl-web-final","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"WebUI 已编辑 greeting.txt。","reasoning_content":"The edit succeeded; report it."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}`
 	var mu sync.Mutex
 	var bodies []map[string]any
@@ -226,7 +226,7 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 	}
 	assertLogEntryTypes(t, sent.Entries)
 	var firstReasoning sessionlog.AssistantMessageData
-	if err := sessionlog.DecodeData(sent.Entries[1], &firstReasoning); err != nil || firstReasoning.Reasoning != "I should change greeting.txt to hello webui." || len(firstReasoning.ToolCalls) != 1 {
+	if err := sessionlog.DecodeData(sent.Entries[1], &firstReasoning); err != nil || firstReasoning.Reasoning != "I should change greeting.txt to hello webui.\nIt currently says hello world.\nThen I will replace the line, verify the file, and report the result.\nThis additional sentence makes the single-line preview long enough that the summary must show an ellipsis instead of wrapping onto a second visual line." || len(firstReasoning.ToolCalls) != 1 {
 		t.Fatalf("first assistant log entry = %+v, %v", firstReasoning, err)
 	}
 	var toolResult sessionlog.ToolResultData
@@ -240,7 +240,7 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 	mu.Lock()
 	secondRequest, _ := json.Marshal(bodies[1])
 	mu.Unlock()
-	if strings.Contains(string(secondRequest), "reasoning_content") || strings.Contains(string(secondRequest), "I should change greeting.txt") {
+	if strings.Contains(string(secondRequest), "reasoning_content") || strings.Contains(string(secondRequest), "I should change greeting.txt") || strings.Contains(string(secondRequest), "It currently says hello world.") {
 		t.Fatalf("second provider request replayed reasoning: %s", secondRequest)
 	}
 	after, err := os.ReadFile(target)
@@ -281,7 +281,7 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 			t.Fatalf("headless browser dump-dom: %v", err)
 		}
 		dom := string(domOut)
-		wants := []string{"WebUI 已编辑 greeting.txt。", "greeting.txt", "Update greeting.txt to say hello webui", "I should change greeting.txt to hello webui.", "class=\"tool-group\"", "class=\"reasoning\"", "data-call-id=\"call_web_edit\"", "data-state=\"ok\""}
+		wants := []string{"WebUI 已编辑 greeting.txt。", "greeting.txt", "Update greeting.txt to say hello webui", "I should change greeting.txt to hello webui.", "I should change greeting.txt to hello webui. It currently says hello world.", "class=\"tool-group\"", "class=\"reasoning\"", "data-call-id=\"call_web_edit\"", "data-state=\"ok\""}
 		switch webLang {
 		case "zh-CN":
 			wants = append(wants, "会话", "配置", "思维链", "工具调用", "调用参数", "操作描述", "编辑文件")

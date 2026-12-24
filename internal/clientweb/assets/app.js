@@ -423,12 +423,19 @@
     wrap.appendChild(body);
   }
 
+  // Collapse all whitespace (including newlines) into single spaces so the
+  // collapsed reasoning summary is one line that continues with the start of
+  // the next source line. The exact multi-line text stays in the expanded body.
+  function singleLineReasoning(reasoning) {
+    return String(reasoning).replace(/\s+/g, ' ').trim();
+  }
+
   function renderReasoning(entry, reasoning) {
     var details = document.createElement('details');
     details.className = 'reasoning';
     setLogAttrs(details, entry);
     var summary = document.createElement('summary');
-    summary.textContent = t('reasoning.summary', { count: formatNumber(Array.from(reasoning).length) });
+    summary.textContent = t('reasoning.summary', { preview: singleLineReasoning(reasoning) });
     details.appendChild(summary);
     var body = document.createElement('div');
     body.className = 'reasoning-body';

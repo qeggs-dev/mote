@@ -69,7 +69,7 @@ Host 以进程 cwd 为 root 构造 `internal/tools/files.Toolkit`，只暴露四
 
 ### WebUI Client
 
-`internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面用 `entries` 渲染日志：思维链默认折叠；同一工具调用的参数与结果放进同一个默认折叠的卡片组（更单调、直角），展开可看原文。另有会话列表/新建/切换、LLM 配置表单；`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。详见 [webui.md](webui.md)。
+`internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面用 `entries` 渲染日志：思维链默认折叠为单行预览（换行折叠为空格，显示下一行开头；超宽省略），展开显示保留换行的多行原文；同一工具调用的参数与结果放进同一个默认折叠的卡片组（更单调、直角），展开可看原文。 另有会话列表/新建/切换、LLM 配置表单；`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。详见 [webui.md](webui.md)。
 
 ### 配置与存储
 

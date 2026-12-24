@@ -60,7 +60,9 @@ func TestCollapsedBlocksNeverOpen(t *testing.T) {
 		"details.className = 'log-raw'",
 		"document.createElement('summary')",
 		"summary.textContent = toolSummaryText(callEntry, resultEntry, state);",
-		"summary.textContent = t('reasoning.summary', { count: formatNumber(Array.from(reasoning).length) });",
+		"summary.textContent = t('reasoning.summary', { preview: singleLineReasoning(reasoning) });",
+		"function singleLineReasoning(reasoning)",
+		"return String(reasoning).replace(/\\s+/g, ' ').trim();",
 		"pre.className = 'reasoning-text'",
 		"pre.textContent = reasoning;",
 		"data-state",
@@ -168,6 +170,13 @@ func TestCollapsedLogBlocksAreFlatAndSquare(t *testing.T) {
 	}
 	if strings.Contains(summary, "font-weight: 600") || strings.Contains(summary, "var(--accent)") {
 		t.Error("collapsed summary must use normal weight and a neutral colour, not the accent")
+	}
+
+	reasoningLine := cssRuleFor(t, "details.reasoning > summary")
+	for _, want := range []string{"white-space: nowrap;", "overflow: hidden;", "text-overflow: ellipsis;"} {
+		if !strings.Contains(reasoningLine, want) {
+			t.Errorf("single-line reasoning summary rule missing %q", want)
+		}
 	}
 
 	pre := cssRuleFor(t, "\npre ")
@@ -476,7 +485,8 @@ function allDetails() { return allNodes(frag).filter(function (n) { return n.tag
 
 const collapsedDescription = fixture.description.replace(/\s+/g, ' ').trim();
 function num(value) { return Number(value).toLocaleString(i18n.getLanguage()); }
-const expectedReasoningSummary = i18n.t('reasoning.summary', { count: num(Array.from(fixture.reasoning).length) });
+const flattenedReasoning = fixture.reasoning.replace(/\s+/g, ' ').trim();
+const expectedReasoningSummary = i18n.t('reasoning.summary', { preview: flattenedReasoning });
 const expectedOkSummary = i18n.t('tool.summary', { tool: i18n.t('tool.name.read_file'), description: collapsedDescription });
 const expectedErrSummary = i18n.t('tool.summary_legacy', { tool: i18n.t('tool.name.write_file'), args: fixture.legacyArgs }) + ' · ' + i18n.t('tool.state.error');
 const expectedUnfinishedSummary = i18n.t('tool.summary_legacy', { tool: 'shell', args: fixture.orphanArgs }) + ' · ' + i18n.t('tool.state.unfinished');
@@ -512,6 +522,8 @@ const reasoning = v.children[1];
 assert.ok(hasClass(reasoning, 'reasoning'));
 assert.equal(reasoning.tagName, 'DETAILS');
 assert.equal(reasoning.children[0].textContent, expectedReasoningSummary);
+assert.equal(reasoning.children[0].textContent.indexOf('\n'), -1);
+assert.ok(reasoning.children[0].textContent.indexOf('第二步：') !== -1);
 assert.equal(reasoning.children[1].children[0].textContent, fixture.reasoning);
 assert.equal(v.children[2].textContent, fixture.assistantContent);
 assert.equal(v.children[2].textContent.indexOf('<img') === -1, true);
@@ -660,7 +672,7 @@ assert.ok(replacedUrls[replacedUrls.length - 1].indexOf('lang=' + encodeURICompo
 assert.equal(messagesBox.children.length, fixture.expectedTopSeqs.length);
 assert.deepEqual(messagesBox.children.map(function (n) { return n.attrs['data-log-seq']; }), fixture.expectedTopSeqs);
 const redrawnAssistant = messagesBox.children.filter(function (n) { return n.attrs['data-log-seq'] === '2'; })[0];
-assert.equal(redrawnAssistant.children[1].children[0].textContent, i18n.t('reasoning.summary', { count: num(Array.from(fixture.reasoning).length) }));
+assert.equal(redrawnAssistant.children[1].children[0].textContent, i18n.t('reasoning.summary', { preview: flattenedReasoning }));
 assert.notEqual(redrawnAssistant.children[1].children[0].textContent, beforeSummary);
 const redrawnOk = messagesBox.children.filter(function (n) { return n.attrs['data-call-id'] === 'call-ok'; })[0];
 assert.equal(redrawnOk.children[0].textContent, i18n.t('tool.summary', { tool: i18n.t('tool.name.read_file'), description: collapsedDescription }));

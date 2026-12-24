@@ -61,7 +61,7 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 - `internal/tool` / `internal/tools/files`：每个文件工具的 schema、描述校验（缺失/空白/控制字符/超过 500 rune 拒绝且无文件副作用）及正常调用均测试。
 - `internal/mcp` 用 helper 子进程模拟 MCP server；不访问网络。
 - `internal/host` 的 `TestAgentSessionEditsWorkspaceFile` 用 `httptest` 假 OpenAI 服务驱动完整 Host API 并实际修改临时目录中的文件；假响应含 `reasoning_content`，断言完整日志 `entries` 与不泄漏 reasoning 的 `messages`。
-- `internal/clientweb`：cookie 登录/CSRF/XSS、浏览器 API 全流程、静态资源（含 `/assets/i18n.js`）、`Run` 的 URL 打印与停止；日志渲染测试检查工具调用+结果在同一折叠、思维链折叠、单调直角卡片、description 操作描述展示与旧数据回退；`i18n_test.go` 校验 12 语言、key/占位符一致性、别名/优先级/持久化与 Node DOM 语言切换。
+- `internal/clientweb`：cookie 登录/CSRF/XSS、浏览器 API 全流程、静态资源（含 `/assets/i18n.js`）、`Run` 的 URL 打印与停止；日志渲染测试检查工具调用+结果在同一折叠、思维链单行预览（换行扁平化、超宽省略）及展开多行原文、单调直角卡片、description 操作描述展示与旧数据回退；`i18n_test.go` 校验 12 语言、key/占位符一致性、别名/优先级/持久化与 Node DOM 语言切换。
 - `internal/e2e` 的 `TestMain` 在 Go 临时目录编译一次 `./cmd/mote`；现有测试含 CLI 全链路、预检失败、锁竞争、同 cwd 多数据库，`TestAgentEditsWorkspaceFileThroughCLI`（真实二进制 + CLI + 假 Provider → `edit_file` 改写文件，模型可见 4 条消息 + 5 行完整日志且 reasoning 不进入请求）和 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`（真实 Host 进程 + WebUI 浏览器 API + 假 Provider → 编辑文件，校验 entries）。
 - 可选真实浏览器冒烟：设置 `MOTE_EDGE_PATH`（以及可选的 `MOTE_WEBUI_SCREENSHOT`、`MOTE_EDGE_FORCE_DARK=1`）后只跑该测试；默认测试不依赖浏览器，未设置时该分支不执行。`internal/clientweb/theme_test.go` 校验 DSH 亮白/暗色 token 与旧暖色不得回归。
 - 测试里的错误码断言用 `failure.CodeOf`；不要匹配 message 文本。

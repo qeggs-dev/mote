@@ -221,6 +221,9 @@ button { -webkit-tap-highlight-color: transparent; }
   overflow-wrap: anywhere;
   list-style-position: inside;
 }
+/* Reasoning summary shows the flattened one-line preview; expanding reveals every source line. */
+details.reasoning > summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
 .tool-group > summary:hover, .reasoning > summary:hover, .log-raw > summary:hover {
   color: var(--ink);
   background: var(--hover);
