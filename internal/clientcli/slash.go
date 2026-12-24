@@ -19,6 +19,7 @@ var slashCommands = []slashCommand{
 	{name: "/new", summary: "create and select a session (/new [title])"},
 	{name: "/use", summary: "select an existing session (/use SESSION-ID)"},
 	{name: "/history", summary: "show the selected session's messages"},
+	{name: "/export", summary: "write the selected session log JSON (/export [file])"},
 	{name: "/help", summary: "show help and the keymap"},
 	{name: "/quit", summary: "exit this Client (/exit is an alias)"},
 	{name: "/exit", summary: "exit this Client"},

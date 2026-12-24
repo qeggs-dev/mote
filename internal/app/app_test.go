@@ -29,7 +29,7 @@ func TestVersionAndHelp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"--role", "--db", "--client", "starter", "--cli-vim", "Shift+Enter", "Ctrl+J", "NORMAL modal", "docs/cli.md"} {
+	for _, want := range []string{"--role", "--db", "--client", "starter", "--cli-vim", "Shift+Enter", "Ctrl+J", "NORMAL modal", ":expand N|all", "docs/cli.md"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help missing %q: %s", want, out)
 		}

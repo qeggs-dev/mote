@@ -226,6 +226,8 @@ func (u *vimUI) handleNormalRune(r rune) cliEffect {
 		u.beginInsert()
 		u.buf.insertRune('/')
 		u.flash = "输入 / 命令名（Tab 补全）后 Enter 执行"
+	case ':':
+		u.openColon()
 	default:
 		u.flash = fmt.Sprintf("NORMAL 未绑定键 %q · ? 查看键位，i 返回输入", r)
 	}

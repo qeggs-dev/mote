@@ -12,7 +12,7 @@ mote 用 Go 编写：同一个二进制按 `--role` 参数加载 Starter、Host�
 - **Agent 核心**：OpenAI 兼容 `/chat/completions` Provider、受限的工具调用循环、会话持久化；配置（base URL、模型、API Key）存储在 SQLite 中。
 - **APPEND_ONLY Session Log**：schema v3 把每一轮的事件追加到 `session_log`（思维链、assistant 内容、tool/call、tool/result）；模型上下文只加载 model-visible 投影（不含思维链），其余按需查数据库。
 - **文件工具**：`list_dir`、`read_file`、`write_file`、`edit_file`，限定在 Host 的工作目录内，原子写回；每次调用必须带 `description` 操作描述，工具结果带 `Purpose:` 行。
-- CLI Client：默认在交互 TTY 上提供对话优先的全屏多行输入框（Enter 发送、Ctrl+J / Shift+Enter 换行、`/` 开头执行斜杠命令、Tab 补全与候选、`?` 快捷键面板、Thinking spinner 与中断）；Esc 进入 NORMAL 模态（类 Vim 键位：h/j/k/l、dd、yy/p、u…）；启动时摘要模型配置；`/config`、`/sessions`、`/new`、`/use`、`/history`、`/status`、`/version` 等命令与旧版一致；每轮展示工具调用与结果摘要；`--cli-vim=false` 或非 TTY 回退原有逐行界面。
+- CLI Client：默认在交互 TTY 上提供对话优先的全屏多行输入框（Enter 发送、Ctrl+J / Shift+Enter 换行、`/` 开头执行斜杠命令、Tab 补全与候选、`?` 快捷键面板、Thinking spinner 与中断）；Esc 进入 NORMAL 模态（类 Vim 键位：h/j/k/l、dd、yy/p、u…），NORMAL 按 `:` 可用 `:sessions`、`:new`、`:use`、`:history`、`:export [file]`、`:config`、`:status`、`:version`、`:help`、`:quit` 等命令；工具调用与结果默认折叠为仅含编号、工具名与 description 的条目，用 `:tools` / `:expand` / `:collapse` / `:toggle` 查看或改变展开状态；启动时摘要模型配置；`/config`、`/sessions`、`/new`、`/use`、`/history`、`/export`、`/status`、`/version` 等命令与旧版一致；`--cli-vim=false` 或非 TTY 回退原有逐行界面。
 - WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史）、LLM 配置表单；工具调用与结果合并折叠、思维链折叠，折叠摘要显示模型填写的操作描述，卡片更单调且为直角；亮白/暗色主题沿用 DSH 的语义配色、细边框与系统字体栈；输入区下方有 DSH 风格会话统计栏（轮/步、平均 tok/s、输入与缓存命中率、总计、最近上下文 token）；界面 i18n 支持 12 种常见语言（顶栏切换、自动检测、记住选择）；设置中心管理协议（OpenAI 兼容 / Anthropic / Gemini）、API Key、思考强度、自定义系统提示词、亮暗/跟随系统主题、密码与锁定；支持发送中插话、Session Log 导出；设置密码后可锁定 Host 并整个文件加密数据库（未设密码不加密）；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。
 - MCP stdio 客户端库（JSON-RPC 2.0、initialize、tools/list、tools/call）已实现；尚未接入 Host。
 - 纯 Go 依赖（含 SQLite），`CGO_ENABLED=0` 可静态构建。
@@ -59,7 +59,7 @@ Read hello.txt and replace world with mote
 ./mote --client none
 ```
 
-CLI 命令：`/config`、`/sessions`、`/new`、`/use`、`/history`、`/status`、`/version`、`/help`、`/quit`（`/exit` 别名）。管道与重定向自动使用逐行模式。
+CLI 命令：`/config`、`/sessions`、`/new`、`/use`、`/history`、`/export [file]`、`/status`、`/version`、`/help`、`/quit`（`/exit` 别名）。管道与重定向自动使用逐行模式。
 
 ### CLI 快捷键
 
@@ -81,14 +81,24 @@ TTY 默认输入框（对话优先）；完整键位、边界与终端差异见 
 | `h j k l`, `0 ^ $`, `w b e`, `gg G` | 移动：行内、行首尾、词、首末行 |
 | `x X D dd dw d$ d0`, `C S cc s`, `r{char}`, `J` | 删除 / 修改 / 替换 / 合并行 |
 | `yy`, `p`/`P`, `u`, `/` | 复制行、粘贴、撤销、进入 INSERT 并插入 `/` |
+| `:` | 打开底部 `: ` 命令输入（Enter 执行 · Esc/Ctrl+C 取消 · ↑/↓ 历史） |
 
+| NORMAL 的 `:` 命令 | 作用 |
+| --- | --- |
+| `:sessions`, `:new [title]`, `:use ID`, `:history` | 会话管理（同 WebUI 能力） |
+| `:export [file]` | 导出 Session Log JSON；默认 `mote-session-<id>.json`，打印保存路径 |
+| `:config`, `:status`, `:version`, `:help`, `:quit` | 配置（不回显 API Key）、状态、帮助、退出 |
+| `:tools`, `:expand N`, `:collapse N`, `:toggle N` | 工具条目列表 / 展开 / 折叠 / 翻转；`N` 可写编号或 `all` |
+
+> 工具条目默认只显示 `→ [编号] 工具名 · description`，不显示参数/结果/字数预览；只有 `:expand` 等命令才会展开完整参数与结果（20k 字符上限）。
+>
 > 管道/重定向/测试自动保持逐行界面；`--cli-vim=false` 可强制回退；直接 `--role client-cli` 时等价开关是 `MOTE_CLI_VIM=0`。
 
 ## 文档索引
 
 - [架构](docs/architecture.md)：角色、进程树、Agent 回路、文件工具与 MCP 客户端。
 - [HTTP 协议](docs/protocol.md)：`/version`、配置、会话、对话与鉴权。
-- [CLI 交互式输入与 NORMAL 模态键位](docs/cli.md)：对话优先的全屏输入框、斜杠命令补全、多行编辑、NORMAL 模态与 `--cli-vim`。
+- [CLI 交互式输入与 NORMAL 模态键位](docs/cli.md)：对话优先的全屏输入框、斜杠命令补全、多行编辑、NORMAL 模态、`:` 命令、工具条目折叠展开与 `--cli-vim`。
 - [WebUI 客户端与浏览器 API](docs/webui.md)：cookie 登录、同源写校验、界面行为与快捷键。
 - [数据库](docs/database.md)：schema v3、迁移、独占与元数据。
 - [会话日志](docs/session-log.md)：APPEND_ONLY `session_log`、事件类型、model-visible 投影与审计查询。

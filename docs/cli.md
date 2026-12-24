@@ -29,7 +29,7 @@ printf '/status\n/quit\n' | ./mote
   错误或 panic 路径）时由 defer 恢复：关闭 bracketed paste、恢复光标显示、离开
   备用屏幕、恢复 Windows 控制台模式或 Linux termios。主屏内容保留。
 - 全屏会话的聊天记录只显示在备用屏幕中，退出后不会写入主屏滚动区；需要保留内容
-  请使用 /history 或 WebUI / Session Log 导出。
+  请使用 :export [file] 或 WebUI / Session Log 导出。
 
 ## 界面
 
@@ -43,16 +43,21 @@ printf '/status\n/quit\n' | ./mote
  ● INSERT · 输入 › CHAT  Enter 发送 · Ctrl+J 换行 · ? for shortcuts      Ln 1/1
 ```
 
-- 顶部是 transcript：启动摘要、用户输入回显（❯）、assistant 回答、工具调用
-  （→）与工具结果（←）、斜杠命令输出、错误（红色 error: ...）、中断提示。
+- 顶部是 transcript：启动摘要、用户输入回显（❯）、assistant 回答、工具调用与
+  对应结果合并成的折叠工具条目、斜杠命令输出、错误（红色 error: ...）、中断提示。
+  工具条目默认单行 `→ [1] read_file · 操作 description`（只有编号、工具名和
+  description，不含参数/结果/字数预览），详见“工具条目折叠与展开”。
   transcript 会自动换行并可 PageUp/PageDown 滚动；滚回时状态行显示 "↥ 回溯 N 行"。
-- 输入框上方与下方各有一条 ─ 分隔线；首行前缀 ❯，续行两空格；输入框随内容增长，
-  最多 8 行，再长就随光标滚动（首行显示 ↥ 表示上有隐藏行）。
+- 输入框上方与下方各有一条 ─ 分隔线；首行前缀 ❯（NORMAL 的 : 命令输入前缀为 `: `），
+  续行两空格；输入框随内容增长，最多 8 行，再长就随光标滚动（首行显示 ↥ 表示上有隐藏行）。
 - **模式标签**在底部状态行最左侧，始终可见：
   - ● INSERT · 输入：默认输入状态，直接打字即可。
   - ● NORMAL · 模态：按 Esc 进入的 NORMAL 模态编辑（类 Vim 键位，非完整 Vim）。
-  - 其后是路由标签：CHAT（普通对话）或 COMMAND（当前输入以 / 开头，提交时
-    执行斜杠命令）。两者共用同一个输入框，靠首字符 / 路由，不会互相冲突。
+  - 其后是路由标签：CHAT（普通对话）或 COMMAND（输入以 / 开头，或在 NORMAL 按 :
+    进入 : 命令输入）。同一输入框靠 / 或 : 路由，不会互相冲突。
+- 在 NORMAL 中按 `:` 在底部打开 `: ` 命令输入行（前缀 : 可见）；此时路由为 COMMAND，
+  原聊天草稿和光标保持不变。Enter 执行，Esc / Ctrl+C 取消，↑/↓ 翻 : 命令历史。
+  命令执行完或取消后仍回到 NORMAL；提交 / 对话时才回到 INSERT。
   - 右侧显示光标所在逻辑行与列（Ln 当前行/总行数 · Col 列；宽度不足时省略 Col
     或缩成 行:列）。输入框文本按终端宽度自动折行。
 - 输入 / 开头的命令名时，输入框上方出现候选列表（名称 + 说明），支持 Tab 补全。
@@ -109,12 +114,13 @@ printf '/status\n/quit\n' | ./mote
 ## 斜杠命令与补全
 
 - 所有原有命令继续工作：/status、/version、/config [show]、/config set ...、
-  /sessions、/new [title]、/use SESSION-ID、/history、/help、/quit、/exit。
+  /sessions、/new [title]、/use SESSION-ID、/history、/export [file]、/help、/quit、/exit。
   /help 仍打印命令表和交互快捷键摘要；未知命令仍返回错误行。
+  /export 是新增命令，与 NORMAL 的 :export 走同一条 apiclient.ExportSession 路径。
 - 在同一个输入框里：提交前 TrimSpace，然后**首字符是 /** 就调用
   repl.command（不会发给 Agent）；其他文本一律走 repl.chat（即使文本中间或换行后
   出现 /status）。仅 "/" 不会提交，会提示继续输入命令名。
-- 输入 / 后出现候选（最多显示全部 10 个命令，终端较矮时用 "还有 N 个" 折叠）。
+- 输入 / 后出现候选（最多显示全部 11 个命令，终端较矮时用 "还有 N 个" 折叠）。
   候选只在输入仍是一个 / 开头且不含空白/换行的命令名前缀时显示。
 - Tab：补全到第一个匹配；匹配多个时重复 Tab 在候选间轮换（从上次的候选集合轮换，
   直到输入其他键）。补全后可按空格继续输入参数，例如 Tab 到 /config 后打
@@ -124,6 +130,63 @@ printf '/status\n/quit\n' | ./mote
 - 命令输出写入 transcript，错误写入红色 error 行；/quit /exit 退出并恢复终端。
 - 命令历史与对话共用一份内存历史（最多 500 条，连续相同只记一次）。提交过的
   斜杠命令也可以按 Up 找回。
+
+## NORMAL 的 “:” 命令
+
+在 NORMAL 按 `:` 打开底部命令输入（前缀 `:` 可见，路由标签为 COMMAND）；Enter 执行、
+Esc 或 Ctrl+C 取消，↑/↓ 翻 : 命令历史，←/→、Home/End、Backspace/Delete、
+Ctrl+A/E/K/U/W/Y 也可编辑。命令名不区分大小写；输入里前导的 `:` 或 `/` 可省略，
+所以 `sessions`、`:sessions`、`/sessions` 都可以。退出命令输入后原聊天草稿不变。
+
+| 命令 | 作用 |
+| --- | --- |
+| `:sessions` | 列出会话（当前会话带 *） |
+| `:new [title]` | 新建并选中会话 |
+| `:use ID` | 切换到现有会话 |
+| `:history` | 用 WebUI 式 transcript 重放当前会话（工具条目折叠；重复执行按 call id 复用编号与展开状态）。INSERT 里的 /history 仍保留旧的摘要行格式 |
+| `:export [file]` | 通过 apiclient.ExportSession 导出 Session Log JSON；无参数时写到当前目录的 `mote-session-<id>.json`，并在 transcript 打印保存路径；路径可带空格（首尾引号可选） |
+| `:config` / `:config set ...` | 同 /config：显示 base_url/model/api_key_set（不回显 API Key），也可设置配置 |
+| `:status` / `:version` | 同 /status、/version |
+| `:help` | 打印 /help（含 NORMAL 命令与快捷键摘要） |
+| `:quit` | 退出（:exit、:q、:qa、:q! 也按退出处理） |
+| `:tools` | 列出工具条目的编号、工具名、description 与展开/折叠状态 |
+| `:expand <N\|all>` | 展开编号 N（或 all）的工具条目，显示完整参数与结果 |
+| `:collapse <N\|all>` | 折叠编号 N（或 all）的工具条目，恢复仅 description 的摘要 |
+| `:toggle <N\|all>` | 翻转编号 N（或 all）的展开状态 |
+
+- 以上命令映射到现有能力：/sessions、/new、/use、/config、/status、/version、/help、
+  /quit 与新增 /export 仍走 repl.command；`:history` 通过现有 ListMessages 能力渲染
+  WebUI 式折叠 transcript（已出现过的工具按 call id 复用条目与展开状态）；
+  `expand/collapse/toggle/tools` 由交互 UI 本地处理。未知的 `:` 名称仍交给
+  repl.command 报错（错误进 transcript）。
+- `N` 可写 `1` 或 `#1`；缺参数、非数字、编号不存在都会在 transcript 的 error 行提示。
+- : 命令历史与 INSERT 里的提示历史分开，最多 500 条、连续重复只记一次。
+- `:help` 与空输入时的 `?` 快捷键面板都会列出 NORMAL 命令。
+
+## 工具条目折叠与展开
+
+交互式 CLI 用 `wire.SendMessageResponse.Messages` 的结构化消息构造 transcript（不再
+解析旧的 → / ← 文本）：最后一次 user 之后，同一 assistant 的每个 tool_call 与
+ToolCallID 对应的 tool 结果合成一个工具条目；assistant 文本按原顺序显示。
+
+- 默认摘要只有一个 `→ [N] 工具名 · description` 行。description 从 tool_call 的
+  JSON arguments 的 `description` 字段解析（与 WebUI 相同）；摘要里的空白会折叠，
+  超过 160 字符仅以省略号截断（不显示字数）。**默认不显示参数、结果、字数/行数预览**。
+- 旧数据没有 description、arguments 为空、JSON 非对象或 description 非字符串时，
+  回退为 `（无描述）`，不会崩溃，也不会把参数或结果拿出来当摘要。
+- 编号从 1 起单调递增，跨轮次、跨 :new / :use 都不重置；同一回合内多个 tool_call
+  按出现顺序编号。展开状态保存在内存的条目上，跨轮次、窗口缩放和滚动都保持；
+  `:collapse`/`:toggle` 只是改状态，不新建条目。只有显式命令会改变展开状态，
+  包括工具报错时也绝不自动展开。
+- `:expand N` 后追加“描述: / 参数: / 结果:”三段：参数为原始 arguments JSON；
+  结果是完整原文（只做终端安全清理与按宽度折行），超过 20000 字符时截断并显示
+  “结果已截断：共 N 字符，仅显示前 20000 字符”的提示（参考 WebUI 的 20k 上限）。
+  没有 description 时显示（无描述），没有参数/结果或尚未返回结果也有对应占位。
+- 找不到对应 tool_call 的孤立 tool 结果也会生成一个条目（展开时显示未找到对应
+  tool call）；有 tool_call 但无结果时展开显示（未返回结果）。
+- 展开/折叠通过现有 logView 动态重渲染完成，滚动仍是 PageUp/PageDown + 滚动偏移；
+  transcript 高度变化时自动夹紧滚动。展开命令不会自动滚到底，后续新输出沿用
+  原有逻辑滚到底部。
 
 ## NORMAL 模态（类 Vim 键位）
 
@@ -152,6 +215,7 @@ NORMAL 下 i/a/I/A/o/O 回到 INSERT：
 | u | 撤销：NORMAL 的每次修改、每次从 NORMAL 进入 INSERT 的会话各算一步（最多 200 步） |
 | 空格 / l | 右移一格（不跨行） |
 | / | 进入 INSERT 并在光标处插入 /（空输入时即打开斜杠命令补全） |
+| : | 打开底部 : 命令输入（前缀 : 可见；Enter 执行 · Esc/Ctrl+C 取消 · ↑/↓ 历史） |
 | Enter | 提交（与 INSERT 一样按 / 路由） |
 | Ctrl+J / Shift+Enter | 在光标处插入换行并进入 INSERT（继续编辑多行草稿） |
 | Tab | 与 INSERT 相同：补全 / 命令 |
@@ -159,8 +223,9 @@ NORMAL 下 i/a/I/A/o/O 回到 INSERT：
 
 未实现的类 Vim 功能（明确边界）：计数前缀（3j 等）、可视模式 v/V、f/F/t/T、% 括号匹配、
 文本对象（iw/aw 等）、.（重复）、redo（Ctrl+R）、搜索 / 与 Ctrl+R 历史搜索、
-宏、寄存器选择、缩进 << >>、命令 :q（请用 /quit 或 Ctrl+C 退出）。
-NORMAL 里 / 是"插入斜杠进入 INSERT"而不是搜索；Ctrl+C/D/? 等全局键与 INSERT 相同。
+宏、寄存器选择、缩进 << >>、:w/:e/:set 等在范围之外（:q/:qa/:q! 作为 /quit 别名支持）。
+NORMAL 里 / 是"插入斜杠进入 INSERT"而不是搜索，: 打开 NORMAL 命令输入；
+Ctrl+C/D/? 等全局键与 INSERT 相同。
 撤销只保留文本与光标快照；不进入 INSERT 的 NORMAL 操作（如 yy）不产生 undo 步。
 
 ## 经典逐行界面（回退）

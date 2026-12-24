@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/qeggs-dev/mote/internal/failure"
+	"github.com/qeggs-dev/mote/internal/wire"
 )
 
 type chatResult struct {
@@ -18,6 +19,7 @@ type chatResult struct {
 	output   string
 	err      error
 	canceled bool
+	turn     *wire.SendMessageResponse
 }
 
 // runVimSession runs the full-screen conversational prompt when both
@@ -83,6 +85,8 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 				if u.runCommand(r, eff.text) {
 					return true, nil
 				}
+			case effectHistory:
+				u.runHistory(r)
 			case effectChat:
 				u.startChat(ctx, r, eff.text, results)
 			}
@@ -149,7 +153,11 @@ func (u *vimUI) startChat(base context.Context, r *repl, text string, results ch
 	go func() {
 		var buf bytes.Buffer
 		rc.out, rc.errOut = &buf, &buf
-		_, err := rc.chat(text)
+		res, err := rc.sendTurn(text)
+		var turn *wire.SendMessageResponse
+		if err == nil {
+			turn = &res
+		}
 		canceled := ctx.Err() != nil
 		cancel()
 		results <- chatResult{
@@ -158,6 +166,7 @@ func (u *vimUI) startChat(base context.Context, r *repl, text string, results ch
 			output:   buf.String(),
 			err:      err,
 			canceled: canceled,
+			turn:     turn,
 		}
 	}()
 }

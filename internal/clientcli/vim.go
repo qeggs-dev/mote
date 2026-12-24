@@ -30,6 +30,7 @@ const (
 	effectCommand
 	effectChat
 	effectExit
+	effectHistory
 )
 
 type cliEffect struct {
@@ -78,6 +79,15 @@ type vimUI struct {
 	hasStash  bool
 	stashMode editMode
 
+	colon          bool
+	cmd            editBuffer
+	colonHist      []string
+	colonHistIdx   int
+	colonHistDraft string
+
+	tools      []*toolEntry
+	nextToolID int
+
 	busy         bool
 	activeSeq    int
 	nextSeq      int
@@ -104,13 +114,15 @@ func newVimUI(width, height int, log *logView) *vimUI {
 		log = &logView{}
 	}
 	return &vimUI{
-		width:   width,
-		height:  height,
-		mode:    modeInsert,
-		goalX:   -1,
-		log:     log,
-		histIdx: -1,
-		now:     time.Now,
+		width:        width,
+		height:       height,
+		mode:         modeInsert,
+		goalX:        -1,
+		log:          log,
+		histIdx:      -1,
+		colonHistIdx: -1,
+		nextToolID:   1,
+		now:          time.Now,
 	}
 }
 
@@ -131,6 +143,9 @@ func (u *vimUI) handleKey(ev keyEvent) cliEffect {
 	if u.busy {
 		u.handleBusyKey(ev)
 		return cliEffect{}
+	}
+	if u.colon {
+		return u.handleColonKey(ev)
 	}
 
 	isCtrl := ev.kind == keyCtrl
@@ -608,6 +623,9 @@ func (u *vimUI) finishChat(res chatResult) bool {
 	u.spin = 0
 	if res.output != "" {
 		u.log.appendOutput(res.output)
+	}
+	if res.turn != nil {
+		u.applyTurn(*res.turn)
 	}
 	if res.err != nil {
 		if res.canceled {

@@ -16,6 +16,7 @@ const (
 type logBlock struct {
 	text string
 	kind logKind
+	tool *toolEntry // non-nil for folded/expanded interactive tool entries
 }
 
 // logView is the scrollable transcript: one sanitised logical line per block.
@@ -83,11 +84,24 @@ func (l *logView) renderLines(width int) []renderedLog {
 	}
 	out := make([]renderedLog, 0, len(l.blocks))
 	for _, b := range l.blocks {
+		if b.tool != nil {
+			out = append(out, renderToolEntry(b.tool, width)...)
+			continue
+		}
 		for _, line := range wrapDisplay(b.text, width) {
 			out = append(out, renderedLog{text: line, kind: b.kind})
 		}
 	}
 	return out
+}
+
+// appendToolEntry adds a dynamic tool entry. Its rendered text follows the
+// entry's Expanded flag, so :expand/:collapse update it in place.
+func (l *logView) appendToolEntry(e *toolEntry) {
+	if e == nil {
+		return
+	}
+	l.blocks = append(l.blocks, logBlock{tool: e, kind: logTool})
 }
 
 func (l *logView) clear() { l.blocks = nil }

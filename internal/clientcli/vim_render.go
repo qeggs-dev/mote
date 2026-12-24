@@ -54,8 +54,20 @@ func formatElapsed(d interface{ Seconds() float64 }) string {
 }
 
 func (u *vimUI) isCommandDraft() bool {
+	if u.colon {
+		return true
+	}
 	t := strings.TrimLeft(u.buf.String(), " \t\n")
 	return strings.HasPrefix(t, "/")
+}
+
+// activeBuffer is the text currently shown in the bottom input box: the colon
+// command line while it is open, otherwise the normal chat draft.
+func (u *vimUI) activeBuffer() *editBuffer {
+	if u.colon {
+		return &u.cmd
+	}
+	return &u.buf
 }
 
 // frameLayout describes the vertical split of the screen:
@@ -94,13 +106,14 @@ func (u *vimUI) layout() frameLayout {
 	if cw < 1 {
 		cw = 1
 	}
-	rows := promptRows(&u.buf, cw)
-	cur := rowIndexForPos(rows, u.buf.pos)
+	buf := u.activeBuffer()
+	rows := promptRows(buf, cw)
+	cur := rowIndexForPos(rows, buf.pos)
 
 	sug := 0
-	if !u.showHelp {
+	if !u.showHelp && !u.colon {
 		matches := len(slashMatches(u.buf.String()))
-		maxSug := h/2 - 2
+		maxSug := h/2 - 1
 		if maxSug > len(slashCommands) {
 			maxSug = len(slashCommands)
 		}
@@ -199,26 +212,22 @@ func styleLogLine(l renderedLog) string {
 }
 
 var helpRawLines = []string{
-	"快捷键 Shortcuts（按任意键关闭）",
-	"",
-	" Enter        发送消息 / 执行以 / 开头的斜杠命令",
-	" Shift+Enter  换行（终端支持时）；Ctrl+J 或 \\ + Enter 在任何终端都可用",
-	" Tab          补全 / 斜杠命令；重复 Tab 轮换匹配项",
-	" ↑ / ↓        多行内移动；到首/末行翻历史（Ctrl+P / Ctrl+N 亦同）",
-	" PgUp / PgDn  滚动对话记录",
-	" Esc          进入 NORMAL；运行中中断当前回复",
-	" Ctrl+C       有输入时清空（Up 可找回），再按退出；运行中中断",
-	" Ctrl+D       删除光标后的字符；空输入按两次退出",
-	" Ctrl+A / E   行首 / 行尾；Ctrl+K/U/W 删除，Ctrl+Y 粘贴删除内容",
-	" Ctrl+S       暂存 / 恢复输入；Alt+B/F/D 词移动（终端发送扩展键位时）",
-	" ?            空输入时开关本帮助",
-	"",
-	"NORMAL 模态（Esc 进入，i/a 返回 INSERT）",
-	" h j k l / 方向键   移动    0 ^ $ 行首/行尾    w b e 词移动",
-	" gg / G             首行/末行     x X D dd 删除     yy p P 复制粘贴",
-	" i a I A o O        进入 INSERT    C S cc s 修改    r 替换    u 撤销",
-	" /                  输入斜杠命令；Enter 发送；Ctrl+J / Shift+Enter 换行",
-	" 以 / 开头的输入 = 斜杠命令（Tab 补全），其他文本发给 Agent。",
+	`快捷键 Shortcuts（按任意键关闭）`,
+	` Enter 发送 · Shift+Enter/Ctrl+J/\ + Enter 换行 · Tab 补全 / 命令`,
+	` ↑/↓ 多行移动/历史 · Ctrl+P/N 历史 · PgUp/PgDn 滚动 · ? 帮助`,
+	` Esc 进 NORMAL/中断 · Ctrl+C 清空再按退出/中断 · Ctrl+D 删字符/两次退出`,
+	` Ctrl+A/E 行首尾 · Ctrl+K/U/W 删除 · Ctrl+Y 粘贴 · Ctrl+S 暂存 · Ctrl+←/→ 词移动`,
+	``,
+	`NORMAL 模态（Esc 进入，i/a 返回 INSERT）`,
+	` h j k l 移动 · 0 ^ $ 行首尾 · w b e 词 · gg/G 首末行 · x X D dd 删除`,
+	` i a I A o O 插入 · C S cc s 修改 · r 替换 · yy p P 复制粘贴 · u 撤销`,
+	` / 插入斜杠进入 INSERT · Enter 发送 · Ctrl+J/Shift+Enter 换行`,
+	``,
+	`NORMAL 命令：按 : 进入命令输入（Enter 执行 · Esc 取消 · ↑/↓ 历史）`,
+	` :sessions :new [title] :use ID :history :export [file] :config :status :version`,
+	` :help :quit :tools :expand <N|all> :collapse <N|all> :toggle <N|all>`,
+	` 工具条目默认显示 [编号] 工具名 · description；用 :expand 展开参数/结果`,
+	` 以 / 开头 = 斜杠命令（Tab 补全），其他文本发给 Agent · 更多见 docs/cli.md`,
 }
 
 func (u *vimUI) helpDisplayLines(width int) []string {
@@ -243,6 +252,7 @@ func (u *vimUI) renderFrame() string {
 	}
 	lay := u.layout()
 	inner := innerWidth(w)
+	buf := u.activeBuffer()
 	lines := make([]string, 0, h)
 
 	if u.showHelp {
@@ -295,7 +305,7 @@ func (u *vimUI) renderFrame() string {
 	}
 
 	if lay.sugVisible > 0 {
-		matches := slashMatches(u.buf.String())
+		matches := slashMatches(buf.String())
 		shown := lay.sugVisible
 		if shown > len(matches) {
 			shown = len(matches)
@@ -319,13 +329,15 @@ func (u *vimUI) renderFrame() string {
 	// top rule
 	lines = append(lines, ansi(ansiDim, strings.Repeat("─", inner)))
 
-	empty := len(u.buf.text) == 0
+	empty := len(buf.text) == 0
 	placeholder := ""
 	switch {
 	case u.busy:
 		placeholder = "等待回复中…（Esc 或 Ctrl+C 中断）"
+	case u.colon:
+		placeholder = "输入 : 命令 · help sessions new use history export tools… · Enter 执行 · Esc 取消"
 	case u.mode == modeNormal:
-		placeholder = "NORMAL：按 i 或 a 回到 INSERT · ? 查看快捷键"
+		placeholder = "NORMAL：按 i 或 a 回到 INSERT · : 命令 · ? 查看快捷键"
 	default:
 		placeholder = "输入消息，或 / 使用命令 · Enter 发送 · Esc NORMAL · ? for shortcuts"
 	}
@@ -339,6 +351,9 @@ func (u *vimUI) renderFrame() string {
 		prefix := "  "
 		prefixStyled := prefix
 		switch {
+		case row.start == 0 && u.colon:
+			prefix = ": "
+			prefixStyled = ansi(ansiBold+ansiYellow, ":") + " "
 		case row.start == 0:
 			prefix = "❯ "
 			prefixStyled = ansi(ansiBold+ansiCyan, "❯") + " "
@@ -358,7 +373,7 @@ func (u *vimUI) renderFrame() string {
 			}
 			continue
 		}
-		raw := sanitizeDisplayLine(string(u.buf.text[row.start:row.end]))
+		raw := sanitizeDisplayLine(string(buf.text[row.start:row.end]))
 		lines = append(lines, prefixStyled+raw)
 	}
 
@@ -381,7 +396,7 @@ func (u *vimUI) renderFrame() string {
 		curRowView = lay.inputVisible - 1
 	}
 	rowOnScreen := lay.inputStartRow + curRowView
-	colOnScreen := 2 + cursorX(&u.buf, lay.rows, lay.cursorRow)
+	colOnScreen := 2 + cursorX(buf, lay.rows, lay.cursorRow)
 
 	var b strings.Builder
 	b.WriteString("\x1b[?25l\x1b[H")
@@ -422,8 +437,9 @@ func (u *vimUI) statusLine(w int) string {
 	}
 	leftStyled := ansi(badgeColor, badge) + ansi(ansiDim, " › ") + ansi(routeColor, route)
 
-	line, total := u.buf.lineNumber()
-	col := u.buf.col()
+	buf := u.activeBuffer()
+	line, total := buf.lineNumber()
+	col := buf.col()
 	rights := []string{
 		fmt.Sprintf("Ln %d/%d · Col %d", line, total, col),
 		fmt.Sprintf("Ln %d/%d", line, total),
@@ -445,6 +461,12 @@ func (u *vimUI) statusLine(w int) string {
 		candidates = []string{
 			fmt.Sprintf("↥ 回溯 %d 行 · PgDn 返回最新", u.scroll),
 			"↥ 已回溯",
+		}
+	case u.colon:
+		candidates = []string{
+			"Enter 执行 : 命令 · Esc 取消 · ↑/↓ 历史 · :help 看命令列表",
+			"Enter 执行 · Esc 取消 · ↑/↓ 历史",
+			"Enter 执行 · Esc 取消",
 		}
 	case u.mode == modeInsert && u.isCommandDraft():
 		candidates = []string{

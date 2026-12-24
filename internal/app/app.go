@@ -56,6 +56,9 @@ Interactive prompt (TTY, default):
   Tab                                  complete / slash commands; ? (empty) shortcuts
   NORMAL modal: i a I A o O insert · h j k l move · 0 ^ $ w b e · gg/G
               x X D dd yy p P C S cc s r{char} u undo · Enter sends · / command
+  NORMAL ':': :sessions :new [title] :use ID :history :export [file] :config
+              :status :version :help :quit :tools :expand N|all :collapse N|all :toggle N|all
+  Tool calls fold to "→ [N] tool · description"; :expand N shows full args/result.
   Full keymap and details: docs/cli.md
 
 Starter preflights the database, generates a temporary Host token, starts Host

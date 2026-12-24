@@ -19,6 +19,7 @@ const helpText = `Commands:
   /new [title]                  create and select a session
   /use SESSION-ID               select an existing session
   /history                      show the selected session's messages
+  /export [file]                write Session Log JSON (default mote-session-<id>.json)
   /help                         show this help
   /quit, /exit                  exit this Client (other Clients keep running)
 
@@ -35,6 +36,15 @@ Interactive prompt (TTY, --cli-vim=true):
   input shows the shortcut panel. Full keymap: docs/cli.md.
 NORMAL mode: i a I A o O insert; h j k l move; 0 ^ $ w b e; gg G; x X D dd;
   yy p P; C S cc s; r{char}; J; u undo; / inserts / in INSERT; Enter sends.
+
+NORMAL commands (press : in NORMAL; Enter executes, Esc cancels):
+  :sessions    :new [title]    :use SESSION-ID    :history    :export [file]
+  :config      :status         :version   :help       :quit    :tools
+  :expand <N|all>   :collapse <N|all>   :toggle <N|all>
+  In the ':' prompt the leading ':' or '/' is optional. Tool calls are folded
+  by default to "→ [N] tool · description" lines. :expand N shows the full
+  arguments and result; :collapse N folds it again; :tools lists numbers and
+  states. A tool entry never expands automatically, even on an error.
 `
 
 const configUsage = "usage: /config [show] | /config set URL MODEL [KEY] | /config set FIELD VALUE"
@@ -75,6 +85,8 @@ func (r *repl) command(line string) (quit bool, err error) {
 		return false, r.useSession(strings.TrimSpace(rest))
 	case "/history":
 		return false, r.history()
+	case "/export":
+		return false, r.exportSession(rest)
 	case "/quit", "/exit":
 		return true, nil
 	default:
@@ -238,16 +250,22 @@ func (r *repl) history() error {
 	return nil
 }
 
-func (r *repl) chat(text string) (bool, error) {
+// sendTurn posts one Agent turn and returns the structured response without
+// rendering it. Interactive clients build folded tool entries from Messages.
+func (r *repl) sendTurn(text string) (wire.SendMessageResponse, error) {
 	if r.current == "" {
 		sess, err := r.api.CreateSession(r.ctx, titleFromText(text))
 		if err != nil {
-			return false, err
+			return wire.SendMessageResponse{}, err
 		}
 		r.current = sess.ID
 		fmt.Fprintf(r.out, "(new session %s)\n", sess.ID)
 	}
-	res, err := r.api.SendMessage(r.ctx, r.current, text)
+	return r.api.SendMessage(r.ctx, r.current, text)
+}
+
+func (r *repl) chat(text string) (bool, error) {
+	res, err := r.sendTurn(text)
 	if err != nil {
 		return false, err
 	}
