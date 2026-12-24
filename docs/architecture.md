@@ -54,7 +54,7 @@ Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
 1. 从 SQLite `settings` 读取 `llm.base_url`、`llm.model`、`llm.api_key`；缺失或为空时返回 `CONFIG_REQUIRED`。
 2. 用 `internal/llm/openai` 创建 Provider（非流式 `/chat/completions`），注册文件工具并构造 `internal/agent.Agent`。
 3. Agent 向 append-only `session_log` 追加 `user/message`，再用 `ListModelMessages` 只加载模型可见的上下文投影（不含思维链），把系统提示 + 历史发给 Provider。
-4. 响应追加为 `assistant/message`（含 `content`、`reasoning`、`tool_calls`、`finish_reason`、`usage`）。有工具调用时，为每个 call 追加 `tool/call`，执行（当前为文件工具）后追加 `tool/result`，再把工具结果加入可见历史进入下一轮；未知工具、非法参数或工具错误会写回 `error: ...` 并标为 `is_error`。
+4. 响应追加为 `assistant/message`（含 `content`、`reasoning`、`tool_calls`、`finish_reason`、`usage` 与该次 Provider 调用耗时 `duration_ms`；`usage.cache_hit_tokens` 记录缓存命中 token）。有工具调用时，为每个 call 追加 `tool/call`，执行（当前为文件工具）后追加 `tool/result`，再把工具结果加入可见历史进入下一轮；未知工具、非法参数或工具错误会写回 `error: ...` 并标为 `is_error`。
 5. 模型给出没有工具调用的回答后，返回最终文本、步数、工具调用次数、usage 与完整消息列表；其中 `messages` 是模型可见投影，`entries` 是完整 append-only 日志。
 
 思维链只存在 `assistant/message` 的日志数据里，不进入下一轮 Provider 请求。完整事件类型、审计查询和迁移细节见 [session-log.md](session-log.md)。
@@ -68,6 +68,8 @@ Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
 Host 以进程 cwd 为 root 构造 `internal/tools/files.Toolkit`，只暴露四个工具：`list_dir`、`read_file`、`write_file`、`edit_file`。它们拒绝 `..` 越界、root 外绝对路径与指向 root 外的符号链接；写入使用同目录临时文件 + rename，并保留既有权限位。详见 [tools.md](tools.md)。
 
 ### WebUI Client
+
+WebUI 在输入区下方用 `entries` 聚合显示当前会话的轮/步、平均 tok/s、输入与缓存命中率、总计与最近上下文 token 的统计栏（`#stats-bar`，本地化、亮暗主题一致）。
 
 `internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面用 `entries` 渲染日志：思维链默认折叠为单行预览（换行折叠为空格，显示下一行开头；超宽省略），展开显示保留换行的多行原文；同一工具调用的参数与结果放进同一个默认折叠的卡片组（更单调、直角），展开可看原文。 另有会话列表/新建/切换、LLM 配置表单；`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。详见 [webui.md](webui.md)。
 

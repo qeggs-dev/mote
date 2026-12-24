@@ -264,11 +264,11 @@ func TestSendToolLoopAndSystemPrompt(t *testing.T) {
 	reg := agent.NewRegistry(echo, add)
 	st := &fakeStore{}
 	p := &fakeProvider{fn: sequence(
-		toolCallsResp(llm.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+		toolCallsResp(llm.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, CacheHitTokens: 7},
 			llm.ToolCall{ID: "call_1", Name: "echo", Arguments: `{"text":"hi"}`},
 			llm.ToolCall{ID: "call_2", Name: "add", Arguments: ""},
 		),
-		textResp("All done", llm.Usage{PromptTokens: 20, CompletionTokens: 7, TotalTokens: 27}),
+		textResp("All done", llm.Usage{PromptTokens: 20, CompletionTokens: 7, TotalTokens: 27, CacheHitTokens: 14}),
 	)}
 	a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: reg, SystemPrompt: systemPrompt})
 	if err != nil {
@@ -282,7 +282,7 @@ func TestSendToolLoopAndSystemPrompt(t *testing.T) {
 	if res.Content != "All done" || res.Steps != 2 || res.ToolCalls != 2 {
 		t.Fatalf("unexpected result: %+v", res)
 	}
-	if want := (llm.Usage{PromptTokens: 30, CompletionTokens: 12, TotalTokens: 42}); res.Usage != want {
+	if want := (llm.Usage{PromptTokens: 30, CompletionTokens: 12, TotalTokens: 42, CacheHitTokens: 21}); res.Usage != want {
 		t.Fatalf("usage = %+v, want %+v", res.Usage, want)
 	}
 	if got := echo.callArgs(); len(got) != 1 || got[0] != `{"text":"hi"}` {
@@ -733,5 +733,46 @@ func TestSendAppendsAuditLogButOnlyProjectsVisibleContext(t *testing.T) {
 	raw, _ := json.Marshal(req.Messages)
 	if strings.Contains(string(raw), "PRIVATE_REASONING_STEP") || strings.Contains(string(raw), "FINAL_PRIVATE_THOUGHT") || strings.Contains(string(raw), "reasoning") {
 		t.Errorf("provider request leaked reasoning: %s", raw)
+	}
+}
+
+// TestSendRecordsProviderDurationAndCacheUsage pins the timing and cache fields
+// that feed the WebUI session statistics bar.
+func TestSendRecordsProviderDurationAndCacheUsage(t *testing.T) {
+	st := &fakeStore{}
+	p := &fakeProvider{fn: func(ctx context.Context, call int, req llm.Request) (llm.Response, error) {
+		time.Sleep(12 * time.Millisecond)
+		return textResp("cached reply", llm.Usage{PromptTokens: 100, CompletionTokens: 10, TotalTokens: 110, CacheHitTokens: 80}), nil
+	}}
+	a, err := agent.New(agent.Options{Provider: p, Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.Send(context.Background(), "ses_stats", "hello")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if res.Usage.CacheHitTokens != 80 {
+		t.Fatalf("result CacheHitTokens = %d, want 80", res.Usage.CacheHitTokens)
+	}
+	var assistant sessionlog.AssistantMessageData
+	found := false
+	for _, entry := range st.logEntries() {
+		if entry.Type != sessionlog.TypeAssistant {
+			continue
+		}
+		if err := sessionlog.DecodeData(entry, &assistant); err != nil {
+			t.Fatal(err)
+		}
+		found = true
+	}
+	if !found {
+		t.Fatal("no assistant message was logged")
+	}
+	if assistant.Usage == nil || assistant.Usage.CacheHitTokens != 80 {
+		t.Fatalf("logged usage = %+v, want cache hit 80", assistant.Usage)
+	}
+	if assistant.DurationMs <= 0 {
+		t.Fatalf("logged duration_ms = %d, want positive", assistant.DurationMs)
 	}
 }

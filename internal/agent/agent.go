@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/qeggs-dev/mote/internal/llm"
 	"github.com/qeggs-dev/mote/internal/sessionlog"
@@ -117,7 +118,9 @@ func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, e
 			req.Tools = append([]llm.ToolSpec(nil), definitions...)
 		}
 
+		chatStarted := time.Now()
 		resp, err := a.provider.Chat(ctx, req)
+		chatDuration := time.Since(chatStarted)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return result, fmt.Errorf("agent: provider chat: %w", ctxErr)
@@ -132,17 +135,23 @@ func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, e
 		result.Usage.PromptTokens += resp.Usage.PromptTokens
 		result.Usage.CompletionTokens += resp.Usage.CompletionTokens
 		result.Usage.TotalTokens += resp.Usage.TotalTokens
+		result.Usage.CacheHitTokens += resp.Usage.CacheHitTokens
 
 		assistant := resp.Message
 		assistant.Role = llm.RoleAssistant
 		assistant.ToolCalls = append([]llm.ToolCall(nil), assistant.ToolCalls...)
 		usage := resp.Usage
+		durationMs := chatDuration.Milliseconds()
+		if durationMs < 1 {
+			durationMs = 1
+		}
 		assistantEntry := sessionlog.AssistantMessageData{
 			Content:      assistant.Content,
 			Reasoning:    assistant.Reasoning,
 			ToolCalls:    append([]llm.ToolCall(nil), assistant.ToolCalls...),
 			FinishReason: resp.FinishReason,
 			Usage:        &usage,
+			DurationMs:   durationMs,
 		}
 		if _, err := a.store.AppendLog(ctx, sessionID, sessionlog.TypeAssistant, assistantEntry); err != nil {
 			return result, fmt.Errorf("agent: append assistant message: %w", err)

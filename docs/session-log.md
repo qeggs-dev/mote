@@ -33,13 +33,14 @@ END;
 |---|---|
 | `system/message` | `{"text":"..."}`（仅 v2 迁移兼容；新 Agent 不写） |
 | `user/message` | `{"text":"用户输入"}` |
-| `assistant/message` | `{"content":"...","reasoning":"...","tool_calls":[{"id","name","arguments"}],"finish_reason":"...","usage":{...}}`；各项按需出现 |
+| `assistant/message` | `{"content":"...","reasoning":"...","tool_calls":[{"id","name","arguments"}],"finish_reason":"...","usage":{...},"duration_ms":1200}`；各项按需出现 |
 | `tool/call` | `{"call_id":"call_1","name":"edit_file","arguments":"{...}"}` |
 | `tool/result` | `{"call_id":"call_1","name":"edit_file","content":"...","is_error":false}` |
 
 一轮 Send 的追加顺序：`user/message` → `assistant/message` → 对每个 tool call 依次追加 `tool/call`、执行工具、追加 `tool/result` → 下一轮 `assistant/message`，直到某个 assistant 没有 tool_calls。模型调用失败、被取消或超过步数时，已经追加的行保留；不会回滚或改写。
 
 - `assistant/message` 的 `reasoning` 来自 OpenAI 兼容响应的 `reasoning_content`（没有时回退到 `reasoning` 字段），原样保存供审计。
+- `assistant/message.usage` 保存 provider 的 token 计数（`prompt_tokens`/`completion_tokens`/`total_tokens`）；当 provider 报告缓存命中时还有 `cache_hit_tokens`（`prompt_tokens` 的一部分；DeepSeek 顶层 `prompt_cache_hit_tokens` 优先，否则 OpenAI `prompt_tokens_details.cached_tokens`）。`duration_ms` 是这一步模型调用的实际耗时（毫秒，最小 1ms）。旧日志或 v2→v3 迁移行没有这两个字段；WebUI 的底部统计栏在它们缺失时省略 tok/s 或缓存命中，并继续显示其它可算的指标。
 - `tool/call` 是显式的调用记录（方便按行审计，也与 assistant 上的 `tool_calls` 对应）；`tool/result` 记录工具实际返回或错误文本及 `is_error`。
 - 每个工具调用都必须带必填 `description` 操作描述（写在 `tool/call.data.arguments` 的原始 JSON 中，英文参数说明）；有效描述的 `tool/result.content` 以 `Purpose: <description>` 行开头，因此 UI 折叠摘要和审计查询都能直接读出这次操作用途。
 

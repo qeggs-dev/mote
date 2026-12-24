@@ -65,7 +65,15 @@
       input: byId('message-input'),
       sendBtn: byId('send-btn'),
       langSelect: byId('lang-select'),
-      sendingIndicator: byId('sending-indicator')
+      sendingIndicator: byId('sending-indicator'),
+      statsBar: byId('stats-bar'),
+      statActivity: byId('stat-activity'),
+      statTokens: byId('stat-tokens'),
+      statTotal: byId('stat-total'),
+      statContext: byId('stat-context'),
+      statTokensItem: byId('stat-tokens-item'),
+      statTotalItem: byId('stat-total-item'),
+      statContextItem: byId('stat-context-item')
     };
   }
 
@@ -712,7 +720,115 @@
     return frag;
   }
 
+  function statCount(value) {
+    var n = Number(value);
+    if (!isFinite(n) || n <= 0) { return 0; }
+    return Math.floor(n);
+  }
+
+  // Aggregate the append-only log for the footer. Existing logs remain valid:
+  // usage/duration fields are optional and simply contribute nothing when absent.
+  function computeSessionStats(entries) {
+    var stats = {
+      turns: 0, steps: 0,
+      promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, totalTokens: 0,
+      durationMs: 0, contextTokens: 0,
+      tokensPerSecond: null, cacheHitPercent: null
+    };
+    var list = normalizeEntries(entries || []);
+    for (var i = 0; i < list.length; i++) {
+      var type = asText(list[i].type);
+      if (type === 'user/message') { stats.turns++; continue; }
+      if (type !== 'assistant/message') { continue; }
+      stats.steps++;
+      var data = parseEntryData(list[i]);
+      if (!data || typeof data !== 'object') { continue; }
+      var duration = Number(data.duration_ms);
+      if (isFinite(duration) && duration > 0) { stats.durationMs += Math.round(duration); }
+      var usage = data.usage;
+      if (!usage || typeof usage !== 'object') { continue; }
+      var prompt = statCount(usage.prompt_tokens);
+      var completion = statCount(usage.completion_tokens);
+      var total = statCount(usage.total_tokens);
+      if (total === 0) { total = prompt + completion; }
+      var hit = statCount(usage.cache_hit_tokens);
+      if (prompt === 0 && completion === 0 && total === 0 && hit === 0) { continue; }
+      stats.promptTokens += prompt;
+      stats.completionTokens += completion;
+      stats.cacheHitTokens += hit;
+      stats.totalTokens += total;
+      if (prompt > 0) { stats.contextTokens = prompt; }
+    }
+    if (stats.durationMs > 0 && stats.completionTokens > 0) {
+      stats.tokensPerSecond = stats.completionTokens * 1000 / stats.durationMs;
+    }
+    if (stats.promptTokens > 0 && stats.cacheHitTokens > 0) {
+      stats.cacheHitPercent = Math.min(100, Math.round(stats.cacheHitTokens * 100 / stats.promptTokens));
+    }
+    return stats;
+  }
+
+  function formatCompactNumber(value) {
+    var n = Number(value) || 0;
+    try {
+      if (typeof Intl !== 'undefined' && Intl.NumberFormat) {
+        return new Intl.NumberFormat(i18n.getLanguage(), { notation: 'compact', maximumFractionDigits: 1 }).format(n);
+      }
+    } catch (err) {}
+    return formatNumber(n);
+  }
+
+  function formatRate(value) {
+    var n = Number(value);
+    if (!isFinite(n) || n <= 0) { return formatNumber(0); }
+    var digits = n < 10 ? 1 : 0;
+    try { return new Intl.NumberFormat(i18n.getLanguage(), { maximumFractionDigits: digits }).format(n); }
+    catch (err) { return String(Math.round(n)); }
+  }
+
+  // Renders a DSH-like bottom details strip: turns/steps + speed, input tokens
+  // with cache-hit rate, all-token total, and the latest prompt/context size.
+  function renderStats() {
+    if (!els.statsBar) { return; }
+    var stats = null;
+    if (state.currentId && !state.loadingMessages && state.entries && state.entries.length > 0) {
+      stats = computeSessionStats(state.entries);
+    }
+    if (!stats || (stats.turns === 0 && stats.steps === 0)) {
+      els.statsBar.hidden = true;
+      setText(els.statActivity, '');
+      setText(els.statTokens, '');
+      setText(els.statTotal, '');
+      setText(els.statContext, '');
+      return;
+    }
+    els.statsBar.hidden = false;
+    var activity = t('stats.activity', { turns: formatNumber(stats.turns), steps: formatNumber(stats.steps) });
+    if (stats.tokensPerSecond !== null) {
+      activity += ' · ' + t('stats.speed', { rate: formatRate(stats.tokensPerSecond) });
+    }
+    setText(els.statActivity, activity);
+    var hasTokens = stats.promptTokens > 0;
+    els.statTokensItem.hidden = !hasTokens;
+    if (hasTokens) {
+      var tokensText = t('stats.tokens', { tokens: formatCompactNumber(stats.promptTokens) });
+      if (stats.cacheHitPercent !== null) {
+        tokensText += ' · ' + t('stats.cache_hit', { percent: formatNumber(stats.cacheHitPercent) });
+      }
+      setText(els.statTokens, tokensText);
+    } else {
+      setText(els.statTokens, '');
+    }
+    var hasTotal = hasTokens || stats.completionTokens > 0 || stats.totalTokens > 0;
+    els.statTotalItem.hidden = !hasTotal;
+    setText(els.statTotal, hasTotal ? t('stats.total', { tokens: formatCompactNumber(stats.totalTokens) }) : '');
+    var hasContext = stats.contextTokens > 0;
+    els.statContextItem.hidden = !hasContext;
+    setText(els.statContext, hasContext ? t('stats.context', { tokens: t('stats.tokens', { tokens: formatCompactNumber(stats.contextTokens) }) }) : '');
+  }
+
   function renderMessages() {
+    renderStats();
     if (!els.messages) { return; }
     if (!state.currentId) {
       showPlaceholder(t('sessions.empty'));

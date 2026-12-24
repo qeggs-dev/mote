@@ -82,6 +82,29 @@ type chatRequest struct {
 	MaxTokens int           `json:"max_tokens,omitempty"`
 }
 
+type promptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens"`
+}
+
+// apiUsage captures usage fields from both DeepSeek (prompt_cache_hit_tokens)
+// and OpenAI (prompt_tokens_details.cached_tokens) compatible providers.
+type apiUsage struct {
+	PromptTokens         int                  `json:"prompt_tokens"`
+	CompletionTokens     int                  `json:"completion_tokens"`
+	TotalTokens          int                  `json:"total_tokens"`
+	PromptCacheHitTokens int                  `json:"prompt_cache_hit_tokens"`
+	PromptTokensDetails  *promptTokensDetails `json:"prompt_tokens_details"`
+}
+
+func (u apiUsage) llmUsage() llm.Usage {
+	out := llm.Usage{PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens, TotalTokens: u.TotalTokens}
+	out.CacheHitTokens = u.PromptCacheHitTokens
+	if out.CacheHitTokens == 0 && u.PromptTokensDetails != nil {
+		out.CacheHitTokens = u.PromptTokensDetails.CachedTokens
+	}
+	return out
+}
+
 type chatResponse struct {
 	Choices []struct {
 		Message struct {
@@ -100,7 +123,7 @@ type chatResponse struct {
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage llm.Usage `json:"usage"`
+	Usage apiUsage `json:"usage"`
 }
 
 // Chat sends one non-streaming chat completion request.
@@ -235,7 +258,7 @@ func (p *Provider) Chat(ctx context.Context, req llm.Request) (llm.Response, err
 	return llm.Response{
 		Message:      msg,
 		FinishReason: chosen.FinishReason,
-		Usage:        decoded.Usage,
+		Usage:        decoded.Usage.llmUsage(),
 	}, nil
 }
 

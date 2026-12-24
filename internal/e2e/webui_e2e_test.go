@@ -35,8 +35,8 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	toolCall := `{"id":"chatcmpl-web-tool","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"I should change greeting.txt to hello webui.\nIt currently says hello world.\nThen I will replace the line, verify the file, and report the result.\nThis additional sentence makes the single-line preview long enough that the summary must show an ellipsis instead of wrapping onto a second visual line.","tool_calls":[{"id":"call_web_edit","type":"function","function":{"name":"edit_file","arguments":"{\"description\":\"Update greeting.txt to say hello webui\",\"path\":\"greeting.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello webui\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
-	final := `{"id":"chatcmpl-web-final","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"WebUI 已编辑 greeting.txt。","reasoning_content":"The edit succeeded; report it."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}`
+	toolCall := `{"id":"chatcmpl-web-tool","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"I should change greeting.txt to hello webui.\nIt currently says hello world.\nThen I will replace the line, verify the file, and report the result.\nThis additional sentence makes the single-line preview long enough that the summary must show an ellipsis instead of wrapping onto a second visual line.","tool_calls":[{"id":"call_web_edit","type":"function","function":{"name":"edit_file","arguments":"{\"description\":\"Update greeting.txt to say hello webui\",\"path\":\"greeting.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello webui\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_cache_hit_tokens":8}}`
+	final := `{"id":"chatcmpl-web-final","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"WebUI 已编辑 greeting.txt。","reasoning_content":"The edit succeeded; report it."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23,"prompt_cache_hit_tokens":16}}`
 	var mu sync.Mutex
 	var bodies []map[string]any
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +47,7 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 		bodies = append(bodies, decoded)
 		n := len(bodies)
 		mu.Unlock()
+		time.Sleep(25 * time.Millisecond)
 		w.Header().Set("Content-Type", "application/json")
 		if n == 1 {
 			_, _ = io.WriteString(w, toolCall)
@@ -229,6 +230,16 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 	if err := sessionlog.DecodeData(sent.Entries[1], &firstReasoning); err != nil || firstReasoning.Reasoning != "I should change greeting.txt to hello webui.\nIt currently says hello world.\nThen I will replace the line, verify the file, and report the result.\nThis additional sentence makes the single-line preview long enough that the summary must show an ellipsis instead of wrapping onto a second visual line." || len(firstReasoning.ToolCalls) != 1 {
 		t.Fatalf("first assistant log entry = %+v, %v", firstReasoning, err)
 	}
+	if firstReasoning.Usage == nil || firstReasoning.Usage.CacheHitTokens != 8 || firstReasoning.DurationMs <= 0 {
+		t.Fatalf("first assistant usage/duration = %+v / %d, want cache hit 8 and positive duration", firstReasoning.Usage, firstReasoning.DurationMs)
+	}
+	var finalAssistant sessionlog.AssistantMessageData
+	if err := sessionlog.DecodeData(sent.Entries[4], &finalAssistant); err != nil || finalAssistant.Usage == nil || finalAssistant.Usage.CacheHitTokens != 16 || finalAssistant.DurationMs <= 0 {
+		t.Fatalf("final assistant usage/duration = %+v / %d, err=%v", finalAssistant.Usage, finalAssistant.DurationMs, err)
+	}
+	if sent.Usage.CacheHitTokens != 24 {
+		t.Fatalf("aggregate CacheHitTokens = %d, want 24", sent.Usage.CacheHitTokens)
+	}
 	var toolResult sessionlog.ToolResultData
 	if err := sessionlog.DecodeData(sent.Entries[3], &toolResult); err != nil || toolResult.CallID != "call_web_edit" || toolResult.IsError {
 		t.Fatalf("tool result log entry = %+v, %v", toolResult, err)
@@ -281,12 +292,14 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 			t.Fatalf("headless browser dump-dom: %v", err)
 		}
 		dom := string(domOut)
-		wants := []string{"WebUI 已编辑 greeting.txt。", "greeting.txt", "Update greeting.txt to say hello webui", "I should change greeting.txt to hello webui.", "I should change greeting.txt to hello webui. It currently says hello world.", "class=\"tool-group\"", "class=\"reasoning\"", "data-call-id=\"call_web_edit\"", "data-state=\"ok\""}
+		wants := []string{"WebUI 已编辑 greeting.txt。", "greeting.txt", "Update greeting.txt to say hello webui", "I should change greeting.txt to hello webui.", "I should change greeting.txt to hello webui. It currently says hello world.", "class=\"tool-group\"", "class=\"reasoning\"", "data-call-id=\"call_web_edit\"", "data-state=\"ok\"", "id=\"stats-bar\"", "tok/s", "80%"}
 		switch webLang {
 		case "zh-CN":
-			wants = append(wants, "会话", "配置", "思维链", "工具调用", "调用参数", "操作描述", "编辑文件")
+			wants = append(wants, "会话", "配置", "思维链", "工具调用", "调用参数", "操作描述", "编辑文件", "1 轮 2 步", "缓存命中 80%", "总计 38", "上下文 20 tok")
 		case "en":
-			wants = append(wants, "Sessions", "Settings", "Reasoning", "Tool call", "Arguments", "Operation", "Edit file")
+			wants = append(wants, "Sessions", "Settings", "Reasoning", "Tool call", "Arguments", "Operation", "Edit file", "1 turns · 2 steps", "Cache hit 80%", "Total 38", "Context 20 tok")
+		case "ja":
+			wants = append(wants, "1 ターン · 2 ステップ", "キャッシュヒット 80%", "合計 38", "コンテキスト 20 tok")
 		}
 		for _, want := range wants {
 			if !strings.Contains(dom, want) {

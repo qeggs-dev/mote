@@ -96,13 +96,15 @@ X-Mote-Protocol: 0.2.0
 
 ```json
 {"seq":1,"type":"user/message","time":"2026-01-02T03:04:05Z","data":{"text":"please edit notes.txt"}}
-{"seq":2,"type":"assistant/message","time":"2026-01-02T03:04:06Z","data":{"content":"","reasoning":"I should use edit_file.","tool_calls":[{"id":"call_1","name":"edit_file","arguments":"{...}"}],"finish_reason":"tool_calls","usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}}
+{"seq":2,"type":"assistant/message","time":"2026-01-02T03:04:06Z","data":{"content":"","reasoning":"I should use edit_file.","tool_calls":[{"id":"call_1","name":"edit_file","arguments":"{...}"}],"finish_reason":"tool_calls","usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25,"cache_hit_tokens":12},"duration_ms":1200}}
 {"seq":3,"type":"tool/call","time":"2026-01-02T03:04:06Z","data":{"call_id":"call_1","name":"edit_file","arguments":"{...}"}}
 {"seq":4,"type":"tool/result","time":"2026-01-02T03:04:07Z","data":{"call_id":"call_1","name":"edit_file","content":"edited notes.txt (1 replacement)"}}
 {"seq":5,"type":"assistant/message","time":"2026-01-02T03:04:08Z","data":{"content":"final assistant text","finish_reason":"stop"}}
 ```
 
 事件类型、只追加约束与审计 SQL 见 [session-log.md](session-log.md)。`assistant/message` 的 `reasoning` 会保存在日志里，但不会进入下一轮模型请求。
+
+`assistant/message.duration_ms` 是该步 provider 调用的耗时（毫秒，最小 1ms，旧日志可缺省）；`usage.cache_hit_tokens` 是 `prompt_tokens` 中命中 prompt cache 的部分（provider 未报告时省略；DeepSeek 取顶层 `prompt_cache_hit_tokens`，OpenAI 取 `prompt_tokens_details.cached_tokens`）。它们供 WebUI 底部统计栏聚合，不进入模型上下文。
 
 每个工具调用必须在 `arguments` JSON 中带必填 `description`（目的说明）；校验通过后，Agent 在工具结果前加 `Purpose: <description>` 行。文件工具的参数说明与边界见 [tools.md](tools.md)。
 
@@ -114,7 +116,7 @@ X-Mote-Protocol: 0.2.0
   "content": "final assistant text",
   "steps": 2,
   "tool_calls": 1,
-  "usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38},
+  "usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38, "cache_hit_tokens": 24},
   "messages": ["...model-visible projection after the turn..."],
   "entries": ["...full append-only session log, seq ascending..."]
 }

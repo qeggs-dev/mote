@@ -49,6 +49,9 @@ type Usage struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
 	TotalTokens      int `json:"total_tokens"`
+	// CacheHitTokens is the part of PromptTokens served from the provider's prompt cache.
+	// It is omitted by providers that do not report cache accounting.
+	CacheHitTokens int `json:"cache_hit_tokens,omitempty"`
 }
 
 // Request is one chat completion request.

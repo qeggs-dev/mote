@@ -198,6 +198,52 @@ func TestCollapsedLogBlocksAreFlatAndSquare(t *testing.T) {
 	}
 }
 
+// TestSessionStatsPanelWiring pins the footer stats bar contract: markup,
+// data-driven renderer, computed inputs, and flat DSH-like layout styling.
+func TestSessionStatsPanelWiring(t *testing.T) {
+	for _, want := range []string{
+		`id="stats-bar"`,
+		`data-i18n-aria-label="stats.aria_label"`,
+		`id="stat-activity"`, `id="stat-tokens"`, `id="stat-total"`, `id="stat-context"`,
+		`id="stat-tokens-item"`, `id="stat-total-item"`, `id="stat-context-item"`,
+	} {
+		if !strings.Contains(pageHTML, want) {
+			t.Errorf("page.html missing stats markup %q", want)
+		}
+	}
+	for _, want := range []string{
+		"function computeSessionStats(entries)",
+		"function renderStats()",
+		"renderStats();",
+		"usage.cache_hit_tokens",
+		"data.duration_ms",
+		"stats.cacheHitPercent",
+		"stats.tokensPerSecond",
+		"t('stats.activity'",
+		"t('stats.speed'",
+		"t('stats.tokens'",
+		"t('stats.cache_hit'",
+		"t('stats.total'",
+		"t('stats.context'",
+		"formatCompactNumber",
+		"formatRate",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Errorf("app.js missing session stats logic %q", want)
+		}
+	}
+	rule := cssRuleFor(t, ".stats-bar ")
+	for _, want := range []string{"display: flex;", "flex-wrap: wrap;", "max-width: var(--content-width);", "border-top: 1px solid var(--line);", "color: var(--muted);"} {
+		if !strings.Contains(rule, want) {
+			t.Errorf("stats bar CSS missing %q", want)
+		}
+	}
+	item := cssRuleFor(t, ".stat-item ")
+	if !strings.Contains(item, "white-space: nowrap;") {
+		t.Error("stat items must stay on one line rather than wrap their own value")
+	}
+}
+
 // cssRuleFor returns the declaration block of the first rule whose selector
 // text starts exactly at the selector argument.
 func cssRuleFor(t *testing.T, selector string) string {
@@ -255,12 +301,14 @@ func renderFixtureData() ([]sessionlog.Entry, map[string]any) {
 				{ID: "call-ok", Name: "read_file", Arguments: okArgs},
 				{ID: "call-declared-only", Name: "not_logged", Arguments: "{}"},
 			},
+			Usage:      &llm.Usage{PromptTokens: 120, CompletionTokens: 30, TotalTokens: 150, CacheHitTokens: 90},
+			DurationMs: 2000,
 		}),
 		testLogEntry(3, sessionlog.TypeToolCall, sessionlog.ToolCallData{CallID: "call-ok", Name: "read_file", Arguments: okArgs}),
 		testLogEntry(4, sessionlog.TypeToolResult, sessionlog.ToolResultData{CallID: "call-ok", Name: "read_file", Content: fixtureToolResult}),
 		testLogEntry(5, sessionlog.TypeToolCall, sessionlog.ToolCallData{CallID: "call-err", Name: "write_file", Arguments: legacyArgs}),
 		testLogEntry(6, sessionlog.TypeToolResult, sessionlog.ToolResultData{CallID: "call-err", Name: "write_file", Content: fixtureErrorResult, IsError: true}),
-		testLogEntry(7, sessionlog.TypeAssistant, sessionlog.AssistantMessageData{Content: fixtureFinishedText}),
+		testLogEntry(7, sessionlog.TypeAssistant, sessionlog.AssistantMessageData{Content: fixtureFinishedText, Usage: &llm.Usage{PromptTokens: 80, CompletionTokens: 20, TotalTokens: 100}, DurationMs: 500}),
 		testLogEntry(8, sessionlog.TypeToolCall, sessionlog.ToolCallData{CallID: "call-orphan", Name: "shell", Arguments: orphanArgs}),
 		testLogEntry(9, sessionlog.TypeToolResult, sessionlog.ToolResultData{CallID: "ghost", Name: "ghost_tool", Content: fixtureOrphanText}),
 		testLogEntry(10, sessionlog.TypeToolCall, sessionlog.ToolCallData{CallID: "call-long", Name: "big", Arguments: longArgs}),
@@ -460,13 +508,27 @@ let source = fs.readFileSync(appPath, 'utf8');
 const closing = source.lastIndexOf('})();');
 assert.ok(closing > 0, 'app.js must close its IIFE');
 source = source.slice(0, closing) +
-  "\nglobalThis.__mote = { renderEntries: renderEntries, normalizeEntries: normalizeEntries, setupLanguage: setupLanguage, handleLocaleChange: handleLocaleChange, els: els, state: state, t: t };\n" +
+  "\nglobalThis.__mote = { renderEntries: renderEntries, normalizeEntries: normalizeEntries, setupLanguage: setupLanguage, handleLocaleChange: handleLocaleChange, els: els, state: state, t: t, computeSessionStats: computeSessionStats, renderStats: renderStats };\n" +
   source.slice(closing);
 vm.runInThisContext(source, { filename: 'app.js' });
 const mote = globalThis.__mote;
 assert.equal(typeof mote.renderEntries, 'function');
 assert.equal(typeof mote.setupLanguage, 'function');
 
+const computedStats = mote.computeSessionStats(fixture.entries);
+assert.deepEqual(computedStats, {
+  turns: 1, steps: 4,
+  promptTokens: 200, completionTokens: 50, cacheHitTokens: 90, totalTokens: 250,
+  durationMs: 2500, contextTokens: 80,
+  tokensPerSecond: 20, cacheHitPercent: 45
+});
+assert.deepEqual(mote.computeSessionStats([]), {
+  turns: 0, steps: 0,
+  promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, totalTokens: 0,
+  durationMs: 0, contextTokens: 0,
+  tokensPerSecond: null, cacheHitPercent: null
+});
+assert.equal(typeof mote.renderStats, 'function');
 const entries = fixture.entries;
 const frag = mote.renderEntries(entries);
 assert.equal(frag.tagName, '#FRAGMENT');
@@ -641,12 +703,30 @@ assert.equal(mote.renderEntries(undefined).children.length, 0);
 const select = new FakeNode('select');
 const sendBtn = new FakeNode('button');
 const messagesBox = new FakeNode('div');
+mote.els.statsBar = new FakeNode('footer');
+mote.els.statActivity = new FakeNode('span');
+mote.els.statTokens = new FakeNode('span');
+mote.els.statTotal = new FakeNode('span');
+mote.els.statContext = new FakeNode('span');
+mote.els.statTokensItem = new FakeNode('span');
+mote.els.statTotalItem = new FakeNode('span');
+mote.els.statContextItem = new FakeNode('span');
 mote.els.langSelect = select;
 mote.els.sendBtn = sendBtn;
 mote.els.messages = messagesBox;
 sendBtn.textContent = i18n.t('send');
 mote.state.currentId = 'fixture-session';
 mote.state.entries = entries;
+mote.renderStats();
+assert.equal(mote.els.statsBar.hidden, false);
+assert.equal(mote.els.statActivity.textContent, i18n.t('stats.activity', { turns: '1', steps: '4' }) + ' · ' + i18n.t('stats.speed', { rate: '20' }));
+const initialActivity = mote.els.statActivity.textContent;
+assert.equal(mote.els.statTokens.textContent, i18n.t('stats.tokens', { tokens: '200' }) + ' · ' + i18n.t('stats.cache_hit', { percent: '45' }));
+assert.equal(mote.els.statTotal.textContent, i18n.t('stats.total', { tokens: '250' }));
+assert.equal(mote.els.statContext.textContent, i18n.t('stats.context', { tokens: i18n.t('stats.tokens', { tokens: '80' }) }));
+assert.equal(mote.els.statTokensItem.hidden, false);
+assert.equal(mote.els.statTotalItem.hidden, false);
+assert.equal(mote.els.statContextItem.hidden, false);
 mote.setupLanguage();
 assert.equal(select.children.length, 12);
 assert.deepEqual(select.children.map(function (o) { return o.value; }), i18n.languages.map(function (l) { return l.code; }));
@@ -677,6 +757,11 @@ assert.notEqual(redrawnAssistant.children[1].children[0].textContent, beforeSumm
 const redrawnOk = messagesBox.children.filter(function (n) { return n.attrs['data-call-id'] === 'call-ok'; })[0];
 assert.equal(redrawnOk.children[0].textContent, i18n.t('tool.summary', { tool: i18n.t('tool.name.read_file'), description: collapsedDescription }));
 assert.notEqual(redrawnOk.children[0].textContent, expectedOkSummary);
+assert.equal(mote.els.statActivity.textContent, i18n.t('stats.activity', { turns: '1', steps: '4' }) + ' · ' + i18n.t('stats.speed', { rate: '20' }));
+assert.notEqual(mote.els.statActivity.textContent, initialActivity);
+assert.equal(mote.els.statTokens.textContent, i18n.t('stats.tokens', { tokens: '200' }) + ' · ' + i18n.t('stats.cache_hit', { percent: '45' }));
+assert.equal(mote.els.statTotal.textContent, i18n.t('stats.total', { tokens: '250' }));
+assert.equal(mote.els.statContext.textContent, i18n.t('stats.context', { tokens: i18n.t('stats.tokens', { tokens: '80' }) }));
 
 console.log(JSON.stringify({ ok: true, locale: fixture.locale, switchedTo: fixture.switchTo, topLevel: top.length, groups: groups.length }));
 `

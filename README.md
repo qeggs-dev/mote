@@ -13,7 +13,7 @@ mote 用 Go 编写：同一个二进制按 `--role` 参数加载 Starter、Host�
 - **APPEND_ONLY Session Log**：schema v3 把每一轮的事件追加到 `session_log`（思维链、assistant 内容、tool/call、tool/result）；模型上下文只加载 model-visible 投影（不含思维链），其余按需查数据库。
 - **文件工具**：`list_dir`、`read_file`、`write_file`、`edit_file`，限定在 Host 的工作目录内，原子写回；每次调用必须带 `description` 操作描述，工具结果带 `Purpose:` 行。
 - CLI Client：启动时摘要模型配置状态；`/config`、`/sessions`、`/new`、`/use`、`/history`、普通文本对话；每轮展示工具调用与结果摘要。
-- WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史）、LLM 配置表单；工具调用与结果合并折叠、思维链折叠，折叠摘要显示模型填写的操作描述，卡片更单调且为直角；亮白/暗色主题沿用 DSH 的语义配色、细边框与系统字体栈；界面 i18n 支持 12 种常见语言（顶栏切换、自动检测、记住选择）；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。
+- WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史）、LLM 配置表单；工具调用与结果合并折叠、思维链折叠，折叠摘要显示模型填写的操作描述，卡片更单调且为直角；亮白/暗色主题沿用 DSH 的语义配色、细边框与系统字体栈；输入区下方有 DSH 风格会话统计栏（轮/步、平均 tok/s、输入与缓存命中率、总计、最近上下文 token）；界面 i18n 支持 12 种常见语言（顶栏切换、自动检测、记住选择）；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。
 - MCP stdio 客户端库（JSON-RPC 2.0、initialize、tools/list、tools/call）已实现；尚未接入 Host。
 - 纯 Go 依赖（含 SQLite），`CGO_ENABLED=0` 可静态构建。
 

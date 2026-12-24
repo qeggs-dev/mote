@@ -56,6 +56,24 @@
           <button type="submit" id="send-btn" class="btn primary" data-i18n="send">发送</button>
         </form>
         <div class="progress" id="sending-indicator" role="status" hidden><span class="spinner" aria-hidden="true"></span><span data-i18n="sending.indicator">正在等待 Host 回复…</span></div>
+        <footer class="stats-bar" id="stats-bar" aria-label="会话统计" data-i18n-aria-label="stats.aria_label" hidden>
+          <span class="stat-item" id="stat-activity-item">
+            <svg class="stat-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"></circle><path d="M8 4.5V8l2.5 1.5"></path></svg>
+            <span id="stat-activity"></span>
+          </span>
+          <span class="stat-item" id="stat-tokens-item">
+            <svg class="stat-icon" viewBox="0 0 16 16" aria-hidden="true"><ellipse cx="8" cy="4" rx="5" ry="2"></ellipse><path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"></path></svg>
+            <span id="stat-tokens"></span>
+          </span>
+          <span class="stat-item" id="stat-total-item">
+            <svg class="stat-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M11.5 3H4l4.5 5L4 13h7.5"></path></svg>
+            <span id="stat-total"></span>
+          </span>
+          <span class="stat-item" id="stat-context-item">
+            <svg class="stat-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" opacity="0.35"></circle><path d="M8 2a6 6 0 0 1 5.2 9"></path></svg>
+            <span id="stat-context"></span>
+          </span>
+        </footer>
       </div>
     </main>
   </div>

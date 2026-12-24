@@ -58,6 +58,9 @@ type AssistantMessageData struct {
 	ToolCalls    []llm.ToolCall `json:"tool_calls,omitempty"`
 	FinishReason string         `json:"finish_reason,omitempty"`
 	Usage        *llm.Usage     `json:"usage,omitempty"`
+	// DurationMs is the wall-clock provider-call latency that produced this
+	// assistant step. Zero means the log predates timing or was migrated.
+	DurationMs int64 `json:"duration_ms,omitempty"`
 }
 
 // ToolCallData is the payload for a tool/call entry.
