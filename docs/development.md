@@ -45,7 +45,7 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 | `internal/llm` | Provider 无关的 Message/ToolCall/ToolSpec/Request/Response/Provider 接口 |
 | `internal/llm/openai` | OpenAI 兼容 `/chat/completions` 的非流式实现；解析 `reasoning_content` 到 `llm.Message.Reasoning`（不回传） |
 | `internal/sessionlog` | 日志事件结构、类型校验与 model-visible `ModelMessages` 投影 |
-| `internal/tool` | `Tool` 与 `Registry` 接口 |
+| `internal/tool` | `Tool` 与 `Registry` 接口；必填 `description` 校验（非空、单行、≤500 字符） |
 | `internal/tools/files` | 有 root 边界的文件读取/写入/编辑工具 |
 | `internal/agent` | 带工具调用的有界 Agent 循环、系统提示注入、usage 累计；内存 `Registry` |
 | `internal/mcp` | MCP stdio 客户端库（尚未接入 Host） |
@@ -57,10 +57,11 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 - `internal/store` 有跨进程独占锁测试（测试二进制自身作为 helper 子进程）和 schema v1→v3 / v2→v3 迁移测试（含旧 messages → session_log 转换、append-only 触发器）；`internal/sessionlog` 独立测投影。
 - 会话日志与模型可见性：`internal/agent` 的新增测试证明 reasoning 会被写入日志但不会进入下一次 Provider 请求；`internal/llm/openai` 测 `reasoning_content`/`reasoning` 捕获和不回传；Host 测试检查 `messages` 与 `entries` 同时返回且 reasoning 不在 messages 里。
 - `internal/llm/openai` 用 `httptest` 假 OpenAI 服务验证请求形状、tool_calls 解析、错误与取消。
-- `internal/agent` 用 fake Provider + fake Store + fake tool 覆盖纯文本、工具调用、错误恢复、MaxSteps、usage、日志事件顺序与 reasoning 投影排除。
+- `internal/agent` 用 fake Provider + fake Store + fake tool 覆盖纯文本、工具调用、错误恢复、MaxSteps、usage、日志事件顺序、reasoning 投影排除与 `Purpose:` 前缀。
+- `internal/tool` / `internal/tools/files`：每个文件工具的 schema、描述校验（缺失/空白/控制字符/超过 500 rune 拒绝且无文件副作用）及正常调用均测试。
 - `internal/mcp` 用 helper 子进程模拟 MCP server；不访问网络。
 - `internal/host` 的 `TestAgentSessionEditsWorkspaceFile` 用 `httptest` 假 OpenAI 服务驱动完整 Host API 并实际修改临时目录中的文件；假响应含 `reasoning_content`，断言完整日志 `entries` 与不泄漏 reasoning 的 `messages`。
-- `internal/clientweb`：cookie 登录/CSRF/XSS、浏览器 API 全流程、静态资源、`Run` 的 URL 打印与停止；日志渲染测试检查工具调用+结果在同一折叠、思维链折叠、单调直角卡片。
+- `internal/clientweb`：cookie 登录/CSRF/XSS、浏览器 API 全流程、静态资源（含 `/assets/i18n.js`）、`Run` 的 URL 打印与停止；日志渲染测试检查工具调用+结果在同一折叠、思维链折叠、单调直角卡片、description 操作描述展示与旧数据回退；`i18n_test.go` 校验 12 语言、key/占位符一致性、别名/优先级/持久化与 Node DOM 语言切换。
 - `internal/e2e` 的 `TestMain` 在 Go 临时目录编译一次 `./cmd/mote`；现有测试含 CLI 全链路、预检失败、锁竞争、同 cwd 多数据库，`TestAgentEditsWorkspaceFileThroughCLI`（真实二进制 + CLI + 假 Provider → `edit_file` 改写文件，模型可见 4 条消息 + 5 行完整日志且 reasoning 不进入请求）和 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`（真实 Host 进程 + WebUI 浏览器 API + 假 Provider → 编辑文件，校验 entries）。
 - 可选真实浏览器冒烟：设置 `MOTE_EDGE_PATH`（以及可选的 `MOTE_WEBUI_SCREENSHOT`、`MOTE_EDGE_FORCE_DARK=1`）后只跑该测试；默认测试不依赖浏览器，未设置时该分支不执行。`internal/clientweb/theme_test.go` 校验 DSH 亮白/暗色 token 与旧暖色不得回归。
 - 测试里的错误码断言用 `failure.CodeOf`；不要匹配 message 文本。

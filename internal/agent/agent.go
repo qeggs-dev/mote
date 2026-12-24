@@ -202,18 +202,28 @@ func (a *Agent) executeTool(ctx context.Context, call llm.ToolCall) (content str
 	if err := json.Unmarshal(args, &probe); err != nil {
 		return fmt.Sprintf("error: invalid arguments JSON for tool %q: %v", call.Name, err), true, nil
 	}
+	purpose := tool.Purpose(args)
 	if a.tools == nil {
-		return fmt.Sprintf("error: unknown tool %q", call.Name), true, nil
+		return withPurpose(purpose, fmt.Sprintf("error: unknown tool %q", call.Name)), true, nil
 	}
 	out, err := a.tools.Execute(ctx, call.Name, args)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", false, ctxErr
 		}
-		return "error: " + err.Error(), true, nil
+		return withPurpose(purpose, "error: "+err.Error()), true, nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return "", false, ctxErr
 	}
-	return out, false, nil
+	return withPurpose(purpose, out), false, nil
+}
+
+// withPurpose prefixes the model-visible tool result with the compliance
+// Purpose line required for every tool call that carries a valid description.
+func withPurpose(purpose, content string) string {
+	if purpose == "" {
+		return content
+	}
+	return "Purpose: " + purpose + "\n" + content
 }

@@ -53,11 +53,25 @@ func New(root string) *Toolkit {
 // edit_file.
 func (t *Toolkit) Tools() []tool.Tool {
 	return []tool.Tool{
-		&listDirTool{tk: t},
-		&readFileTool{tk: t},
-		&writeFileTool{tk: t},
-		&editFileTool{tk: t},
+		describedTool{inner: &listDirTool{tk: t}},
+		describedTool{inner: &readFileTool{tk: t}},
+		describedTool{inner: &writeFileTool{tk: t}},
+		describedTool{inner: &editFileTool{tk: t}},
 	}
+}
+
+// describedTool enforces the required description parameter before delegating
+// to a file tool. The schema advertises it and every tool call must carry a
+// non-empty single-line purpose (max 500 characters).
+type describedTool struct{ inner tool.Tool }
+
+func (d describedTool) Definition() llm.ToolSpec { return d.inner.Definition() }
+
+func (d describedTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	if _, err := tool.RequireDescription(args); err != nil {
+		return "", err
+	}
+	return d.inner.Execute(ctx, args)
 }
 
 // resolveRoot makes the configured root absolute, follows symlinks on it and
@@ -495,29 +509,42 @@ func writeFileAtomic(path string, data []byte, perm fs.FileMode) error {
 const listDirSchema = `{
   "type": "object",
   "properties": {
+    "description": {
+      "type": "string",
+      "description": "Required. A one-line description of why this tool call is needed (its purpose), used for audit and shown to the user. Non-empty, max 500 characters, no control characters."
+    },
     "path": {
       "type": "string",
       "description": "Directory path relative to the workspace root. Defaults to \".\"."
     }
   },
+  "required": ["description"],
   "additionalProperties": false
 }`
 
 const readFileSchema = `{
   "type": "object",
   "properties": {
+    "description": {
+      "type": "string",
+      "description": "Required. A one-line description of why this tool call is needed (its purpose), used for audit and shown to the user. Non-empty, max 500 characters, no control characters."
+    },
     "path": {
       "type": "string",
       "description": "Relative path of the file to read, using forward slashes."
     }
   },
-  "required": ["path"],
+  "required": ["description", "path"],
   "additionalProperties": false
 }`
 
 const writeFileSchema = `{
   "type": "object",
   "properties": {
+    "description": {
+      "type": "string",
+      "description": "Required. A one-line description of why this tool call is needed (its purpose), used for audit and shown to the user. Non-empty, max 500 characters, no control characters."
+    },
     "path": {
       "type": "string",
       "description": "Relative path of the file to create or overwrite, using forward slashes."
@@ -527,13 +554,17 @@ const writeFileSchema = `{
       "description": "Complete new text content of the file. May be empty."
     }
   },
-  "required": ["path", "content"],
+  "required": ["description", "path", "content"],
   "additionalProperties": false
 }`
 
 const editFileSchema = `{
   "type": "object",
   "properties": {
+    "description": {
+      "type": "string",
+      "description": "Required. A one-line description of why this tool call is needed (its purpose), used for audit and shown to the user. Non-empty, max 500 characters, no control characters."
+    },
     "path": {
       "type": "string",
       "description": "Relative path of the file to edit, using forward slashes."
@@ -551,6 +582,6 @@ const editFileSchema = `{
       "description": "Replace every occurrence when true. When false or omitted, old_text must occur exactly once. Defaults to false."
     }
   },
-  "required": ["path", "old_text", "new_text"],
+  "required": ["description", "path", "old_text", "new_text"],
   "additionalProperties": false
 }`

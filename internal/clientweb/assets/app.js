@@ -4,15 +4,31 @@
   var MAX_INPUT_HEIGHT = 200;
   var MAX_TOOL_TEXT = 20000;
 
+  // i18n.js is loaded (deferred) before this script. It owns locale selection,
+  // persistence, URL sync and static DOM translation; this file only uses t().
+  var i18n = window.MoteI18n;
+
   var state = {
     sessions: [],
     currentId: null,
     entries: [],
     config: null,
+    configError: null,
+    hostChecked: false,
+    hostConnected: false,
+    hostError: null,
+    loadingMessages: false,
     sending: false,
     selectSeq: 0,
     configSaving: false
   };
+
+  function t(key, vars) { return i18n.t(key, vars); }
+
+  function formatNumber(value) {
+    try { return Number(value).toLocaleString(i18n.getLanguage()); }
+    catch (err) { return String(value); }
+  }
 
   var els = {};
 
@@ -48,6 +64,7 @@
       composer: byId('composer'),
       input: byId('message-input'),
       sendBtn: byId('send-btn'),
+      langSelect: byId('lang-select'),
       sendingIndicator: byId('sending-indicator')
     };
   }
@@ -75,7 +92,7 @@
         }
         if (!res.ok) {
           var info = data && data.error ? data.error : null;
-          var err = new Error(info && info.message ? info.message : ('请求失败（HTTP ' + res.status + '）'));
+          var err = new Error(info && info.message ? info.message : t('error.http', { status: res.status }));
           err.code = info && info.code ? info.code : ('HTTP_' + res.status);
           err.status = res.status;
           throw err;
@@ -86,34 +103,42 @@
   }
 
   function formatError(err) {
-    if (!err) { return '未知错误'; }
+    if (!err) { return t('error.unknown'); }
     var code = err.code ? String(err.code) : '';
     var msg = err.message ? String(err.message) : String(err);
-    return code ? code + '：' + msg : msg;
+    return code ? t('error.code_message', { code: code, message: msg }) : msg;
   }
 
   function setText(el, value) {
     if (el) { el.textContent = value === undefined || value === null ? '' : String(value); }
   }
 
-  function showAlert(el, text) {
+  function showAlert(el, key, vars) {
     if (!el) { return; }
-    el.textContent = text;
+    el._moteAlert = { kind: 'error', key: key, vars: vars };
+    el.textContent = t(key, vars);
     el.classList.remove('ok');
     el.hidden = false;
   }
 
-  function showOk(el, text) {
+  function showOk(el, key, vars) {
     if (!el) { return; }
-    el.textContent = text;
+    el._moteAlert = { kind: 'ok', key: key, vars: vars };
+    el.textContent = t(key, vars);
     el.classList.add('ok');
     el.hidden = false;
   }
 
   function hideAlert(el) {
     if (!el) { return; }
+    el._moteAlert = null;
     el.hidden = true;
     el.textContent = '';
+  }
+
+  function refreshAlert(el) {
+    if (!el || el.hidden || !el._moteAlert) { return; }
+    el.textContent = t(el._moteAlert.key, el._moteAlert.vars);
   }
 
   function formatTime(raw) {
@@ -121,7 +146,7 @@
     var d = new Date(raw);
     if (isNaN(d.getTime())) { return String(raw); }
     try {
-      return d.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+      return d.toLocaleString(i18n.getLanguage(), { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
     } catch (err) {
       return d.toISOString();
     }
@@ -130,7 +155,7 @@
   function truncate(text, max) {
     var s = String(text);
     if (s.length <= max) { return s; }
-    return s.slice(0, max) + '\n…（内容过长，已截断）';
+    return s.slice(0, max) + t('truncate.notice');
   }
 
   function autoGrow() {
@@ -143,15 +168,27 @@
     ta.style.overflowY = needed > MAX_INPUT_HEIGHT ? 'auto' : 'hidden';
   }
 
-  function refreshStatus() {
-    return api('GET', '/api/ui/status').then(function (st) {
-      if (!els.hostState) { return; }
-      els.hostState.textContent = '';
+  function renderHostState() {
+    if (!els.hostState) { return; }
+    els.hostState.textContent = '';
+    if (state.hostConnected) {
       var dot = document.createElement('span');
       dot.className = 'dot';
       els.hostState.appendChild(dot);
-      els.hostState.appendChild(document.createTextNode('Host 已连接'));
+      els.hostState.appendChild(document.createTextNode(t('host.connected')));
       els.hostState.className = 'host-state ok';
+    } else {
+      els.hostState.textContent = t('host.connect_failed', { message: formatError(state.hostError) });
+      els.hostState.className = 'host-state error';
+    }
+  }
+
+  function refreshStatus() {
+    return api('GET', '/api/ui/status').then(function (st) {
+      state.hostChecked = true;
+      state.hostConnected = true;
+      state.hostError = null;
+      renderHostState();
       setText(els.hostVersion, st.version);
       setText(els.hostProtocol, st.protocol);
       setText(els.hostSchema, st.schema_version);
@@ -159,37 +196,45 @@
       setText(els.hostStarted, st.started_at);
       setText(els.webVersion, st.web_version);
     }).catch(function (err) {
-      if (!els.hostState) { return; }
-      els.hostState.textContent = '无法连接 Host：' + formatError(err);
-      els.hostState.className = 'host-state error';
+      state.hostChecked = true;
+      state.hostConnected = false;
+      state.hostError = err;
+      renderHostState();
     });
   }
 
   function renderConfigSummary() {
     if (!els.configSummary) { return; }
     var cfg = state.config;
-    if (!cfg) { els.configSummary.textContent = '配置未读取'; return; }
+    if (!cfg) {
+      els.configSummary.textContent = state.configError
+        ? t('config.load_failed', { message: formatError(state.configError) })
+        : t('config.not_read');
+      return;
+    }
     var parts = [];
-    parts.push('模型：' + (cfg.model ? cfg.model : '未配置'));
-    parts.push(cfg.api_key_set ? 'API Key 已设置' : 'API Key 未设置');
+    parts.push(t('config.model_line', { model: cfg.model ? cfg.model : t('config.not_configured') }));
+    parts.push(cfg.api_key_set ? t('config.key_set') : t('config.key_unset'));
     els.configSummary.textContent = parts.join(' · ');
   }
 
   function loadConfig() {
     return api('GET', '/api/ui/config').then(function (cfg) {
       state.config = cfg;
+      state.configError = null;
       renderConfigSummary();
     }).catch(function (err) {
-      if (els.configSummary) { els.configSummary.textContent = '配置读取失败：' + formatError(err); }
+      state.configError = err;
+      renderConfigSummary();
     });
   }
 
   function updateConfigMeta() {
     var set = !!(state.config && state.config.api_key_set);
     if (els.configApiKey) {
-      els.configApiKey.placeholder = set ? '已设置 · 留空保持原值' : '未设置 · 输入 API Key';
+      els.configApiKey.placeholder = set ? t('config.key_placeholder_set') : t('config.key_placeholder_unset');
     }
-    setText(els.configKeyHint, set ? 'API Key 已设置：留空表示保持原值。' : 'API Key 未设置。');
+    setText(els.configKeyHint, set ? t('config.key_hint_set') : t('config.key_hint_unset'));
   }
 
   function openConfig() {
@@ -208,7 +253,7 @@
       els.configBaseUrl.focus();
       els.configBaseUrl.select();
     }).catch(function (err) {
-      showAlert(els.configMessage, '读取配置失败：' + formatError(err));
+      showAlert(els.configMessage, 'config.load_failed', { message: formatError(err) });
     });
   }
 
@@ -236,9 +281,9 @@
       els.configApiKey.value = '';
       updateConfigMeta();
       renderConfigSummary();
-      showOk(els.configMessage, '配置已保存。');
+      showOk(els.configMessage, 'config.saved');
     }).catch(function (err) {
-      showAlert(els.configMessage, '保存失败：' + formatError(err));
+      showAlert(els.configMessage, 'config.save_failed', { message: formatError(err) });
     }).then(function () {
       state.configSaving = false;
       els.configSave.disabled = false;
@@ -257,7 +302,7 @@
       if (s.id === state.currentId) { btn.setAttribute('aria-current', 'true'); }
       var title = document.createElement('span');
       title.className = 'session-title';
-      title.textContent = s.title || '未命名会话';
+      title.textContent = s.title || t('session.untitled');
       var meta = document.createElement('span');
       meta.className = 'session-time';
       meta.textContent = formatTime(s.updated_at);
@@ -288,17 +333,17 @@
 
   function roleLabel(role) {
     switch (role) {
-      case 'user': return '你';
-      case 'assistant': return '助手';
-      case 'tool': return '工具';
-      case 'system': return '系统';
-      default: return role || '消息';
+      case 'user': return t('role.user');
+      case 'assistant': return t('role.assistant');
+      case 'tool': return t('role.tool');
+      case 'system': return t('role.system');
+      default: return role || t('role.message');
     }
   }
 
   function summarizeArgs(raw) {
     var s = String(raw || '').replace(/\s+/g, ' ').trim();
-    if (s === '') { return '（无参数）'; }
+    if (s === '') { return t('tool.no_args'); }
     if (s.length > 160) { s = s.slice(0, 160) + '…'; }
     return s;
   }
@@ -374,7 +419,7 @@
   function appendMessageContent(wrap, text) {
     var body = document.createElement('div');
     body.className = 'msg-content' + (text === '' ? ' empty' : '');
-    body.textContent = text === '' ? '（空消息）' : text;
+    body.textContent = text === '' ? t('msg.empty') : text;
     wrap.appendChild(body);
   }
 
@@ -383,7 +428,7 @@
     details.className = 'reasoning';
     setLogAttrs(details, entry);
     var summary = document.createElement('summary');
-    summary.textContent = '思维链 · ' + Array.from(reasoning).length + ' 字';
+    summary.textContent = t('reasoning.summary', { count: formatNumber(Array.from(reasoning).length) });
     details.appendChild(summary);
     var body = document.createElement('div');
     body.className = 'reasoning-body';
@@ -422,16 +467,16 @@
     details.className = 'log-raw';
     setLogAttrs(details, entry);
     var summary = document.createElement('summary');
-    var seqLabel = entry && entry.seq !== undefined && entry.seq !== null ? ' · seq ' + entry.seq : '';
-    summary.textContent = '日志条目 · ' + (asText(entry && entry.type) || 'unknown') + seqLabel;
+    var seqLabel = entry && entry.seq !== undefined && entry.seq !== null ? ' · ' + t('log.seq', { seq: formatNumber(entry.seq) }) : '';
+    summary.textContent = t('log.unknown_type', { type: asText(entry && entry.type) || 'unknown' }) + seqLabel;
     details.appendChild(summary);
     var pre = document.createElement('pre');
     var raw = entry ? entry.data : undefined;
     if (typeof raw === 'string') {
-      pre.textContent = raw === '' ? '（空）' : raw;
+      pre.textContent = raw === '' ? t('log.empty_value') : raw;
     } else {
       try { pre.textContent = JSON.stringify(raw, null, 2); } catch (err) { pre.textContent = String(raw); }
-      if (pre.textContent === undefined) { pre.textContent = '（空）'; }
+      if (pre.textContent === undefined) { pre.textContent = t('log.empty_value'); }
     }
     details.appendChild(pre);
     return details;
@@ -444,9 +489,41 @@
     try { return JSON.stringify(raw, null, 2); } catch (err) { return String(raw); }
   }
 
+  // The model-supplied operation description lives in tool/call arguments as a
+  // JSON string field. Empty, missing or malformed arguments fall back cleanly.
+  function toolDescription(callData) {
+    var raw = toolArgsText(callData);
+    if (raw === '') { return ''; }
+    try {
+      var parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { return ''; }
+      if (typeof parsed.description !== 'string') { return ''; }
+      return parsed.description.trim() === '' ? '' : parsed.description;
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function summarizeDescription(desc) {
+    var s = asText(desc).replace(/\s+/g, ' ').trim();
+    if (s.length > 160) { s = s.slice(0, 160) + '…'; }
+    return s;
+  }
+
+  function toolDisplayName(rawName) {
+    var name = asText(rawName);
+    switch (name) {
+      case 'list_dir': return t('tool.name.list_dir');
+      case 'read_file': return t('tool.name.read_file');
+      case 'write_file': return t('tool.name.write_file');
+      case 'edit_file': return t('tool.name.edit_file');
+      default: return name === '' ? t('tool.unnamed') : name;
+    }
+  }
+
   function summarizeResult(raw) {
     var s = asText(raw).replace(/\s+/g, ' ').trim();
-    if (s === '') { return '（空结果）'; }
+    if (s === '') { return t('tool.empty_result'); }
     if (s.length > 120) { s = s.slice(0, 120) + '…'; }
     return s;
   }
@@ -459,22 +536,25 @@
   }
 
   function toolSummaryText(callEntry, resultEntry, state) {
-    var parts = [];
     var callData = callEntry ? parseEntryData(callEntry) : null;
     var resultData = resultEntry ? parseEntryData(resultEntry) : null;
+    var text;
     if (callEntry) {
-      parts.push('工具调用');
-      parts.push(asText(callData.name) || '未命名工具');
-      parts.push(summarizeArgs(toolArgsText(callData)));
+      var tool = toolDisplayName(callData.name);
+      var description = toolDescription(callData);
+      if (description !== '') {
+        text = t('tool.summary', { tool: tool, description: summarizeDescription(description) });
+      } else {
+        text = t('tool.summary_legacy', { tool: tool, args: summarizeArgs(toolArgsText(callData)) });
+      }
     } else {
-      parts.push('工具结果');
-      parts.push(asText(resultData && resultData.name) || '未命名工具');
-      parts.push('无对应调用');
+      var orphanTool = toolDisplayName(resultData && resultData.name);
+      text = t('tool.result_summary', { tool: orphanTool, preview: summarizeResult(resultData && resultData.content) });
+      text += ' · ' + t('tool.state.no_call');
     }
-    if (state === 'error' || state === 'orphan-error') { parts.push('错误'); }
-    if (state === 'unfinished') { parts.push('未完成'); }
-    if (!callEntry) { parts.push(summarizeResult(resultData && resultData.content)); }
-    return parts.join(' · ');
+    if (state === 'error' || state === 'orphan-error') { text += ' · ' + t('tool.state.error'); }
+    if (state === 'unfinished') { text += ' · ' + t('tool.state.unfinished'); }
+    return text;
   }
 
   function renderToolGroup(callEntry, resultEntry) {
@@ -493,7 +573,7 @@
     var callID = asText(callData && callData.call_id) || asText(resultData && resultData.call_id);
     if (callID !== '') { details.setAttribute('data-call-id', callID); }
     details.setAttribute('data-state', state);
-    details.setAttribute('data-tool-name', asText(callData && callData.name) || asText(resultData && resultData.name) || '未命名工具');
+    details.setAttribute('data-tool-name', asText(callData && callData.name) || asText(resultData && resultData.name) || t('tool.unnamed'));
 
     var summary = document.createElement('summary');
     summary.textContent = toolSummaryText(callEntry, resultEntry, state);
@@ -503,9 +583,9 @@
     body.className = 'tool-group-body';
 
     var metaParts = [];
-    if (lead && lead.seq !== undefined && lead.seq !== null) { metaParts.push('seq ' + lead.seq); }
+    if (lead && lead.seq !== undefined && lead.seq !== null) { metaParts.push(t('log.seq', { seq: formatNumber(lead.seq) })); }
     if (callID !== '') { metaParts.push(callID); }
-    if (resultEntry && lead && resultEntry.seq !== lead.seq) { metaParts.push('结果 seq ' + resultEntry.seq); }
+    if (resultEntry && lead && resultEntry.seq !== lead.seq) { metaParts.push(t('log.result_seq', { seq: formatNumber(resultEntry.seq) })); }
     if (lead && lead.time) {
       var when = formatTime(lead.time);
       if (when !== '') { metaParts.push(when); }
@@ -517,19 +597,39 @@
       body.appendChild(meta);
     }
 
+    if (callEntry) {
+      var descSection = document.createElement('section');
+      descSection.className = 'tool-section tool-description';
+      var descLabel = document.createElement('div');
+      descLabel.className = 'tool-section-label';
+      descLabel.textContent = t('tool.description');
+      descSection.appendChild(descLabel);
+      var fullDescription = toolDescription(callData);
+      var descPre = document.createElement('pre');
+      descPre.className = 'tool-description-text';
+      if (fullDescription !== '') {
+        descPre.textContent = fullDescription;
+      } else {
+        descPre.textContent = t('tool.no_description');
+        descPre.classList.add('tool-pending');
+      }
+      descSection.appendChild(descPre);
+      body.appendChild(descSection);
+    }
+
     var callSection = document.createElement('section');
     callSection.className = 'tool-section';
     var callLabel = document.createElement('div');
     callLabel.className = 'tool-section-label';
-    callLabel.textContent = callEntry ? '调用参数' : '调用';
+    callLabel.textContent = callEntry ? t('tool.args') : t('tool.call');
     callSection.appendChild(callLabel);
     var argsPre = document.createElement('pre');
     argsPre.className = 'tool-args';
     if (callEntry) {
       var argsRaw = toolArgsText(callData);
-      argsPre.textContent = argsRaw === '' ? '（无参数）' : prettyArgs(argsRaw);
+      argsPre.textContent = argsRaw === '' ? t('tool.no_args') : prettyArgs(argsRaw);
     } else {
-      argsPre.textContent = '（无对应调用）';
+      argsPre.textContent = t('tool.no_call_text');
       argsPre.classList.add('tool-pending');
     }
     callSection.appendChild(argsPre);
@@ -542,21 +642,21 @@
     var contentText = resultEntry ? asText(resultData.content) : '';
     var wasTruncated = contentText.length > MAX_TOOL_TEXT;
     if (!resultEntry) {
-      resultLabel.textContent = '结果';
+      resultLabel.textContent = t('tool.result');
     } else if (wasTruncated) {
-      resultLabel.textContent = '结果（已截断，共 ' + contentText.length + ' 字）';
+      resultLabel.textContent = t('tool.result_truncated', { count: formatNumber(contentText.length) });
     } else {
-      resultLabel.textContent = '结果';
+      resultLabel.textContent = t('tool.result');
     }
-    if (isError) { resultLabel.textContent += ' · 错误'; resultLabel.classList.add('tool-error'); }
+    if (isError) { resultLabel.textContent += ' · ' + t('tool.state.error'); resultLabel.classList.add('tool-error'); }
     resultSection.appendChild(resultLabel);
     var resultPre = document.createElement('pre');
     resultPre.className = 'tool-result-text';
     if (!resultEntry) {
-      resultPre.textContent = '（未收到结果）';
+      resultPre.textContent = t('tool.no_result_text');
       resultPre.classList.add('tool-pending');
     } else if (contentText === '') {
-      resultPre.textContent = '（无输出）';
+      resultPre.textContent = t('tool.no_output_text');
     } else {
       resultPre.textContent = truncate(contentText, MAX_TOOL_TEXT);
     }
@@ -608,11 +708,15 @@
   function renderMessages() {
     if (!els.messages) { return; }
     if (!state.currentId) {
-      showPlaceholder('还没有会话。点击「新建会话」，或直接在下方输入消息开始。');
+      showPlaceholder(t('sessions.empty'));
+      return;
+    }
+    if (state.loadingMessages) {
+      showPlaceholder(t('messages.loading_session'));
       return;
     }
     if (!state.entries || state.entries.length === 0) {
-      showPlaceholder('这个会话还没有消息，在下方输入开始对话。');
+      showPlaceholder(t('messages.empty_session'));
       return;
     }
     els.messages.textContent = '';
@@ -626,17 +730,20 @@
     renderSessions();
     var seq = ++state.selectSeq;
     hideAlert(els.chatError);
-    showPlaceholder('正在加载消息…');
+    state.loadingMessages = true;
+    renderMessages();
     return api('GET', '/api/ui/sessions/' + encodeURIComponent(id) + '/messages').then(function (data) {
       if (seq !== state.selectSeq) { return; }
+      state.loadingMessages = false;
       state.entries = data && Array.isArray(data.entries) ? data.entries : [];
       if (data && data.session) { updateSession(data.session); }
       renderMessages();
     }).catch(function (err) {
       if (seq !== state.selectSeq) { return; }
+      state.loadingMessages = false;
       state.entries = [];
       renderMessages();
-      showAlert(els.chatError, '加载消息失败：' + formatError(err));
+      showAlert(els.chatError, 'messages.load_failed', { message: formatError(err) });
     });
   }
 
@@ -646,6 +753,7 @@
       if (state.currentId && !state.sessions.some(function (s) { return s.id === state.currentId; })) {
         state.currentId = null;
         state.entries = [];
+        state.loadingMessages = false;
       }
       hideAlert(els.sessionsError);
       renderSessions();
@@ -657,7 +765,7 @@
       }
       return undefined;
     }).catch(function (err) {
-      showAlert(els.sessionsError, '会话列表加载失败：' + formatError(err));
+      showAlert(els.sessionsError, 'sessions.load_failed', { message: formatError(err) });
       renderMessages();
     });
   }
@@ -671,12 +779,13 @@
       state.sessions.unshift(s);
       state.currentId = s.id;
       state.entries = [];
+      state.loadingMessages = false;
       state.selectSeq++;
       renderSessions();
       renderMessages();
       els.input.focus();
     }).catch(function (err) {
-      showAlert(els.sessionsError, '新建会话失败：' + formatError(err));
+      showAlert(els.sessionsError, 'session.new_failed', { message: formatError(err) });
     });
   }
 
@@ -691,7 +800,7 @@
     state.sending = on;
     if (els.sendBtn) {
       els.sendBtn.disabled = on;
-      els.sendBtn.textContent = on ? '发送中…' : '发送';
+      els.sendBtn.textContent = on ? t('send.sending') : t('send');
     }
     if (els.input) { els.input.disabled = on; }
     if (els.sendingIndicator) { els.sendingIndicator.hidden = !on; }
@@ -712,6 +821,7 @@
         state.sessions.unshift(s);
         state.currentId = s.id;
         state.entries = [];
+        state.loadingMessages = false;
         state.selectSeq++;
         sessionId = s.id;
         createdHere = true;
@@ -728,7 +838,7 @@
       renderMessages();
       return loadSessions();
     }).catch(function (err) {
-      showAlert(els.chatError, '发送失败：' + formatError(err));
+      showAlert(els.chatError, 'messages.send_failed', { message: formatError(err) });
       if (createdHere) { renderMessages(); }
     }).then(function () {
       setSending(false);
@@ -756,6 +866,53 @@
     }
   }
 
+  function renderLanguageOptions() {
+    if (!els.langSelect || !i18n) { return; }
+    els.langSelect.textContent = '';
+    var langs = i18n.languages || [];
+    for (var i = 0; i < langs.length; i++) {
+      var option = document.createElement('option');
+      option.value = langs[i].code;
+      option.textContent = langs[i].name;
+      els.langSelect.appendChild(option);
+    }
+  }
+
+  function syncLanguageSelect() {
+    if (els.langSelect && i18n) { els.langSelect.value = i18n.getLanguage(); }
+  }
+
+  function updateSendButtonLabel() {
+    if (!els.sendBtn) { return; }
+    els.sendBtn.textContent = state.sending ? t('send.sending') : t('send');
+  }
+
+  function handleLocaleChange() {
+    syncLanguageSelect();
+    if (state.hostChecked) { renderHostState(); }
+    if (state.config || state.configError) { renderConfigSummary(); }
+    updateConfigMeta();
+    refreshAlert(els.chatError);
+    refreshAlert(els.sessionsError);
+    refreshAlert(els.configMessage);
+    renderSessions();
+    renderMessages();
+    updateSendButtonLabel();
+  }
+
+  function setupLanguage() {
+    if (!i18n) { return; }
+    renderLanguageOptions();
+    syncLanguageSelect();
+    if (els.langSelect) {
+      els.langSelect.addEventListener('change', function () {
+        i18n.setLanguage(els.langSelect.value);
+      });
+    }
+    i18n.onChange(handleLocaleChange);
+    i18n.applyStatic();
+  }
+
   function bindEvents() {
     els.newSession.addEventListener('click', newSession);
     els.composer.addEventListener('submit', function (ev) { ev.preventDefault(); handleSend(); });
@@ -779,6 +936,7 @@
   function startup() {
     bindEls();
     bindEvents();
+    setupLanguage();
     autoGrow();
     refreshStatus();
     loadConfig();

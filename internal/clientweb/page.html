@@ -6,6 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>mote · WebUI</title>
 <link rel="stylesheet" href="/assets/app.css">
+<script defer src="/assets/i18n.js"></script>
 <script defer src="/assets/app.js"></script>
 </head>
 <body>
@@ -13,47 +14,48 @@
   <header class="topbar">
     <div class="brand">
       <h1>mote</h1>
-      <span class="tagline">WebUI 客户端</span>
+      <span class="tagline" data-i18n="app.tagline">WebUI 客户端</span>
     </div>
     <div class="hostbar" id="hostbar">
-      <span class="host-state {{if .Error}}error{{else}}ok{{end}}" id="host-state">{{if .Error}}{{.Error}}{{else}}<span class="dot"></span>Host 已连接{{end}}</span>
+      <span class="host-state {{if .Error}}error{{else}}ok{{end}}" id="host-state">{{if .Error}}{{.Error}}{{else}}<span class="dot"></span><span data-i18n="host.connected">Host 已连接</span>{{end}}</span>
       <dl class="hostmeta" id="hostmeta">
-        <div><dt>Host 版本</dt><dd id="host-version">{{.HostVersion}}</dd></div>
-        <div><dt>协议版本</dt><dd id="host-protocol">{{.Protocol}}</dd></div>
-        <div><dt>Schema 版本</dt><dd id="host-schema">{{.SchemaVersion}}</dd></div>
-        <div><dt>Host PID</dt><dd id="host-pid">{{.HostPID}}</dd></div>
-        <div><dt>启动时间</dt><dd id="host-started">{{.StartedAt}}</dd></div>
-        <div><dt>WebUI 版本</dt><dd id="web-version">{{.WebVersion}}</dd></div>
+        <div><dt data-i18n="host.version">Host 版本</dt><dd id="host-version">{{.HostVersion}}</dd></div>
+        <div><dt data-i18n="host.protocol">协议版本</dt><dd id="host-protocol">{{.Protocol}}</dd></div>
+        <div><dt data-i18n="host.schema">Schema 版本</dt><dd id="host-schema">{{.SchemaVersion}}</dd></div>
+        <div><dt data-i18n="host.pid">Host PID</dt><dd id="host-pid">{{.HostPID}}</dd></div>
+        <div><dt data-i18n="host.started">启动时间</dt><dd id="host-started">{{.StartedAt}}</dd></div>
+        <div><dt data-i18n="host.web_version">WebUI 版本</dt><dd id="web-version">{{.WebVersion}}</dd></div>
       </dl>
     </div>
-    <button type="button" id="config-open" class="btn ghost">配置</button>
+    <select id="lang-select" class="lang-select" aria-label="语言" data-i18n-aria-label="lang.label"></select>
+    <button type="button" id="config-open" class="btn ghost" data-i18n="config.open">配置</button>
   </header>
 
   <div class="workspace">
-    <aside class="sidebar" aria-label="会话侧栏">
+    <aside class="sidebar" aria-label="会话侧栏" data-i18n-aria-label="sessions.sidebar">
       <div class="sidebar-head">
-        <h2>会话</h2>
-        <button type="button" id="new-session" class="btn small">新建会话</button>
+        <h2 data-i18n="sessions.title">会话</h2>
+        <button type="button" id="new-session" class="btn small" data-i18n="sessions.new">新建会话</button>
       </div>
       <p class="side-error" id="sessions-error" role="alert" hidden></p>
-      <ul class="session-list" id="session-list" aria-label="会话列表"></ul>
-      <p class="empty-sessions" id="sessions-empty" hidden>还没有会话。点击「新建会话」，或直接在下方输入消息开始。</p>
+      <ul class="session-list" id="session-list" aria-label="会话列表" data-i18n-aria-label="sessions.list"></ul>
+      <p class="empty-sessions" id="sessions-empty" hidden data-i18n="sessions.empty">还没有会话。点击「新建会话」，或直接在下方输入消息开始。</p>
       <div class="sidebar-foot">
-        <span id="config-summary" class="config-summary">正在读取配置…</span>
+        <span id="config-summary" class="config-summary" data-i18n="config.loading">正在读取配置…</span>
       </div>
     </aside>
 
-    <main class="chat" aria-label="消息区">
+    <main class="chat" aria-label="消息区" data-i18n-aria-label="messages.region">
       <div class="messages" id="messages" aria-live="polite">
-        <p class="placeholder" id="messages-placeholder">正在加载会话…</p>
+        <p class="placeholder" id="messages-placeholder" data-i18n="messages.loading">正在加载会话…</p>
       </div>
       <div class="composer-wrap">
         <div class="chat-error" id="chat-error" role="alert" hidden></div>
         <form id="composer" class="composer" autocomplete="off">
-          <textarea id="message-input" rows="1" placeholder="输入消息… Enter 发送，Shift+Enter 换行" aria-label="消息输入框"></textarea>
-          <button type="submit" id="send-btn" class="btn primary">发送</button>
+          <textarea id="message-input" rows="1" placeholder="输入消息… Enter 发送，Shift+Enter 换行" data-i18n-placeholder="composer.placeholder" aria-label="消息输入框" data-i18n-aria-label="composer.label"></textarea>
+          <button type="submit" id="send-btn" class="btn primary" data-i18n="send">发送</button>
         </form>
-        <div class="progress" id="sending-indicator" role="status" hidden><span class="spinner" aria-hidden="true"></span>正在等待 Host 回复…</div>
+        <div class="progress" id="sending-indicator" role="status" hidden><span class="spinner" aria-hidden="true"></span><span data-i18n="sending.indicator">正在等待 Host 回复…</span></div>
       </div>
     </main>
   </div>
@@ -62,28 +64,28 @@
 <div class="modal-backdrop" id="config-panel" hidden>
   <section class="modal" role="dialog" aria-modal="true" aria-labelledby="config-title">
     <div class="modal-head">
-      <h2 id="config-title">LLM 配置</h2>
-      <button type="button" class="btn ghost small" id="config-close" aria-label="关闭配置">关闭</button>
+      <h2 id="config-title" data-i18n="config.title">LLM 配置</h2>
+      <button type="button" class="btn ghost small" id="config-close" aria-label="关闭配置" data-i18n-aria-label="config.close.label" data-i18n="config.close">关闭</button>
     </div>
     <form id="config-form" class="config-form" autocomplete="off">
       <label class="field">
-        <span>Base URL</span>
+        <span data-i18n="config.base_url">Base URL</span>
         <input type="text" id="config-base-url" name="base_url" placeholder="https://api.example.com/v1" spellcheck="false">
       </label>
       <label class="field">
-        <span>模型</span>
+        <span data-i18n="config.model">模型</span>
         <input type="text" id="config-model" name="model" placeholder="gpt-4o-mini" spellcheck="false">
       </label>
       <label class="field">
-        <span>API Key</span>
+        <span data-i18n="config.api_key">API Key</span>
         <input type="password" id="config-api-key" name="api_key" value="" autocomplete="new-password" spellcheck="false">
         <small id="config-key-hint" class="hint"></small>
       </label>
-      <p class="hint">API Key 输入框始终为空；留空表示保持已保存的 Key 不变。</p>
+      <p class="hint" data-i18n="config.hint">API Key 输入框始终为空；留空表示保持已保存的 Key 不变。</p>
       <p class="form-message" id="config-message" role="alert" hidden></p>
       <div class="modal-actions">
-        <button type="button" class="btn ghost" id="config-cancel">取消</button>
-        <button type="submit" class="btn primary" id="config-save">保存配置</button>
+        <button type="button" class="btn ghost" id="config-cancel" data-i18n="config.cancel">取消</button>
+        <button type="submit" class="btn primary" id="config-save" data-i18n="config.save">保存配置</button>
       </div>
     </form>
   </section>

@@ -18,9 +18,24 @@ func newToolkit(t *testing.T) (*Toolkit, string) {
 }
 
 // call invokes one tool by name. args may be a JSON string or any marshallable
-// value; nil means an empty argument object.
+// value; nil means an empty argument object. Map arguments without an explicit
+// description get a default test purpose, because every file tool now requires
+// one; negative description tests pass raw JSON instead.
 func call(t *testing.T, tk *Toolkit, name string, args any) (string, error) {
 	t.Helper()
+	if args == nil {
+		args = map[string]any{"description": "test operation"}
+	}
+	if m, ok := args.(map[string]any); ok {
+		if _, exists := m["description"]; !exists {
+			copy := make(map[string]any, len(m)+1)
+			for k, v := range m {
+				copy[k] = v
+			}
+			copy["description"] = "test operation"
+			args = copy
+		}
+	}
 	var raw json.RawMessage
 	switch v := args.(type) {
 	case nil:
@@ -83,12 +98,12 @@ func TestToolDefinitions(t *testing.T) {
 		props    []string
 	}
 	wants := map[string]want{
-		"list_dir":   {required: nil, props: []string{"path"}},
-		"read_file":  {required: []string{"path"}, props: []string{"path"}},
-		"write_file": {required: []string{"path", "content"}, props: []string{"path", "content"}},
+		"list_dir":   {required: []string{"description"}, props: []string{"description", "path"}},
+		"read_file":  {required: []string{"description", "path"}, props: []string{"description", "path"}},
+		"write_file": {required: []string{"description", "path", "content"}, props: []string{"description", "path", "content"}},
 		"edit_file": {
-			required: []string{"path", "old_text", "new_text"},
-			props:    []string{"path", "old_text", "new_text", "replace_all"},
+			required: []string{"description", "path", "old_text", "new_text"},
+			props:    []string{"description", "path", "old_text", "new_text", "replace_all"},
 		},
 	}
 	seen := map[string]bool{}
@@ -568,7 +583,7 @@ func TestContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, tl := range tk.Tools() {
-		_, err := tl.Execute(ctx, json.RawMessage(`{}`))
+		_, err := tl.Execute(ctx, json.RawMessage(`{"description":"cancel check"}`))
 		if !errors.Is(err, context.Canceled) {
 			t.Errorf("%s: err = %v, want context.Canceled", tl.Definition().Name, err)
 		}

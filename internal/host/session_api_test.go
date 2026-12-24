@@ -116,7 +116,7 @@ func TestAgentSessionEditsWorkspaceFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first := `{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"I should edit notes.txt for the user.","tool_calls":[{"id":"call_1","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"notes.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello mote\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+	first := `{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"I should edit notes.txt for the user.","tool_calls":[{"id":"call_1","type":"function","function":{"name":"edit_file","arguments":"{\"description\":\"Update notes.txt greeting to hello mote\",\"path\":\"notes.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello mote\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
 	second := `{"id":"chatcmpl-2","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Edited notes.txt","reasoning_content":"The file was updated, now reply."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}`
 	var mu sync.Mutex
 	var seen []map[string]any
@@ -182,6 +182,9 @@ func TestAgentSessionEditsWorkspaceFile(t *testing.T) {
 	if res.Messages[2].ToolCallID != "call_1" || !strings.Contains(res.Messages[2].Content, "notes.txt") {
 		t.Fatalf("tool message = %+v", res.Messages[2])
 	}
+	if !strings.HasPrefix(res.Messages[2].Content, "Purpose: Update notes.txt greeting to hello mote\n") {
+		t.Fatalf("tool result missing Purpose line: %q", res.Messages[2].Content)
+	}
 
 	// The full append-only log is returned alongside the model-visible context.
 	wantEntries := []sessionlog.Type{sessionlog.TypeUser, sessionlog.TypeAssistant, sessionlog.TypeToolCall, sessionlog.TypeToolResult, sessionlog.TypeAssistant}
@@ -204,6 +207,9 @@ func TestAgentSessionEditsWorkspaceFile(t *testing.T) {
 	var toolResult sessionlog.ToolResultData
 	if err := sessionlog.DecodeData(res.Entries[3], &toolResult); err != nil || toolResult.CallID != "call_1" || toolResult.IsError {
 		t.Fatalf("tool/result entry = %+v, %v", toolResult, err)
+	}
+	if !strings.HasPrefix(toolResult.Content, "Purpose: Update notes.txt greeting to hello mote\n") {
+		t.Fatalf("logged tool result missing Purpose line: %q", toolResult.Content)
 	}
 	if res.Messages[1].Reasoning != "" || res.Messages[3].Reasoning != "" {
 		t.Fatalf("model-visible messages leaked reasoning: %+v", res.Messages)

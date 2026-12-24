@@ -41,6 +41,7 @@ END;
 
 - `assistant/message` 的 `reasoning` 来自 OpenAI 兼容响应的 `reasoning_content`（没有时回退到 `reasoning` 字段），原样保存供审计。
 - `tool/call` 是显式的调用记录（方便按行审计，也与 assistant 上的 `tool_calls` 对应）；`tool/result` 记录工具实际返回或错误文本及 `is_error`。
+- 每个工具调用都必须带必填 `description` 操作描述（写在 `tool/call.data.arguments` 的原始 JSON 中，英文参数说明）；有效描述的 `tool/result.content` 以 `Purpose: <description>` 行开头，因此 UI 折叠摘要和审计查询都能直接读出这次操作用途。
 
 ## 模型可见上下文（Model-Messages 投影）
 

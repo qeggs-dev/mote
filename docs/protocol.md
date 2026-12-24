@@ -88,8 +88,8 @@ X-Mote-Protocol: 0.2.0
 `messages` 是**模型可见上下文投影**，使用 provider-neutral 结构（`internal/llm.Message`）；它不包含思维链、usage 或 tool/call 审计行：
 
 ```json
-{"role":"assistant","content":"","tool_calls":[{"id":"call_1","name":"edit_file","arguments":"{\"path\":\"notes.txt\",\"old_text\":\"a\",\"new_text\":\"b\"}"}]}
-{"role":"tool","content":"edited notes.txt (1 replacement)","tool_call_id":"call_1","name":"edit_file"}
+{"role":"assistant","content":"","tool_calls":[{"id":"call_1","name":"edit_file","arguments":"{\"description\":\"Update notes.txt greeting\",\"path\":\"notes.txt\",\"old_text\":\"a\",\"new_text\":\"b\"}"}]}
+{"role":"tool","content":"Purpose: Update notes.txt greeting\nedited notes.txt (1 replacement)","tool_call_id":"call_1","name":"edit_file"}
 ```
 
 `entries` 是完整的 append-only session log（schema v3 的 `session_log` 表），按 `seq` 升序，包含思维链与工具调用/结果：
@@ -103,6 +103,9 @@ X-Mote-Protocol: 0.2.0
 ```
 
 事件类型、只追加约束与审计 SQL 见 [session-log.md](session-log.md)。`assistant/message` 的 `reasoning` 会保存在日志里，但不会进入下一轮模型请求。
+
+每个工具调用必须在 `arguments` JSON 中带必填 `description`（目的说明）；校验通过后，Agent 在工具结果前加 `Purpose: <description>` 行。文件工具的参数说明与边界见 [tools.md](tools.md)。
+
 
 `POST /api/v1/sessions/{id}/messages` 请求体：`{"text":"..."}`。成功返回 200：
 

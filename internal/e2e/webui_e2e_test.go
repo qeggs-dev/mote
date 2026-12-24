@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +35,7 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	toolCall := `{"id":"chatcmpl-web-tool","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"I should change greeting.txt to hello webui.","tool_calls":[{"id":"call_web_edit","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"greeting.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello webui\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+	toolCall := `{"id":"chatcmpl-web-tool","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"I should change greeting.txt to hello webui.","tool_calls":[{"id":"call_web_edit","type":"function","function":{"name":"edit_file","arguments":"{\"description\":\"Update greeting.txt to say hello webui\",\"path\":\"greeting.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello webui\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
 	final := `{"id":"chatcmpl-web-final","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"WebUI 已编辑 greeting.txt。","reasoning_content":"The edit succeeded; report it."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}`
 	var mu sync.Mutex
 	var bodies []map[string]any
@@ -124,6 +125,11 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 		t.Fatalf("web banner = %q; host stderr=%s", line, hostErr.String())
 	}
 	webURL := strings.TrimPrefix(line, "mote web: ")
+	webLang := os.Getenv("MOTE_WEBUI_LANG")
+	if webLang == "" {
+		webLang = "zh-CN"
+	}
+	webURL += "&lang=" + url.QueryEscape(webLang)
 	webStopped := false
 	defer func() {
 		cancelWeb()
@@ -215,6 +221,9 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 		t.Fatalf("sent = %+v", sent)
 	}
 
+	if !strings.HasPrefix(sent.Messages[2].Content, "Purpose: Update greeting.txt to say hello webui\n") {
+		t.Fatalf("WebUI tool result missing Purpose line: %q", sent.Messages[2].Content)
+	}
 	assertLogEntryTypes(t, sent.Entries)
 	var firstReasoning sessionlog.AssistantMessageData
 	if err := sessionlog.DecodeData(sent.Entries[1], &firstReasoning); err != nil || firstReasoning.Reasoning != "I should change greeting.txt to hello webui." || len(firstReasoning.ToolCalls) != 1 {
@@ -272,7 +281,14 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 			t.Fatalf("headless browser dump-dom: %v", err)
 		}
 		dom := string(domOut)
-		for _, want := range []string{"WebUI 已编辑 greeting.txt。", "greeting.txt", "会话", "配置", "思维链", "工具调用", "class=\"tool-group\"", "class=\"reasoning\"", "调用参数", "I should change greeting.txt to hello webui."} {
+		wants := []string{"WebUI 已编辑 greeting.txt。", "greeting.txt", "Update greeting.txt to say hello webui", "I should change greeting.txt to hello webui.", "class=\"tool-group\"", "class=\"reasoning\"", "data-call-id=\"call_web_edit\"", "data-state=\"ok\""}
+		switch webLang {
+		case "zh-CN":
+			wants = append(wants, "会话", "配置", "思维链", "工具调用", "调用参数", "操作描述", "编辑文件")
+		case "en":
+			wants = append(wants, "Sessions", "Settings", "Reasoning", "Tool call", "Arguments", "Operation", "Edit file")
+		}
+		for _, want := range wants {
 			if !strings.Contains(dom, want) {
 				t.Errorf("browser-rendered DOM missing %q", want)
 			}

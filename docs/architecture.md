@@ -61,6 +61,8 @@ Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
 
 循环最多 16 步（Host 的 `defaultMaxSteps`）；`internal/agent` 自身默认 8 步。所有 Provider 调用与工具执行都传递 `context`，客户端断开时会取消。
 
+每个工具调用必须带必填的 `description` 操作描述（非空、单行、最多 500 字符；英文参数说明，校验由 `internal/tool.RequireDescription` 统一提供）。Agent 会把有效描述以 `Purpose: <description>` 行放进工具结果（成功和工具错误都带），再进入会话日志与下一轮模型历史；UI 的折叠摘要直接展示该描述。详见 [tools.md](tools.md)。
+
 ### 文件工具
 
 Host 以进程 cwd 为 root 构造 `internal/tools/files.Toolkit`，只暴露四个工具：`list_dir`、`read_file`、`write_file`、`edit_file`。它们拒绝 `..` 越界、root 外绝对路径与指向 root 外的符号链接；写入使用同目录临时文件 + rename，并保留既有权限位。详见 [tools.md](tools.md)。

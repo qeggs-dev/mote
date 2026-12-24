@@ -643,7 +643,7 @@ func TestSendAppendsAuditLogButOnlyProjectsVisibleContext(t *testing.T) {
 				Role:      llm.RoleAssistant,
 				Content:   "working",
 				Reasoning: "PRIVATE_REASONING_STEP",
-				ToolCalls: []llm.ToolCall{{ID: "call_echo", Name: "echo", Arguments: "{\"text\":\"hi\"}"}},
+				ToolCalls: []llm.ToolCall{{ID: "call_echo", Name: "echo", Arguments: "{\"description\":\"Echo hi for the user\",\"text\":\"hi\"}"}},
 			},
 			FinishReason: "tool_calls",
 			Usage:        llm.Usage{PromptTokens: 3, CompletionTokens: 2, TotalTokens: 5},
@@ -692,14 +692,14 @@ func TestSendAppendsAuditLogButOnlyProjectsVisibleContext(t *testing.T) {
 	if err := sessionlog.DecodeData(entries[2], &call); err != nil {
 		t.Fatal(err)
 	}
-	if call.CallID != "call_echo" || call.Name != "echo" || call.Arguments != "{\"text\":\"hi\"}" {
+	if call.CallID != "call_echo" || call.Name != "echo" || call.Arguments != "{\"description\":\"Echo hi for the user\",\"text\":\"hi\"}" {
 		t.Errorf("tool/call entry = %+v", call)
 	}
 	var toolResult sessionlog.ToolResultData
 	if err := sessionlog.DecodeData(entries[3], &toolResult); err != nil {
 		t.Fatal(err)
 	}
-	if toolResult.CallID != "call_echo" || toolResult.Name != "echo" || toolResult.Content != "echo:hi" || toolResult.IsError {
+	if toolResult.CallID != "call_echo" || toolResult.Name != "echo" || toolResult.Content != "Purpose: Echo hi for the user\necho:hi" || toolResult.IsError {
 		t.Errorf("tool/result entry = %+v", toolResult)
 	}
 	var final sessionlog.AssistantMessageData
@@ -727,7 +727,7 @@ func TestSendAppendsAuditLogButOnlyProjectsVisibleContext(t *testing.T) {
 	if req.Messages[1].Role != llm.RoleAssistant || len(req.Messages[1].ToolCalls) != 1 || req.Messages[1].Content != "working" {
 		t.Errorf("request assistant message = %+v", req.Messages[1])
 	}
-	if req.Messages[2].Role != llm.RoleTool || req.Messages[2].ToolCallID != "call_echo" || req.Messages[2].Content != "echo:hi" {
+	if req.Messages[2].Role != llm.RoleTool || req.Messages[2].ToolCallID != "call_echo" || req.Messages[2].Content != "Purpose: Echo hi for the user\necho:hi" {
 		t.Errorf("request tool message = %+v", req.Messages[2])
 	}
 	raw, _ := json.Marshal(req.Messages)

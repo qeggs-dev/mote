@@ -29,6 +29,9 @@ var appCSS string
 //go:embed assets/app.js
 var appJS string
 
+//go:embed assets/i18n.js
+var i18nJS string
+
 var pageTemplate = template.Must(template.New("mote-web").Parse(pageHTML))
 
 const cookieName = "mote_web_session"
@@ -146,9 +149,17 @@ func (h *webHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if !h.authorized(r) {
 		if r.Method == http.MethodGet && path == "/" {
-			if got := r.URL.Query().Get("key"); got != "" && auth.Equal(got, h.key) {
+			q := r.URL.Query()
+			if got := q.Get("key"); got != "" && auth.Equal(got, h.key) {
 				http.SetCookie(w, &http.Cookie{Name: cookieName, Value: h.key, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
-				http.Redirect(w, r, "/", http.StatusSeeOther)
+				// Drop only the one-time key; keep locale and any other query
+				// parameters across the exchange (e.g. /?key=...&lang=ja).
+				q.Del("key")
+				target := "/"
+				if encoded := q.Encode(); encoded != "" {
+					target += "?" + encoded
+				}
+				http.Redirect(w, r, target, http.StatusSeeOther)
 				return
 			}
 		}
@@ -167,6 +178,8 @@ func (h *webHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.servePage(w, r)
 	case path == "/assets/app.js":
 		serveAsset(w, r, "text/javascript; charset=utf-8", appJS)
+	case path == "/assets/i18n.js":
+		serveAsset(w, r, "text/javascript; charset=utf-8", i18nJS)
 	case path == "/assets/app.css":
 		serveAsset(w, r, "text/css; charset=utf-8", appCSS)
 	default:

@@ -72,10 +72,16 @@ func TestHandlerRequiresBrowserKeyAndHidesHostToken(t *testing.T) {
 	if strings.Contains(body, host.srv.URL) {
 		t.Errorf("WebUI page should not expose the Host URL")
 	}
-	// The shell must load only same-origin embedded assets and contain no inline
-	// script or style declarations that CSP would have to weaken for.
-	if strings.Count(body, "<script") != 1 || !strings.Contains(body, `<script defer src="/assets/app.js"></script>`) {
-		t.Errorf("page should load exactly one external same-origin script")
+	// The shell must load only same-origin embedded assets, i18n.js before app.js,
+	// and contain no inline script or style declarations that CSP would have to
+	// weaken for.
+	if strings.Count(body, "<script") != 2 {
+		t.Errorf("page should load exactly two external same-origin scripts (i18n then app)")
+	}
+	i18nAt := strings.Index(body, `<script defer src="/assets/i18n.js"></script>`)
+	appAt := strings.Index(body, `<script defer src="/assets/app.js"></script>`)
+	if i18nAt < 0 || appAt < 0 || i18nAt > appAt {
+		t.Errorf("page must load /assets/i18n.js before /assets/app.js (i18n=%d app=%d)", i18nAt, appAt)
 	}
 	if !strings.Contains(body, `<link rel="stylesheet" href="/assets/app.css">`) {
 		t.Errorf("page should load the same-origin stylesheet")
@@ -135,7 +141,7 @@ func TestHandlerRequiresBrowserKeyAndHidesHostToken(t *testing.T) {
 	}
 
 	// Static assets are cookie-protected like every other route.
-	for _, asset := range []string{"/assets/app.js", "/assets/app.css"} {
+	for _, asset := range []string{"/assets/app.js", "/assets/i18n.js", "/assets/app.css"} {
 		if w := get(asset, nil); w.Code != http.StatusForbidden {
 			t.Errorf("anonymous %s = %d, want 403", asset, w.Code)
 		}
@@ -165,6 +171,21 @@ func TestStaticAssetsReachableAndSafe(t *testing.T) {
 		t.Errorf("asset response missing CSP: %q", csp)
 	}
 
+	i18nResp := c.get("/assets/i18n.js")
+	if i18nResp.Code != http.StatusOK {
+		t.Fatalf("i18n.js = %d", i18nResp.Code)
+	}
+	if ct := i18nResp.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
+		t.Errorf("i18n.js content-type = %q", ct)
+	}
+	if i18nResp.Body.String() != i18nJS || i18nJS == "" {
+		t.Error("served i18n.js differs from the embedded asset or is empty")
+	}
+	requireNoHostSecret(t, "i18n.js", i18nResp.Body.String())
+	if csp := i18nResp.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") {
+		t.Errorf("i18n.js response missing CSP: %q", csp)
+	}
+
 	cssResp := c.get("/assets/app.css")
 	if cssResp.Code != http.StatusOK {
 		t.Fatalf("app.css = %d", cssResp.Code)
@@ -176,7 +197,7 @@ func TestStaticAssetsReachableAndSafe(t *testing.T) {
 		t.Error("served app.css differs from embedded asset")
 	}
 
-	if appJS == "" || appCSS == "" {
+	if appJS == "" || appCSS == "" || i18nJS == "" {
 		t.Fatal("embedded assets are empty")
 	}
 	// No HTML injection sinks, no timers/polling, no eval-like dynamic code.
@@ -187,6 +208,18 @@ func TestStaticAssetsReachableAndSafe(t *testing.T) {
 	} {
 		if strings.Contains(appJS, banned) {
 			t.Errorf("app.js must not contain %q", banned)
+		}
+	}
+	// i18n.js is the only asset allowed to persist the locale preference; it must
+	// stay dependency-free and free of HTML/script injection sinks too.
+	for _, banned := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "setInterval", "setTimeout", "eval(", "new Function", "<script"} {
+		if strings.Contains(i18nJS, banned) {
+			t.Errorf("i18n.js must not contain %q", banned)
+		}
+	}
+	for _, want := range []string{"MoteI18n", "mote.locale", "normalizeLocale", "replaceState"} {
+		if !strings.Contains(i18nJS, want) {
+			t.Errorf("i18n.js missing %q", want)
 		}
 	}
 	// Required browser behaviour: same-origin API, custom write header, safe DOM
@@ -274,6 +307,7 @@ func TestRunPrintsLoopbackURLAndServesPage(t *testing.T) {
 		{"/api/ui/config", "api_key_set"},
 		{"/api/ui/sessions", "sessions"},
 		{"/assets/app.js", "X-Mote-Web"},
+		{"/assets/i18n.js", "MoteI18n"},
 		{"/assets/app.css", "prefers-color-scheme"},
 	} {
 		r, err := client.Get("http://" + u.Host + tc.path)
@@ -334,5 +368,41 @@ func TestPageEscapesHostErrorText(t *testing.T) {
 	requireNoHostSecret(t, "error page", body)
 	if !strings.Contains(body, "[redacted]") {
 		t.Error("error page should show redacted Host error text")
+	}
+}
+
+// TestKeyExchangePreservesLanguageQuery pins that the one-time key exchange
+// keeps ?lang=... (and any future parameters) so the first page a browser opens
+// already carries the requested locale, while the secret key is dropped.
+func TestKeyExchangePreservesLanguageQuery(t *testing.T) {
+	host := newFakeHost(t)
+	h := newHandler(browserKey, apiclient.New(host.srv.URL, hostSecret))
+
+	r := httptest.NewRequest(http.MethodGet, "/?key="+browserKey+"&lang=ja&foo=bar", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("key exchange with lang = %d, want 303", w.Code)
+	}
+	location := w.Header().Get("Location")
+	u, err := url.Parse(location)
+	if err != nil {
+		t.Fatalf("Location %q: %v", location, err)
+	}
+	q := u.Query()
+	if u.Path != "/" || q.Get("lang") != "ja" || q.Get("foo") != "bar" {
+		t.Errorf("Location = %q, want / with lang=ja and foo=bar", location)
+	}
+	if q.Get("key") != "" {
+		t.Errorf("Location = %q, the one-time key must not survive the exchange", location)
+	}
+	var cookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == cookieName {
+			cookie = c
+		}
+	}
+	if cookie == nil || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("cookie = %+v", cookie)
 	}
 }

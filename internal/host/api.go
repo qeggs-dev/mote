@@ -27,7 +27,7 @@ import (
 
 const defaultMaxSteps = 16
 
-const defaultSystemPrompt = "You are mote, a small local coding agent running in a workspace directory. Use the provided tools to inspect and edit files inside that workspace. Read before editing, keep changes focused, and briefly report what you changed. Paths outside the workspace are not accessible."
+const defaultSystemPrompt = "You are mote, a small local coding agent running in a workspace directory. Use the provided tools to inspect and edit files inside that workspace. Read before editing, keep changes focused, and briefly report what you changed. Every tool call must include a non-empty, single-line `description` parameter stating the purpose of that call (max 500 characters); tool results begin with a Purpose line. Paths outside the workspace are not accessible."
 
 type api struct {
 	token        string
