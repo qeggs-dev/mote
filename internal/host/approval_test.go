@@ -199,7 +199,7 @@ func TestApprovalEndpointsNoPendingStaleAndDecisionOnce(t *testing.T) {
 	a.unregisterTurn(sess.ID, turn)
 }
 
-func TestSendMessageBlocksOnApprovalAndApprovedReadSucceeds(t *testing.T) {
+func TestSendMessageElevatedApprovalAfterOrdinarySandboxDenial(t *testing.T) {
 	a, st := newTestAPI(t)
 	parent := t.TempDir()
 	root := filepath.Join(parent, "root")
@@ -211,13 +211,16 @@ func TestSendMessageBlocksOnApprovalAndApprovedReadSucceeds(t *testing.T) {
 	if err := os.WriteFile(outside, []byte("OUTSIDE-NOTE-CONTENT"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	argsJSON, _ := json.Marshal(map[string]any{"description": "Read the external release note", "path": outside})
+	ordinaryArgs, _ := json.Marshal(map[string]any{"description": "Read the external release note", "path": outside})
+	elevatedArgs, _ := json.Marshal(map[string]any{"description": "Read the external release note with elevated access", "path": outside})
 	provider, requests := newFakeProvider(t, func(n int, decoded map[string]any, w http.ResponseWriter) {
 		switch n {
 		case 1:
-			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_ext_read", "read_file", string(argsJSON), 10, 5))
+			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_sandbox_denied", "read_file", string(ordinaryArgs), 10, 5))
 		case 2:
-			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("APPROVED_READ_OK", 20, 5))
+			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_ext_read", "read_file_elevated", string(elevatedArgs), 20, 5))
+		case 3:
+			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("APPROVED_READ_OK", 30, 5))
 		default:
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("unexpected", 1, 1))
 		}
@@ -237,15 +240,20 @@ func TestSendMessageBlocksOnApprovalAndApprovedReadSucceeds(t *testing.T) {
 		done <- sendOutcome{res, err}
 	}()
 
+	// The ordinary call is denied without any approval prompt; the model then
+	// switches to read_file_elevated, which is what surfaces the pending card.
 	pending := waitForPending(t, ac, sess.ID, 10*time.Second)
-	if pending.Tool != "read_file" || pending.Action != "read" || pending.Description != "Read the external release note" {
+	if pending.Tool != "read_file_elevated" || pending.Action != "elevated_read" || pending.Description != "Read the external release note with elevated access" {
 		t.Fatalf("pending = %+v", pending)
 	}
 	if !workspace.Same(pending.Target, outside) {
 		t.Fatalf("pending target = %q, want %q", pending.Target, outside)
 	}
-	if !workspace.Same(pending.Workspace, root) || pending.Reason == "" || pending.ID == "" {
+	if !workspace.Same(pending.Workspace, root) || pending.ID == "" || !strings.Contains(pending.Reason, "Elevation requested") || !strings.Contains(pending.Reason, "unsandboxed") {
 		t.Fatalf("pending workspace/reason/id = %+v", pending)
+	}
+	if len(*requests) < 2 {
+		t.Fatalf("model did not receive the ordinary sandbox denial before the elevated request: requests=%d", len(*requests))
 	}
 	// The HTTP send request must still be hanging while approval is pending.
 	select {
@@ -272,18 +280,31 @@ func TestSendMessageBlocksOnApprovalAndApprovedReadSucceeds(t *testing.T) {
 	if out.err != nil {
 		t.Fatalf("SendMessage after approval: %v", out.err)
 	}
-	if out.res.Content != "APPROVED_READ_OK" || out.res.ToolCalls != 1 {
+	if out.res.Content != "APPROVED_READ_OK" || out.res.ToolCalls != 2 {
 		t.Fatalf("SendMessage result = %+v", out.res)
 	}
-	joined := ""
-	for _, m := range out.res.Messages {
-		joined += m.Content + "\n"
+	deniedText, ok := toolMessageByCallID(out.res, "call_sandbox_denied")
+	if !ok || !strings.Contains(deniedText, "sandbox denied") || !strings.Contains(deniedText, "outside workspace") || !strings.Contains(deniedText, "read_file_elevated") {
+		t.Fatalf("ordinary sandbox denial tool result = %q, ok=%v", deniedText, ok)
 	}
-	if !strings.Contains(joined, "OUTSIDE-NOTE-CONTENT") {
-		t.Fatalf("model-visible messages lack the outside file content: %q", joined)
+	elevatedText, ok := toolMessageByCallID(out.res, "call_ext_read")
+	if !ok || !strings.Contains(elevatedText, "OUTSIDE-NOTE-CONTENT") || strings.Contains(elevatedText, "sandbox denied") {
+		t.Fatalf("approved elevated tool result = %q, ok=%v", elevatedText, ok)
 	}
-	if len(*requests) != 2 {
-		t.Fatalf("provider requests = %d, want 2", len(*requests))
+	for _, entry := range out.res.Entries {
+		if entry.Type != "tool/result" {
+			continue
+		}
+		var data struct {
+			CallID  string `json:"call_id"`
+			IsError bool   `json:"is_error"`
+		}
+		if json.Unmarshal(entry.Data, &data) == nil && data.CallID == "call_sandbox_denied" && !data.IsError {
+			t.Errorf("ordinary sandbox denial was not logged as is_error=true: %s", entry.Data)
+		}
+	}
+	if len(*requests) != 3 {
+		t.Fatalf("provider requests = %d, want 3 (ordinary denial then elevated approval)", len(*requests))
 	}
 	// After the turn finishes there is no pending approval and the same id is stale.
 	waitForNoPending(t, ac, sess.ID, 2*time.Second)
@@ -292,7 +313,7 @@ func TestSendMessageBlocksOnApprovalAndApprovedReadSucceeds(t *testing.T) {
 	}
 }
 
-func TestSendMessageApprovalDeniedBecomesToolErrorModelCanContinue(t *testing.T) {
+func TestElevatedApprovalDeniedBecomesToolErrorModelCanContinue(t *testing.T) {
 	a, st := newTestAPI(t)
 	parent := t.TempDir()
 	root := filepath.Join(parent, "root")
@@ -304,11 +325,11 @@ func TestSendMessageApprovalDeniedBecomesToolErrorModelCanContinue(t *testing.T)
 	if err := os.WriteFile(outside, []byte("SECRET"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	argsJSON, _ := json.Marshal(map[string]any{"description": "Read the external secret file", "path": outside})
+	argsJSON, _ := json.Marshal(map[string]any{"description": "Read the external secret file with elevated access", "path": outside})
 	provider, requests := newFakeProvider(t, func(n int, decoded map[string]any, w http.ResponseWriter) {
 		switch n {
 		case 1:
-			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_denied_read", "read_file", string(argsJSON), 10, 5))
+			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_denied_read", "read_file_elevated", string(argsJSON), 10, 5))
 		case 2:
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("REVISED_PLAN_OK", 20, 5))
 		default:
@@ -342,7 +363,7 @@ func TestSendMessageApprovalDeniedBecomesToolErrorModelCanContinue(t *testing.T)
 	foundError := false
 	for _, m := range out.res.Messages {
 		if m.Role == "tool" && m.ToolCallID == "call_denied_read" {
-			if !strings.Contains(m.Content, "approval denied by user") || !strings.Contains(m.Content, "Read the external secret file") || !strings.Contains(m.Content, outside) {
+			if !strings.Contains(m.Content, "approval denied by user") || !strings.Contains(m.Content, "Read the external secret file with elevated access") || !strings.Contains(m.Content, outside) {
 				t.Errorf("denied tool result text = %q", m.Content)
 			}
 			foundError = true
@@ -392,7 +413,7 @@ func TestSendMessageCancelClearsPendingApproval(t *testing.T) {
 	}
 	argsJSON, _ := json.Marshal(map[string]any{"description": "Read an external path while canceled", "path": outside})
 	provider, requests := newFakeProvider(t, func(n int, decoded map[string]any, w http.ResponseWriter) {
-		writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_cancel_read", "read_file", string(argsJSON), 10, 5))
+		writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_cancel_read", "read_file_elevated", string(argsJSON), 10, 5))
 	})
 	_, ac := startApprovalHost(t, a)
 	configureFakeProvider(t, a, ac, provider.URL)
@@ -436,7 +457,7 @@ func TestSendMessageCancelClearsPendingApproval(t *testing.T) {
 	}
 }
 
-func TestHostShellInsideRunsAndOutsideRequiresApproval(t *testing.T) {
+func TestHostShellInsideRunsAndOutsideDeniedThenElevatedApproved(t *testing.T) {
 	a, st := newTestAPI(t)
 	parent := t.TempDir()
 	root := filepath.Join(parent, "root")
@@ -456,6 +477,7 @@ func TestHostShellInsideRunsAndOutsideRequiresApproval(t *testing.T) {
 		outsideCmd = "cat " + outside
 	}
 	outsideArgs, _ := json.Marshal(map[string]any{"description": "Read an external file with shell", "command": outsideCmd})
+	elevatedArgs, _ := json.Marshal(map[string]any{"description": "Read an external file with elevated shell", "command": outsideCmd})
 	provider, requests := newFakeProvider(t, func(n int, decoded map[string]any, w http.ResponseWriter) {
 		switch n {
 		case 1:
@@ -463,7 +485,9 @@ func TestHostShellInsideRunsAndOutsideRequiresApproval(t *testing.T) {
 		case 2:
 			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_shell_outside", "shell", string(outsideArgs), 20, 5))
 		case 3:
-			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("SHELL_FLOW_DONE", 30, 5))
+			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_shell_outside_elevated", "shell_elevated", string(elevatedArgs), 30, 5))
+		case 4:
+			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("SHELL_FLOW_DONE", 40, 5))
 		default:
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("unexpected", 1, 1))
 		}
@@ -482,16 +506,16 @@ func TestHostShellInsideRunsAndOutsideRequiresApproval(t *testing.T) {
 		done <- sendOutcome{res, err}
 	}()
 	pending := waitForPending(t, ac, sess.ID, 15*time.Second)
-	if pending.Tool != "shell" || pending.Action != "shell" || pending.Description != "Read an external file with shell" || pending.Target != outsideCmd {
+	if pending.Tool != "shell_elevated" || pending.Action != "elevated_shell" || pending.Description != "Read an external file with elevated shell" || pending.Target != outsideCmd {
 		t.Fatalf("shell pending = %+v", pending)
 	}
-	if !strings.Contains(pending.Reason, "outside the workspace") {
+	if !strings.Contains(pending.Reason, "Elevation requested") || !strings.Contains(pending.Reason, "unsandboxed") || !strings.Contains(pending.Reason, "outside the workspace") {
 		t.Fatalf("shell pending reason = %q", pending.Reason)
 	}
-	// The inside command already ran without asking: provider got its result and
-	// made the next request before we saw this pending approval.
-	if len(*requests) < 2 {
-		t.Fatalf("inside shell command did not run before the approval: requests=%d", len(*requests))
+	// The inside command ran without asking, then the ordinary outside command
+	// was denied without approval, before the elevated call requested approval.
+	if len(*requests) < 3 {
+		t.Fatalf("inside shell and ordinary denial did not complete before the approval: requests=%d", len(*requests))
 	}
 	if _, err := ac.DecideApproval(ctx, sess.ID, pending.ID, true); err != nil {
 		t.Fatalf("approve shell: %v", err)
@@ -500,10 +524,10 @@ func TestHostShellInsideRunsAndOutsideRequiresApproval(t *testing.T) {
 	if out.err != nil {
 		t.Fatalf("SendMessage: %v", out.err)
 	}
-	if out.res.Content != "SHELL_FLOW_DONE" || out.res.ToolCalls != 2 {
+	if out.res.Content != "SHELL_FLOW_DONE" || out.res.ToolCalls != 3 {
 		t.Fatalf("shell result = %+v", out.res)
 	}
-	var insideResult, outsideResult string
+	var insideResult, outsideResult, elevatedResult string
 	for _, m := range out.res.Messages {
 		if m.Role != "tool" {
 			continue
@@ -513,17 +537,22 @@ func TestHostShellInsideRunsAndOutsideRequiresApproval(t *testing.T) {
 			insideResult = m.Content
 		case "call_shell_outside":
 			outsideResult = m.Content
+		case "call_shell_outside_elevated":
+			elevatedResult = m.Content
 		}
 	}
-	if !strings.Contains(insideResult, "inside-ok") || !strings.Contains(insideResult, "exit_code: 0") {
+	if !strings.Contains(insideResult, "inside-ok") || !strings.Contains(insideResult, "exit_code: 0") || strings.Contains(insideResult, "elevated: true") {
 		t.Fatalf("inside shell tool result = %q", insideResult)
 	}
-	if !strings.Contains(outsideResult, "SHELL-OUTSIDE-DATA") {
-		t.Fatalf("outside shell tool result = %q", outsideResult)
+	if !strings.Contains(outsideResult, "sandbox denied") || !strings.Contains(outsideResult, "outside workspace") || !strings.Contains(outsideResult, "shell_elevated") || strings.Contains(outsideResult, "SHELL-OUTSIDE-DATA") {
+		t.Fatalf("ordinary outside shell tool result = %q", outsideResult)
+	}
+	if !strings.Contains(elevatedResult, "SHELL-OUTSIDE-DATA") || !strings.Contains(elevatedResult, "elevated: true") {
+		t.Fatalf("elevated outside shell tool result = %q", elevatedResult)
 	}
 }
 
-func TestSubagentApprovalSurfacesOnParentSession(t *testing.T) {
+func TestSubagentStaysSandboxedAndCannotElevate(t *testing.T) {
 	a, st := newTestAPI(t)
 	parent := t.TempDir()
 	root := filepath.Join(parent, "root")
@@ -541,7 +570,7 @@ func TestSubagentApprovalSurfacesOnParentSession(t *testing.T) {
 		"name":        "external-reader",
 	})
 	childArgs, _ := json.Marshal(map[string]any{"description": "Child reads the external note", "path": outside})
-	provider, _ := newFakeProvider(t, func(n int, decoded map[string]any, w http.ResponseWriter) {
+	provider, requests := newFakeProvider(t, func(n int, decoded map[string]any, w http.ResponseWriter) {
 		switch n {
 		case 1:
 			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_delegate", "subagent", string(parentArgs), 10, 5))
@@ -557,7 +586,7 @@ func TestSubagentApprovalSurfacesOnParentSession(t *testing.T) {
 	})
 	_, ac := startApprovalHost(t, a)
 	configureFakeProvider(t, a, ac, provider.URL)
-	sess, err := st.CreateSession(context.Background(), "parent with subagent approval")
+	sess, err := st.CreateSession(context.Background(), "parent with sandboxed subagent")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -569,11 +598,32 @@ func TestSubagentApprovalSurfacesOnParentSession(t *testing.T) {
 		done <- sendOutcome{res, err}
 	}()
 
-	pending := waitForPending(t, ac, sess.ID, 15*time.Second)
-	if pending.Tool != "read_file" || pending.Description != "Child reads the external note" || !workspace.Same(pending.Target, outside) {
-		t.Fatalf("parent-routed child approval = %+v", pending)
+	// The child only has the four ordinary file tools: its outside read is
+	// denied without any approval request, so the whole turn must finish.
+	var out sendOutcome
+	select {
+	case out = <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("subagent scenario blocked; child may be awaiting an approval it must not request")
 	}
-	// The child session exists but has no approval endpoint pending state of its own.
+	if out.err != nil {
+		t.Fatalf("parent SendMessage: %v", out.err)
+	}
+	if out.res.Content != "PARENT_DONE" {
+		t.Fatalf("parent final content = %q", out.res.Content)
+	}
+	waitForNoPending(t, ac, sess.ID, 2*time.Second)
+
+	// Child request tools are exactly the four ordinary file tools: no elevated
+	// variants, no shell, no subagent.
+	if len(*requests) != 4 {
+		t.Fatalf("provider requests = %d, want 4", len(*requests))
+	}
+	childTools := openAIRequestToolNames((*requests)[1])
+	if len(childTools) != 4 || !requestToolNamesContain(childTools, "list_dir", "read_file", "write_file", "edit_file") || requestToolNamesContain(childTools, "read_file_elevated", "shell_elevated", "shell", "subagent") {
+		t.Fatalf("child offered tools = %v, want exactly the four ordinary file tools", childTools)
+	}
+
 	sessions, err := st.ListSessions(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -585,36 +635,21 @@ func TestSubagentApprovalSurfacesOnParentSession(t *testing.T) {
 		}
 	}
 	if childID == "" {
-		t.Fatal("no child session found while subagent approval pending")
+		t.Fatal("no child session found after subagent run")
 	}
-	childCtx, cancelChild := context.WithTimeout(context.Background(), 2*time.Second)
-	childResp, err := ac.GetApproval(childCtx, childID)
-	cancelChild()
-	if err != nil || childResp.Pending != nil {
-		t.Fatalf("child session approval = %+v, %v; want no pending", childResp, err)
-	}
-	if _, err := ac.DecideApproval(ctx, childID, pending.ID, true); err == nil || failure.CodeOf(err) != failure.Conflict {
-		t.Fatalf("decision on child session = %v, want CONFLICT", err)
-	}
-	if _, err := ac.DecideApproval(ctx, sess.ID, pending.ID, true); err != nil {
-		t.Fatalf("parent approval decision: %v", err)
-	}
-	out := <-done
-	if out.err != nil {
-		t.Fatalf("parent SendMessage: %v", out.err)
-	}
-	if out.res.Content != "PARENT_DONE" {
-		t.Fatalf("parent final content = %q", out.res.Content)
-	}
-	// Both sessions recorded the approved read and the child's report.
 	parentLog, _ := st.ListLog(context.Background(), sess.ID)
 	childLog, _ := st.ListLog(context.Background(), childID)
 	parentJSON, _ := json.Marshal(parentLog)
 	childJSON, _ := json.Marshal(childLog)
-	if !strings.Contains(string(parentJSON), "CHILD_REPORT_OK") || !strings.Contains(string(childJSON), "CHILD-OUTSIDE-DATA") {
-		t.Fatalf("parent/child logs missing child read/report: parent=%s child=%s", parentJSON, childJSON)
+	if !strings.Contains(string(parentJSON), "CHILD_REPORT_OK") {
+		t.Fatalf("parent log missing child report: %s", parentJSON)
 	}
-	waitForNoPending(t, ac, sess.ID, 3*time.Second)
+	if !strings.Contains(string(childJSON), "sandbox denied") || !strings.Contains(string(childJSON), "outside workspace") || !strings.Contains(string(childJSON), "read_file_elevated") {
+		t.Fatalf("child log missing sandbox denial naming read_file_elevated: %s", childJSON)
+	}
+	if strings.Contains(string(childJSON), "CHILD-OUTSIDE-DATA") || strings.Contains(string(parentJSON), "CHILD-OUTSIDE-DATA") {
+		t.Fatalf("sandboxed child read outside content: parent=%s child=%s", parentJSON, childJSON)
+	}
 }
 
 func TestStatusReportsCanonicalWorkspace(t *testing.T) {

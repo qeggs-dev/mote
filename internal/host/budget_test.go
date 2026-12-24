@@ -94,7 +94,10 @@ func TestInvalidContextBudgetEnvReturnsConfigurationRequired(t *testing.T) {
 // tools-free summary call, persist a Compaction boundary, and continue.
 func TestHostBuildAgentUsesCompactionBudgetFromEnv(t *testing.T) {
 	t.Setenv(envContextLimitTokens, "30000")
-	t.Setenv(envCompactAfterTokens, "10000")
+	// The stage-15 toolset (25 tools with elevated schemas) raises the baseline
+	// prompt estimate, so this calibrated threshold sits above the initial
+	// estimate and below the first provider-reported usage.
+	t.Setenv(envCompactAfterTokens, "16000")
 	a, st := newTestAPI(t)
 	workdir := t.TempDir()
 	a.workdir = workdir
@@ -116,7 +119,7 @@ func TestHostBuildAgentUsesCompactionBudgetFromEnv(t *testing.T) {
 		mu.Unlock()
 		switch call {
 		case 1:
-			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_read", "read_file", `{"description":"Read the note for the user","path":"note.txt"}`, 12000, 10))
+			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_read", "read_file", `{"description":"Read the note for the user","path":"note.txt"}`, 18000, 10))
 		case 2:
 			if tools, _ := decoded["tools"].([]any); len(tools) != 0 {
 				t.Errorf("summary request exposed %d tools", len(tools))
@@ -151,8 +154,8 @@ func TestHostBuildAgentUsesCompactionBudgetFromEnv(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &cfg); err != nil {
 			t.Fatal(err)
 		}
-		if cfg.ContextLimitTokens != 30000 || cfg.CompactAfterTokens != 10000 || cfg.KeepRecentMessages != 0 {
-			t.Fatalf("effective env-fallback config = %+v, want 30000/10000/0", cfg)
+		if cfg.ContextLimitTokens != 30000 || cfg.CompactAfterTokens != 16000 || cfg.KeepRecentMessages != 0 {
+			t.Fatalf("effective env-fallback config = %+v, want 30000/16000/0", cfg)
 		}
 	}
 	created := jsonCall(t, h, http.MethodPost, "/api/v1/sessions", wire.CreateSessionRequest{Title: "env compaction"})
@@ -171,7 +174,7 @@ func TestHostBuildAgentUsesCompactionBudgetFromEnv(t *testing.T) {
 	if res.Compactions != 1 || res.Content != "HOST_FINAL" || res.Steps != 2 || res.ToolCalls != 1 {
 		t.Fatalf("result = %+v, want one compaction, 2 main steps, 1 tool", res)
 	}
-	if want := (llm.Usage{PromptTokens: 12870, CompletionTokens: 125, TotalTokens: 12995}); res.Usage != want {
+	if want := (llm.Usage{PromptTokens: 18870, CompletionTokens: 125, TotalTokens: 18995}); res.Usage != want {
 		t.Fatalf("usage = %+v, want %+v including summary and ack usage", res.Usage, want)
 	}
 	if len(res.Messages) != 4 || res.Messages[0].Role != "user" || !strings.Contains(res.Messages[0].Content, "HOST_BRIEF: read note.txt; answer pending") || !strings.Contains(res.Messages[0].Content, "Got It") || res.Messages[1].Role != "assistant" || res.Messages[1].Content != "Got It" || res.Messages[2].Role != "user" || res.Messages[2].Content != sessionlog.CompactionContinueMessage || res.Messages[3].Role != "assistant" || res.Messages[3].Content != "HOST_FINAL" {
@@ -190,7 +193,7 @@ func TestHostBuildAgentUsesCompactionBudgetFromEnv(t *testing.T) {
 			found++
 		}
 	}
-	if found != 1 || boundary.TriggerTokens != 10000 || boundary.OriginalMessages != 3 || boundary.Strategy != sessionlog.CompactionStrategySummary || boundary.Ack != "Got It" || boundary.AckUsage == nil || boundary.AckUsage.TotalTokens != 25 || boundary.ContinueMessage != sessionlog.CompactionContinueMessage {
+	if found != 1 || boundary.TriggerTokens != 16000 || boundary.OriginalMessages != 3 || boundary.Strategy != sessionlog.CompactionStrategySummary || boundary.Ack != "Got It" || boundary.AckUsage == nil || boundary.AckUsage.TotalTokens != 25 || boundary.ContinueMessage != sessionlog.CompactionContinueMessage {
 		t.Fatalf("persisted compaction boundary = %+v (count %d)", boundary, found)
 	}
 	// The old user/assistant/tool entries are still present before the boundary.

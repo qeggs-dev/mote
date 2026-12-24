@@ -1,8 +1,10 @@
-// Package search provides workspace-scoped filename and content search tools.
+// Package search provides workspace-scoped filename and content search tools
+// and their explicit elevated (unsandboxed, approval-gated) counterparts.
 //
-// Both tools resolve their start path against the workspace boundary and ask
-// for approval when it falls outside. Traversal never follows symlinks and
-// skips common dependency / VCS directories (.git, .hg, .svn, node_modules).
+// Ordinary tools reject a start path outside the workspace with a sandbox
+// denied error. The *_elevated tools ask the user for approval and then search
+// without the workspace boundary. Traversal never follows symlinks and skips
+// common dependency / VCS directories (.git, .hg, .svn, node_modules).
 package search
 
 import (
@@ -28,6 +30,10 @@ const (
 	GlobToolName = "glob"
 	// GrepToolName is the model-visible content search tool name.
 	GrepToolName = "grep"
+	// GlobToolNameElevated is the explicit unsandboxed filename search tool.
+	GlobToolNameElevated = "glob_elevated"
+	// GrepToolNameElevated is the explicit unsandboxed content search tool.
+	GrepToolNameElevated = "grep_elevated"
 
 	// DefaultGlobLimit is used when glob.limit is omitted.
 	DefaultGlobLimit = 200
@@ -90,6 +96,17 @@ func (t *Toolkit) Tools() []tool.Tool {
 	return []tool.Tool{
 		describedTool{inner: &globTool{tk: t}},
 		describedTool{inner: &grepTool{tk: t}},
+	}
+}
+
+// ElevatedTools returns the two elevated (unsandboxed) search tools. In
+// workspace mode each call first asks the user for approval; once approved it
+// searches any start path with the same implementation as the ordinary tool.
+// In no-sandbox mode they run directly without approval.
+func (t *Toolkit) ElevatedTools() []tool.Tool {
+	return []tool.Tool{
+		describedTool{inner: &globTool{tk: t, elevated: true}},
+		describedTool{inner: &grepTool{tk: t, elevated: true}},
 	}
 }
 
@@ -185,10 +202,12 @@ func (t *Toolkit) accessRoot() (root string, enforced bool, err error) {
 }
 
 // resolveAccess resolves a model-supplied start path relative to the workspace
-// root. A target inside the root proceeds immediately; an outside target goes
-// through approval.Ask and is re-resolved after approval to avoid a swapped
-// symlink redirecting the search. In no-sandbox mode the path is unrestricted.
-func (t *Toolkit) resolveAccess(ctx context.Context, input, toolName, description string) (string, error) {
+// root. An ordinary tool rejects an outside target with a sandbox denied error
+// (no approval is requested). An elevated tool asks for approval in workspace
+// mode and is re-resolved after approval to avoid a swapped symlink redirecting
+// the search. In no-sandbox mode the path is unrestricted and neither form asks
+// for approval.
+func (t *Toolkit) resolveAccess(ctx context.Context, input, toolName, description string, elevated bool) (string, error) {
 	if err := checkContext(ctx); err != nil {
 		return "", err
 	}
@@ -200,24 +219,34 @@ func (t *Toolkit) resolveAccess(ctx context.Context, input, toolName, descriptio
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve path %q: %w", input, err)
 	}
-	if !enforced || workspace.Within(root, target) {
+	if !enforced {
 		return target, nil
 	}
-	req := approval.Request{
-		Tool: toolName, Description: description, Action: "search",
-		Target: target, Reason: "search path resolves outside the workspace", Workspace: root,
+	if elevated {
+		req := approval.Request{
+			Tool: toolName, Description: description, Action: "elevated_search",
+			Target: target, Reason: "Elevation requested: this search will run WITHOUT the workspace sandbox (unsandboxed) and may access paths outside the workspace.", Workspace: root,
+		}
+		if err := approval.Ask(ctx, req); err != nil {
+			return "", err
+		}
+		again, err := workspace.Resolve(root, input)
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve path %q: %w", input, err)
+		}
+		if !workspace.Same(again, target) {
+			return "", fmt.Errorf("path %q changed while awaiting approval", input)
+		}
+		return target, nil
 	}
-	if err := approval.Ask(ctx, req); err != nil {
-		return "", err
+	if workspace.Within(root, target) {
+		return target, nil
 	}
-	again, err := workspace.Resolve(root, input)
-	if err != nil {
-		return "", fmt.Errorf("cannot resolve path %q: %w", input, err)
+	elevatedTool := GlobToolNameElevated
+	if toolName == GrepToolName {
+		elevatedTool = GrepToolNameElevated
 	}
-	if !workspace.Same(again, target) {
-		return "", fmt.Errorf("path %q changed while awaiting approval", input)
-	}
-	return target, nil
+	return "", fmt.Errorf("sandbox denied: search path %q resolves to %q, outside workspace %q; ordinary search tools cannot access it. Use %s to request user approval to run this search unsandboxed.", input, target, root, elevatedTool)
 }
 
 func decodeArgs(args json.RawMessage, dst any) error {

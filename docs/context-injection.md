@@ -76,9 +76,9 @@ Workspace instructions from AGENTS.md:
 | Kind | Provider ID | Priority | 何时出现 | 内容 |
 |---|---|---|---|---|
 | `agent-instructions` | `agent-instructions` | 100 | 沙盒为 `workspace` 且工作区存在非空 `AGENTS.md` | 工作区 `AGENTS.md` 原文；层级 root→cwd（若 cwd 在 root 内）；每文件默认最多 16 KiB；`trust=workspace`。 |
-| `runtime-context` | `runtime-context` | 90 | 每个请求 | OS/arch、Cwd、Shell、沙盒模式（`workspace`/`pending`/`none` 及解释）、workspace root、pending note。每次收集读取最新 Host 状态。 |
+| `runtime-context` | `runtime-context` | 90 | 每个请求 | OS/arch、Cwd、Shell、沙盒模式（`workspace`/`pending`/`none` 及解释）、workspace root、pending note。`workspace` 文案说明普通 file/search/shell 在 Workspace 内免审批、越界被拒，需用匹配的 `*_elevated` 工具申请审批后无沙箱执行；`none` 说明普通与 elevated 都无边界无审批。每次收集读取最新 Host 状态。 |
 | `system-reminder` | `system-reminder` | 85 | sandbox 为 `pending` 或 `none` | 动态警示：pending 尚未同意（AGENTS.md 未读、不要假设受困）；none 是 **NO SANDBOX**。 |
-| `tool-guidance` | `tool-guidance` | 70 | 本次有工具（`Tools == nil` 视为未指定、输出全部段落） | `description` 必填、read-before-edit、文件/搜索/日志/子代理提示、`async_run`/`wait_task` 语义、workspace 边界与审批、秘密外泄禁令、工作区指令的优先级。只提本次真正提供的工具（子代理只拿文件工具 → 不会看到 async_run/memory）。 |
+| `tool-guidance` | `tool-guidance` | 70 | 本次有工具（`Tools == nil` 视为未指定、输出全部段落） | `description` 必填、read-before-edit、文件/搜索/日志/子代理提示、`async_run`/`wait_task` 语义（`async_run` 的 target 含 elevated）、**两条沙盒路线**（Workspace 内普通工具免审批；越界普通工具直接 `sandbox denied`；只有本次提供的 `*_elevated` 工具可先 `approval.Ask`，批准后无沙箱执行，`none` 下直接执行；拒绝/取消/无 approver 失败关闭）、秘密外泄禁令、工作区指令的优先级。只提本次真正提供的工具：父 Agent 看到 7 个 elevated；子代理只拿四个普通文件工具 → 不会看到 async_run/memory，**也不会看到任何 elevated 名称/提示**。 |
 | `memory-guidance` | `memory-guidance` | 60 | 本次提供 `memory_*` 工具（或 Tools 未指定） | 何时 `memory_write`、搜索/读/列语义、先搜后写、不要存密钥、记忆不会自动注入。 |
 | `time-context` | `time-context` | 50 | 每个请求（时钟非零） | 当前本地日期/时间/时区（含星期与偏移）、UTC；提示仅在任务依赖时间时使用。每步从注入的 Clock 刷新。 |
 | `skill-catalog` | `skill-catalog` | 40 | 工作区 `.mote/skills/*/SKILL.md` 或 `BuiltinOptions.SkillRoots` 中有带 `name`+`description` front matter 的 skill | 仅元数据目录（`- name: description`），**不读取/注入正文**；无有效 skill 则完全不出块；默认最多 50 条。 |
@@ -94,7 +94,7 @@ Workspace instructions from AGENTS.md:
 
 ### runtime / time 细则
 
-- `runtime-context` 的字段全部来自本次 `Env`（Host 的 `contextEnvironment` 通过 `sandboxMu` 读取最新沙盒状态）：`workspace` 模式显示 `workspace (enforced) at <root>`；`pending` 显示 `pending (not approved yet)`、Proposed path（candidate）与可选 note；`none` 显示 `none (NO SANDBOX)` 与不可依赖边界/审批的说明。
+- `runtime-context` 的字段全部来自本次 `Env`（Host 的 `contextEnvironment` 通过 `sandboxMu` 读取最新沙盒状态）：`workspace` 模式显示 `workspace (enforced) at <root>`，并说明普通 file/search/shell 在 root 内免审批、越界被 sandbox 拒绝、`*_elevated` 申请审批后无沙箱；`pending` 显示 `pending (not approved yet)`、Proposed path（candidate）与可选 note；`none` 显示 `none (NO SANDBOX)`，说明普通与 elevated 工具都不受边界约束且无审批。
 - `time-context` 由 `Options.Clock`（默认 `time.Now`）驱动；同一请求只取一次时间，本地格式 `Monday, 2006-01-02 15:04:05 -07:00 MST (Location)` + UTC RFC3339。`Clock` 返回零值时不注入。
 - Host 的 `contextClock`、`contextDiagnostic` 字段（`internal/host/context.go`）和 `contextRegistry` 是测试/嵌入钩子：可在 `newTestAPI` 后替换固定时钟、观察 Diagnostic 或注册自定义 Provider。
 
@@ -143,7 +143,7 @@ Workspace instructions from AGENTS.md:
 - **控制字符清理**：所有块文本把 CRLF/CR 归一为 `\n`，丢弃 Unicode 控制字符与格式字符（NUL、BEL、ESC、C0/C1、bidi 覆盖/隔离、零宽字符等），只保留换行与 Tab；标题/Source 折叠为单行。
 - **wrapper 无法伪造/闭合**：任意块正文里的 `<mote-context` / `</mote-context`（大小写不敏感）都会把 `<` 换成 `&lt;`；属性值做 `& " < >` 转义。最终渲染中每个块恰好一对包装标签。
 - **secret 不注入**：内置 Provider 不读取 API Key、Host bearer、密码或任意环境变量（`EnvFromOS` 只用 runtime.GOOS/GOARCH 与 cwd，Host 再覆盖 cwd/shell）。Host 仍把 `a.token`、当前配置的 API Key（以及内存中的 Host 密码，若有）传入 `Options.Secrets` 作最后防线：长度 ≥8 的 secret 会按最长优先在所有块的 Text/Title/Source/Metadata 中被替换为 `[redacted]`。短于 8 的值会被忽略（避免把普通文本打成马赛克），所以不要依赖脱敏器处理短密钥；正确做法仍是 Provider 不接触秘密。
-- **审批/沙盒规则不因注入而放宽**：只是模型可见的上下文；实际访问仍由 Host 的 sandbox gate / approval gate 执行。`none` 模式会得到 NO SANDBOX 的明确警示，不会悄悄假装有沙盒。
+- **审批/沙盒规则不因注入而放宽**：只是模型可见的上下文；实际访问仍由 Host 的工具边界检查 / sandbox consent gate / elevated approval gate 执行——普通工具越界必拒，elevated 必须真实审批（`none` 模式除外，此时上下文明确警示 NO SANDBOX）。注入的 tool-guidance 只列本次实际提供的 elevated 工具；子代理没有 elevated，提示也不会误导它去调用不存在的工具。
 - **无持久化注入**：过期时间/旧沙盒警示不会在重载后死灰复燃。
 
 ## 扩展指南：注册一个 Provider
@@ -189,9 +189,9 @@ err := a.contextRegistry.Register(contextinject.ProviderFunc{
 |---|---|
 | `internal/contextinject/pipeline_test.go` | 注册规则/重复/非法 ID；确定性排序、tie-break、去重与 Diagnostic；Provider error/panic 隔离与观察者；环境 panic；总预算保留高优先级、截断/丢弃、极小预算；单块上限；块校验（空 Kind、durable、未知 lifetime/trust、默认 source）；逐次 Clock/Environment 刷新；无块＝无消息；`ContextMessages` 形状。 |
 | `internal/contextinject/safety_test.go` | 控制字符（NUL/BEL/ESC/bidi/零宽）剥离、wrapper 标签中和、属性转义、workspace 警告；secret 脱敏（最长优先、短 secret 忽略、Metadata/诊断不泄漏）；内置 Provider 不读环境变量 secret；`clipText`/`sanitizeText` 辅助。 |
-| `internal/contextinject/builtin_test.go` | runtime 三种沙盒模式与未知模式；AGENTS.md 读取/缺失/空白/目录/层级/截断/symlink 逃逸/恶意内容；time 固定时钟/换时钟/零时钟；tool-guidance 与 memory-guidance 的 Tools 过滤（父、子、空、nil、仅 memory）；sandbox reminder + 自定义 reminder；skill-catalog 有/无/禁用/额外根/MaxSkills/正文不泄漏；内置 ID 列表与 Unregister。 |
+| `internal/contextinject/builtin_test.go` | runtime 三种沙盒模式与未知模式；AGENTS.md 读取/缺失/空白/目录/层级/截断/symlink 逃逸/恶意内容；time 固定时钟/换时钟/零时钟；tool-guidance 与 memory-guidance 的 Tools 过滤（父含 7 个 elevated、子仅四个普通文件工具且 guidance 不出现 elevated 字样、空、nil、仅 memory）；两条沙盒路线文案（sandbox denied、elevated 审批/无沙箱规则）与 runtime 文案；sandbox reminder + 自定义 reminder；skill-catalog 有/无/禁用/额外根/MaxSkills/正文不泄漏；内置 ID 列表与 Unregister。 |
 | `internal/agent/context_injector_test.go` | Agent 把注入放在 system prompt 之后、history 之前；每个主步骤刷新并传递 `tools` 列表；注入不写日志/投影；注入计入 context 预算（超限时不调用 Provider，控制组成功）；非法注入消息/error 被拒绝且不调用 Provider。 |
-| `internal/host/context_injection_test.go` | 真实 Host + 假 OpenAI：两次请求的 messages 都有且仅有一条注入、各 kind 存在、用户原文不变、time 逐请求刷新；entries/`/messages` 无注入；defaultSystemPrompt 只剩角色与 `tool-guidance` 接管规则；pending→workspace→none 下 runtime/reminder/instructions/skill 动态变化；compaction 握手后注入恰好一次、摘要/ack 无注入；subagent 收到同一管线且子工具引导只含四个文件工具；自定义 Provider 注册后进请求、Unregister 后消失；secret/环境 secret 不出现在请求体。 |
+| `internal/host/context_injection_test.go` | 真实 Host + 假 OpenAI：两次请求的 messages 都有且仅有一条注入、各 kind 存在、用户原文不变、time 逐请求刷新；entries/`/messages` 无注入；defaultSystemPrompt 只剩角色与 `tool-guidance` 接管规则；pending→workspace→none 下 runtime/reminder/instructions/skill 动态变化；compaction 握手后注入恰好一次、摘要/ack 无注入；subagent 收到同一管线且子工具引导只含四个普通文件工具、不提供 elevated；compaction 阈值测试按阶段 15 更大工具集的基线估计重新标定；自定义 Provider 注册后进请求、Unregister 后消失；secret/环境 secret 不出现在请求体。 |
 | `internal/llm/anthropic/injection_test.go`、`internal/llm/gemini/injection_test.go` | 注入的 system 消息被提升到各自顶层 system 字段、不占对话 turn、不破坏 user/model 交替；OpenAI 兼容路径由 Host 测试覆盖。 |
 
 运行：`go test ./internal/contextinject ./internal/agent ./internal/host ./internal/llm/anthropic ./internal/llm/gemini -count=1`（全量：`go test ./... -count=1`）。

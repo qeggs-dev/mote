@@ -7,11 +7,13 @@ const (
 	// ModePending means no workspace root has been agreed yet: the first
 	// workspace-scoped tool call must ask the user for consent.
 	ModePending Mode = "pending"
-	// ModeWorkspace means a sandbox root exists and is enforced: paths inside
-	// run freely, paths outside need approval.
+	// ModeWorkspace means a sandbox root exists and ordinary tools run freely
+	// inside it while paths outside are denied. Explicit *_elevated tools ask
+	// the user for approval and then run unsandboxed.
 	ModeWorkspace Mode = "workspace"
-	// ModeNone means the user declined the sandbox: workspace-scoped tools
-	// have unrestricted filesystem access and ask for no approval.
+	// ModeNone means the user declined the sandbox: ordinary and elevated
+	// workspace-scoped tools have unrestricted filesystem access and ask for
+	// no approval.
 	ModeNone Mode = "none"
 )
 

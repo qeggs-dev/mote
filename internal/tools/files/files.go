@@ -1,8 +1,11 @@
-// Package files provides workspace-scoped file tools for the mote agent.
+// Package files provides workspace-scoped file tools for the mote agent and
+// their explicit elevated (unsandboxed, approval-gated) counterparts.
 //
-// Every path accepted by a tool is interpreted relative to the toolkit root,
-// and the resolved path (after following symlinks on any existing prefix) must
-// stay inside that root.
+// Ordinary tools interpret every path relative to the toolkit root; after
+// following symlinks on any existing prefix, a target that resolves outside
+// the workspace is rejected with a sandbox denied error. The *_elevated tools
+// share the same implementation but ask the user for approval and then run
+// without the workspace boundary. In no-sandbox mode both forms run directly.
 package files
 
 import (
@@ -44,6 +47,15 @@ const (
 	toolReadFile  = "read_file"
 	toolWriteFile = "write_file"
 	toolEditFile  = "edit_file"
+)
+
+// Elevated tool names: the explicit approval-gated, unsandboxed route for
+// operations outside the workspace.
+const (
+	toolListDirElevated   = "list_dir_elevated"
+	toolReadFileElevated  = "read_file_elevated"
+	toolWriteFileElevated = "write_file_elevated"
+	toolEditFileElevated  = "edit_file_elevated"
 )
 
 // Toolkit exposes file tools confined to one workspace root.
@@ -88,6 +100,19 @@ func (t *Toolkit) Tools() []tool.Tool {
 		describedTool{inner: &readFileTool{tk: t}},
 		describedTool{inner: &writeFileTool{tk: t}},
 		describedTool{inner: &editFileTool{tk: t}},
+	}
+}
+
+// ElevatedTools returns the four elevated (unsandboxed) file tools. Each call
+// in workspace mode asks the user for approval before touching a path; after
+// approval the shared implementation runs without the workspace boundary. In
+// no-sandbox mode they run directly without approval.
+func (t *Toolkit) ElevatedTools() []tool.Tool {
+	return []tool.Tool{
+		describedTool{inner: &listDirTool{tk: t, elevated: true}},
+		describedTool{inner: &readFileTool{tk: t, elevated: true}},
+		describedTool{inner: &writeFileTool{tk: t, elevated: true}},
+		describedTool{inner: &editFileTool{tk: t, elevated: true}},
 	}
 }
 
@@ -196,12 +221,22 @@ func (t *Toolkit) isWorkspaceRoot(target string) bool {
 }
 
 // resolveAccess resolves a model-supplied path relative to the workspace root
-// (absolute paths are accepted too) and enforces the workspace boundary when a
-// sandbox is active. A target that resolves outside the root requires approval;
-// without an approver the operation fails closed. In no-sandbox mode the path
-// is unrestricted and no approval is requested. Symlinks on the longest
-// existing prefix are followed before containment is evaluated.
-func (t *Toolkit) resolveAccess(ctx context.Context, input, toolName, action, description string) (string, error) {
+// (absolute paths are accepted too) and applies the workspace boundary when a
+// sandbox is active. Symlinks on the longest existing prefix are followed
+// before containment is evaluated.
+//
+// Ordinary tools: a target inside the root runs immediately; a target outside
+// the root is rejected with a sandbox denied error that points at the matching
+// *_elevated tool. No approval is requested on this path.
+//
+// Elevated tools: in workspace mode approval.Ask is called for every call
+// (inside or outside); after approval the target is re-resolved and compared
+// so a swapped symlink cannot redirect execution. A rejected, cancelled or
+// unavailable approval is an error and nothing runs.
+//
+// In no-sandbox mode the path is unrestricted and no approval is requested for
+// either form.
+func (t *Toolkit) resolveAccess(ctx context.Context, input, toolName, action, description string, elevated bool) (string, error) {
 	if err := checkContext(ctx); err != nil {
 		return "", err
 	}
@@ -213,26 +248,41 @@ func (t *Toolkit) resolveAccess(ctx context.Context, input, toolName, action, de
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve path %q: %w", input, err)
 	}
-	if !enforced || workspace.Within(root, target) {
+	if !enforced {
 		return target, nil
 	}
-	req := approval.Request{
-		Tool: toolName, Description: description, Action: action,
-		Target: target, Reason: "path resolves outside the workspace", Workspace: root,
+	if elevated {
+		req := approval.Request{
+			Tool: toolName, Description: description, Action: "elevated_" + action,
+			Target: target, Reason: "Elevation requested: this operation will run WITHOUT the workspace sandbox (unsandboxed) and may access paths outside the workspace.", Workspace: root,
+		}
+		if err := approval.Ask(ctx, req); err != nil {
+			return "", err
+		}
+		again, err := workspace.Resolve(root, input)
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve path %q: %w", input, err)
+		}
+		if !workspace.Same(again, target) {
+			return "", fmt.Errorf("path %q changed while awaiting approval", input)
+		}
+		return target, nil
 	}
-	if err := approval.Ask(ctx, req); err != nil {
-		return "", err
+	if workspace.Within(root, target) {
+		return target, nil
 	}
-	// Re-resolve after approval so a symlink swapped while the user was
-	// deciding cannot redirect an approved operation to another target.
-	again, err := workspace.Resolve(root, input)
-	if err != nil {
-		return "", fmt.Errorf("cannot resolve path %q: %w", input, err)
+	elevatedTool := ""
+	switch toolName {
+	case toolListDir:
+		elevatedTool = toolListDirElevated
+	case toolReadFile:
+		elevatedTool = toolReadFileElevated
+	case toolWriteFile:
+		elevatedTool = toolWriteFileElevated
+	case toolEditFile:
+		elevatedTool = toolEditFileElevated
 	}
-	if !workspace.Same(again, target) {
-		return "", fmt.Errorf("path %q changed while awaiting approval", input)
-	}
-	return target, nil
+	return "", fmt.Errorf("sandbox denied: path %q resolves to %q, outside workspace %q; ordinary file tools cannot access it. Use %s to request user approval to run this operation unsandboxed.", input, target, root, elevatedTool)
 }
 
 func decodeArgs(args json.RawMessage, dst any) error {
@@ -255,16 +305,30 @@ func checkContext(ctx context.Context) error {
 
 // ---- list_dir ----
 
-type listDirTool struct{ tk *Toolkit }
+type listDirTool struct {
+	tk       *Toolkit
+	elevated bool
+}
+
+func (t *listDirTool) toolName() string {
+	if t.elevated {
+		return toolListDirElevated
+	}
+	return toolListDir
+}
 
 type listDirArgs struct {
 	Path string `json:"path"`
 }
 
 func (t *listDirTool) Definition() llm.ToolSpec {
+	description := "List the entries of a directory inside the workspace. Entries are sorted by name; directory names end with '/'. Paths are relative to the workspace root. A path outside the workspace is rejected with a sandbox denied error; use list_dir_elevated to request approval for an unsandboxed listing. In no-sandbox mode any directory on the machine may be listed without approval."
+	if t.elevated {
+		description = "Elevated (unsandboxed) version of list_dir. In workspace mode each call first asks the user for approval; once approved, it may list any directory on the machine outside the workspace with the same arguments and output format as list_dir. A rejected or unavailable approval does not run. In no-sandbox mode it runs directly without approval."
+	}
 	return llm.ToolSpec{
-		Name:        toolListDir,
-		Description: "List the entries of a directory inside the workspace. Entries are sorted by name; directory names end with '/'. Paths are relative to the workspace root. In no-sandbox mode any directory on the machine may be listed without approval.",
+		Name:        t.toolName(),
+		Description: description,
 		Parameters:  json.RawMessage(listDirSchema),
 	}
 }
@@ -281,7 +345,7 @@ func (t *listDirTool) Execute(ctx context.Context, args json.RawMessage) (string
 	if path == "" {
 		path = "."
 	}
-	target, err := t.tk.resolveAccess(ctx, path, toolListDir, "list", tool.Purpose(args))
+	target, err := t.tk.resolveAccess(ctx, path, t.toolName(), "list", tool.Purpose(args), t.elevated)
 	if err != nil {
 		return "", err
 	}
@@ -317,7 +381,17 @@ func (t *listDirTool) Execute(ctx context.Context, args json.RawMessage) (string
 
 // ---- read_file ----
 
-type readFileTool struct{ tk *Toolkit }
+type readFileTool struct {
+	tk       *Toolkit
+	elevated bool
+}
+
+func (t *readFileTool) toolName() string {
+	if t.elevated {
+		return toolReadFileElevated
+	}
+	return toolReadFile
+}
 
 type readFileArgs struct {
 	Path   string `json:"path"`
@@ -326,9 +400,13 @@ type readFileArgs struct {
 }
 
 func (t *readFileTool) Definition() llm.ToolSpec {
+	description := "Read a text file inside the workspace. Without offset/limit the raw file contents are returned verbatim (no line numbers) and files over 1 MiB are rejected. With offset (1-based line number) and/or limit (1..1000 lines; default 200 in chunk mode) the result is one header line beginning [read_file chunk] followed by a --- separator line and then the raw text of those lines including original line endings. The header reports the line range, total_lines, bytes, next_offset (or none) and byte_limit_hit. For edit_file old_text use only the raw text after the --- line, never the header. An offset beyond the end is an error; offset 1 of an empty file returns an empty chunk. A path outside the workspace is rejected with a sandbox denied error; use read_file_elevated to request approval for an unsandboxed read. In no-sandbox mode any file on the machine may be read without approval."
+	if t.elevated {
+		description = "Elevated (unsandboxed) version of read_file. In workspace mode each call first asks the user for approval; once approved, it may read any file on the machine outside the workspace with the same arguments, chunking, limits and output format as read_file. A rejected or unavailable approval does not run. In no-sandbox mode it runs directly without approval."
+	}
 	return llm.ToolSpec{
-		Name:        toolReadFile,
-		Description: "Read a text file inside the workspace. Without offset/limit the raw file contents are returned verbatim (no line numbers) and files over 1 MiB are rejected. With offset (1-based line number) and/or limit (1..1000 lines; default 200 in chunk mode) the result is one header line beginning [read_file chunk] followed by a --- separator line and then the raw text of those lines including original line endings. The header reports the line range, total_lines, bytes, next_offset (or none) and byte_limit_hit. For edit_file old_text use only the raw text after the --- line, never the header. An offset beyond the end is an error; offset 1 of an empty file returns an empty chunk. In no-sandbox mode any file on the machine may be read without approval.",
+		Name:        t.toolName(),
+		Description: description,
 		Parameters:  json.RawMessage(readFileSchema),
 	}
 }
@@ -344,7 +422,7 @@ func (t *readFileTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if a.Path == "" {
 		return "", errors.New("path is required")
 	}
-	target, err := t.tk.resolveAccess(ctx, a.Path, toolReadFile, "read", tool.Purpose(args))
+	target, err := t.tk.resolveAccess(ctx, a.Path, t.toolName(), "read", tool.Purpose(args), t.elevated)
 	if err != nil {
 		return "", err
 	}
@@ -487,7 +565,17 @@ func readLineLimited(r *bufio.Reader, keepLimit int) (buf []byte, n int, tooLong
 
 // ---- write_file ----
 
-type writeFileTool struct{ tk *Toolkit }
+type writeFileTool struct {
+	tk       *Toolkit
+	elevated bool
+}
+
+func (t *writeFileTool) toolName() string {
+	if t.elevated {
+		return toolWriteFileElevated
+	}
+	return toolWriteFile
+}
 
 type writeFileArgs struct {
 	Path    string  `json:"path"`
@@ -496,9 +584,13 @@ type writeFileArgs struct {
 }
 
 func (t *writeFileTool) Definition() llm.ToolSpec {
+	description := "Create, overwrite, or append to a file inside the workspace. By default (append false) the file is overwritten with content. With append true the content is appended atomically to the existing file (or a new file is created), preserving its permission bits; use repeated append calls for large content. Missing parent directories are created, writes are atomic (same-directory temp file + rename), and concurrent in-process writes are serialized so appended chunks are not lost. The path is relative to the workspace root and must not be the root itself. A path outside the workspace is rejected with a sandbox denied error; use write_file_elevated to request approval for an unsandboxed write. In no-sandbox mode any path on the machine may be written without approval."
+	if t.elevated {
+		description = "Elevated (unsandboxed) version of write_file. In workspace mode each call first asks the user for approval; once approved, it may create, overwrite or append to any file on the machine outside the workspace with the same arguments, atomic-write and permission semantics as write_file. A rejected or unavailable approval does not run. In no-sandbox mode it runs directly without approval."
+	}
 	return llm.ToolSpec{
-		Name:        toolWriteFile,
-		Description: "Create, overwrite, or append to a file inside the workspace. By default (append false) the file is overwritten with content. With append true the content is appended atomically to the existing file (or a new file is created), preserving its permission bits; use repeated append calls for large content. Missing parent directories are created, writes are atomic (same-directory temp file + rename), and concurrent in-process writes are serialized so appended chunks are not lost. The path is relative to the workspace root and must not be the root itself. In no-sandbox mode any path on the machine may be written without approval.",
+		Name:        t.toolName(),
+		Description: description,
 		Parameters:  json.RawMessage(writeFileSchema),
 	}
 }
@@ -517,7 +609,7 @@ func (t *writeFileTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	if a.Content == nil {
 		return "", errors.New("content is required")
 	}
-	target, err := t.tk.resolveAccess(ctx, a.Path, toolWriteFile, "write", tool.Purpose(args))
+	target, err := t.tk.resolveAccess(ctx, a.Path, t.toolName(), "write", tool.Purpose(args), t.elevated)
 	if err != nil {
 		return "", err
 	}
@@ -564,7 +656,17 @@ func (t *writeFileTool) Execute(ctx context.Context, args json.RawMessage) (stri
 
 // ---- edit_file ----
 
-type editFileTool struct{ tk *Toolkit }
+type editFileTool struct {
+	tk       *Toolkit
+	elevated bool
+}
+
+func (t *editFileTool) toolName() string {
+	if t.elevated {
+		return toolEditFileElevated
+	}
+	return toolEditFile
+}
 
 type editFileArgs struct {
 	Path       string  `json:"path"`
@@ -574,9 +676,13 @@ type editFileArgs struct {
 }
 
 func (t *editFileTool) Definition() llm.ToolSpec {
+	description := "Replace exact literal text in a file inside the workspace. By default old_text must occur exactly once; set replace_all to true to replace every occurrence. The path is relative to the workspace root. A path outside the workspace is rejected with a sandbox denied error; use edit_file_elevated to request approval for an unsandboxed edit. In no-sandbox mode any file on the machine may be edited without approval."
+	if t.elevated {
+		description = "Elevated (unsandboxed) version of edit_file. In workspace mode each call first asks the user for approval; once approved, it may edit any file on the machine outside the workspace with the same arguments, matching and atomic-write semantics as edit_file. A rejected or unavailable approval does not run. In no-sandbox mode it runs directly without approval."
+	}
 	return llm.ToolSpec{
-		Name:        toolEditFile,
-		Description: "Replace exact literal text in a file inside the workspace. By default old_text must occur exactly once; set replace_all to true to replace every occurrence. The path is relative to the workspace root. In no-sandbox mode any file on the machine may be edited without approval.",
+		Name:        t.toolName(),
+		Description: description,
 		Parameters:  json.RawMessage(editFileSchema),
 	}
 }
@@ -601,7 +707,7 @@ func (t *editFileTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if *a.OldText == "" {
 		return "", errors.New("old_text must not be empty")
 	}
-	target, err := t.tk.resolveAccess(ctx, a.Path, toolEditFile, "edit", tool.Purpose(args))
+	target, err := t.tk.resolveAccess(ctx, a.Path, t.toolName(), "edit", tool.Purpose(args), t.elevated)
 	if err != nil {
 		return "", err
 	}

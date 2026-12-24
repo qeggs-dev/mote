@@ -15,7 +15,17 @@ import (
 	"github.com/qeggs-dev/mote/internal/tool"
 )
 
-type grepTool struct{ tk *Toolkit }
+type grepTool struct {
+	tk       *Toolkit
+	elevated bool
+}
+
+func (t *grepTool) toolName() string {
+	if t.elevated {
+		return GrepToolNameElevated
+	}
+	return GrepToolName
+}
 
 type grepArgs struct {
 	Description   string `json:"description"`
@@ -34,10 +44,14 @@ type grepMatch struct {
 }
 
 func (t *grepTool) Definition() llm.ToolSpec {
+	description := "Search file contents inside the workspace with a Go RE2 regular expression and return matches as path:line:col: excerpt (1-based line and byte column, first match per line, sorted by path then line). Optional include is a glob filter relative to path (e.g. *.go or **/*.ts); case_sensitive defaults to true. Skips binary files, files over 2 MiB, lines over 64 KiB, .git/.hg/.svn/node_modules and symlinks. A start path outside the workspace is rejected with a sandbox denied error; use grep_elevated to request approval for an unsandboxed search. In no-sandbox mode any start path is allowed without approval. limit defaults to 100 and is capped at 1000; truncation and skipped files are marked in the result."
+	if t.elevated {
+		description = "Elevated (unsandboxed) version of grep. In workspace mode each call first asks the user for approval; once approved, it may search any start path on the machine outside the workspace with the same RE2 regular expressions, include filter, limits, skips and output format as grep. A rejected or unavailable approval does not run. In no-sandbox mode it runs directly without approval."
+	}
 	return llm.ToolSpec{
-		Name:        GrepToolName,
-		Description: "Search file contents inside the workspace with a Go RE2 regular expression and return matches as path:line:col: excerpt (1-based line and byte column, first match per line, sorted by path then line). Optional include is a glob filter relative to path (e.g. *.go or **/*.ts); case_sensitive defaults to true. Skips binary files, files over 2 MiB, lines over 64 KiB, .git/.hg/.svn/node_modules and symlinks. A start path outside the workspace requires approval; in no-sandbox mode any start path is allowed without approval. limit defaults to 100 and is capped at 1000; truncation and skipped files are marked in the result.",
-		Parameters:  json.RawMessage(grepSchema),
+		Name:        t.toolName(),
+		Description: description,
+		Parameters:  json.RawMessage(grepSchemaFor(t.elevated)),
 	}
 }
 
@@ -89,7 +103,7 @@ func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	if err != nil {
 		return "", err
 	}
-	target, err := t.tk.resolveAccess(ctx, pathArg, GrepToolName, tool.Purpose(args))
+	target, err := t.tk.resolveAccess(ctx, pathArg, t.toolName(), tool.Purpose(args), t.elevated)
 	if err != nil {
 		return "", err
 	}
@@ -237,7 +251,15 @@ func grepSnippet(line []byte, matchStart int) string {
 	return s
 }
 
-const grepSchema = `{
+func grepSchemaFor(elevated bool) string {
+	pathDescription := "Optional directory (or regular file) to search under, relative to the workspace root. Defaults to '.'. A path outside the workspace is rejected with a sandbox denied error; use grep_elevated to request approval for an unsandboxed search."
+	if elevated {
+		pathDescription = "Optional directory (or regular file) to search under, relative to the workspace root or as an absolute path outside it. Defaults to '.'. In workspace mode every grep_elevated call asks the user for approval before searching; once approved any start path is allowed."
+	}
+	return strings.Replace(grepSchemaTemplate, "__PATH_DESCRIPTION__", pathDescription, 1)
+}
+
+const grepSchemaTemplate = `{
   "type": "object",
   "properties": {
     "description": {
@@ -250,7 +272,7 @@ const grepSchema = `{
     },
     "path": {
       "type": "string",
-      "description": "Optional directory (or regular file) to search under, relative to the workspace root. Defaults to \".\". A path outside the workspace requires user approval."
+      "description": "__PATH_DESCRIPTION__"
     },
     "include": {
       "type": "string",

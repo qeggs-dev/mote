@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/qeggs-dev/mote/internal/approval"
+	"github.com/qeggs-dev/mote/internal/workspace"
 )
 
 func newSearchToolkit(t *testing.T) (*Toolkit, string) {
@@ -21,6 +22,10 @@ func newSearchToolkit(t *testing.T) (*Toolkit, string) {
 
 func callSearch(t *testing.T, tk *Toolkit, name string, args map[string]any) (string, error) {
 	t.Helper()
+	return callSearchCtx(context.Background(), tk, name, args)
+}
+
+func callSearchCtx(ctx context.Context, tk *Toolkit, name string, args map[string]any) (string, error) {
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -34,15 +39,14 @@ func callSearch(t *testing.T, tk *Toolkit, name string, args map[string]any) (st
 	}
 	raw, err := json.Marshal(args)
 	if err != nil {
-		t.Fatal(err)
+		return "", err
 	}
-	for _, tl := range tk.Tools() {
+	for _, tl := range append(tk.Tools(), tk.ElevatedTools()...) {
 		if tl.Definition().Name == name {
-			return tl.Execute(context.Background(), raw)
+			return tl.Execute(ctx, raw)
 		}
 	}
-	t.Fatalf("unknown tool %q", name)
-	return "", nil
+	return "", errors.New("unknown tool " + name)
 }
 
 func mustSearch(t *testing.T, tk *Toolkit, name string, args map[string]any) string {
@@ -56,7 +60,7 @@ func mustSearch(t *testing.T, tk *Toolkit, name string, args map[string]any) str
 
 func rawSearch(t *testing.T, tk *Toolkit, name, raw string) (string, error) {
 	t.Helper()
-	for _, tl := range tk.Tools() {
+	for _, tl := range append(tk.Tools(), tk.ElevatedTools()...) {
 		if tl.Definition().Name == name {
 			return tl.Execute(context.Background(), json.RawMessage(raw))
 		}
@@ -154,12 +158,58 @@ func TestSearchToolDefinitions(t *testing.T) {
 
 func TestSearchToolsRequireDescription(t *testing.T) {
 	tk, _ := newSearchToolkit(t)
-	for _, name := range []string{"glob", "grep"} {
+	for _, name := range []string{"glob", "grep", "glob_elevated", "grep_elevated"} {
 		if _, err := rawSearch(t, tk, name, `{"pattern":"*"}`); err == nil || !strings.Contains(err.Error(), "description is required") {
 			t.Errorf("%s without description: err = %v, want description is required", name, err)
 		}
 		if _, err := rawSearch(t, tk, name, `{"description":"line\nbreak","pattern":"*"}`); err == nil || !strings.Contains(err.Error(), "control") {
 			t.Errorf("%s bad description: err = %v, want control character error", name, err)
+		}
+	}
+}
+
+func TestSearchElevatedToolDefinitions(t *testing.T) {
+	tk := New(t.TempDir())
+	ordinary := map[string]string{}
+	for _, tl := range tk.Tools() {
+		ordinary[tl.Definition().Name] = tl.Definition().Description
+	}
+	if len(tk.ElevatedTools()) != 2 {
+		t.Fatalf("ElevatedTools() returned %d tools, want 2", len(tk.ElevatedTools()))
+	}
+	wantBase := map[string]string{"glob_elevated": "glob", "grep_elevated": "grep"}
+	for _, tl := range tk.ElevatedTools() {
+		def := tl.Definition()
+		base, ok := wantBase[def.Name]
+		if !ok {
+			t.Fatalf("unexpected elevated search tool %q", def.Name)
+		}
+		if !strings.Contains(def.Description, "unsandboxed") || !strings.Contains(def.Description, "approval") || strings.ContainsAny(def.Description, "中文测试") {
+			t.Errorf("%s description must explain unsandboxed approval in English: %q", def.Name, def.Description)
+		}
+		var elev, norm struct {
+			Properties map[string]map[string]any `json:"properties"`
+			Required   []string                  `json:"required"`
+			Additional *bool                     `json:"additionalProperties"`
+		}
+		if err := json.Unmarshal(def.Parameters, &elev); err != nil {
+			t.Fatalf("%s: invalid schema: %v", def.Name, err)
+		}
+		for _, ntl := range tk.Tools() {
+			if ntl.Definition().Name == base {
+				_ = json.Unmarshal(ntl.Definition().Parameters, &norm)
+			}
+		}
+		if elev.Additional == nil || *elev.Additional {
+			t.Errorf("%s: additionalProperties must be false", def.Name)
+		}
+		if strings.Join(elev.Required, ",") != strings.Join(norm.Required, ",") || len(elev.Properties) != len(norm.Properties) {
+			t.Errorf("%s args differ from %s: required %v/%v props %d/%d", def.Name, base, elev.Required, norm.Required, len(elev.Properties), len(norm.Properties))
+		}
+		for key := range norm.Properties {
+			if _, ok := elev.Properties[key]; !ok {
+				t.Errorf("%s missing property %q", def.Name, key)
+			}
 		}
 	}
 }
@@ -408,7 +458,7 @@ func TestGrepSkipsBinaryLargeAndLongLines(t *testing.T) {
 	}
 }
 
-func TestSearchOutsidePathRequiresApproval(t *testing.T) {
+func TestSearchOutsidePathDeniedAndElevatedApproved(t *testing.T) {
 	parent := t.TempDir()
 	root := filepath.Join(parent, "root")
 	outside := filepath.Join(parent, "outside")
@@ -422,43 +472,57 @@ func TestSearchOutsidePathRequiresApproval(t *testing.T) {
 	tk := New(root)
 
 	for _, name := range []string{"glob", "grep"} {
+		elevated := name + "_elevated"
 		args := map[string]any{"description": "Search the external directory", "pattern": "needle", "path": outside}
 		if name == "glob" {
 			args["pattern"] = "*.txt"
 		}
-		if _, err := callSearch(t, tk, name, args); !errors.Is(err, approval.ErrUnavailable) {
-			t.Fatalf("%s outside without approver: %v, want ErrUnavailable", name, err)
-		}
+
+		// Ordinary search never asks for approval and never reads outside.
 		rec := &searchApprover{}
 		ctx := approval.WithApprover(context.Background(), rec)
-		raw, _ := json.Marshal(args)
-		var out string
-		var err error
-		for _, tl := range tk.Tools() {
-			if tl.Definition().Name == name {
-				out, err = tl.Execute(ctx, raw)
-			}
+		_, err := callSearchCtx(ctx, tk, name, args)
+		if err == nil || !strings.Contains(err.Error(), "sandbox denied") || !strings.Contains(err.Error(), "outside workspace") || !strings.Contains(err.Error(), elevated) {
+			t.Fatalf("%s ordinary outside err = %v, want a sandbox denied error naming %s", name, err, elevated)
 		}
+		if len(rec.requests()) != 0 {
+			t.Fatalf("%s ordinary outside asked for approval: %+v", name, rec.requests())
+		}
+		if errors.Is(err, approval.ErrDenied) || errors.Is(err, approval.ErrUnavailable) {
+			t.Fatalf("%s ordinary outside returned an approval error (%v), want direct sandbox denial", name, err)
+		}
+		if _, err := callSearch(t, tk, name, args); err == nil || !strings.Contains(err.Error(), "sandbox denied") {
+			t.Fatalf("%s ordinary outside without approver err = %v, want sandbox denied", name, err)
+		}
+
+		// Elevated without an approver fails closed.
+		if _, err := callSearchCtx(context.Background(), tk, elevated, args); !errors.Is(err, approval.ErrUnavailable) {
+			t.Fatalf("%s outside without approver err = %v, want ErrUnavailable", name, err)
+		}
+
+		// Elevated with approval reads outside with the shared implementation.
+		out, err := callSearchCtx(ctx, tk, elevated, args)
 		if err != nil {
-			t.Fatalf("%s approved outside path: %v", name, err)
+			t.Fatalf("%s approved elevated outside path: %v", name, err)
 		}
-		if !strings.Contains(out, "outside") {
-			t.Fatalf("%s approved outside output = %q", name, out)
+		if !strings.Contains(out, "outside") || (name == "grep" && !strings.Contains(out, "needle outside")) {
+			t.Fatalf("%s approved elevated outside output = %q", name, out)
 		}
 		reqs := rec.requests()
-		if len(reqs) != 1 || reqs[0].Tool != name || reqs[0].Action != "search" || reqs[0].Description != "Search the external directory" || !strings.HasSuffix(filepath.ToSlash(reqs[0].Target), "/outside") {
-			t.Fatalf("%s approval request = %+v", name, reqs)
+		if len(reqs) != 1 || reqs[0].Tool != elevated || reqs[0].Action != "elevated_search" || reqs[0].Description != "Search the external directory" || !strings.HasSuffix(filepath.ToSlash(reqs[0].Target), "/outside") || !workspace.Same(reqs[0].Workspace, root) {
+			t.Fatalf("%s elevated approval request = %+v", name, reqs)
 		}
+		if !strings.Contains(reqs[0].Reason, "Elevation requested") || !strings.Contains(reqs[0].Reason, "unsandboxed") || !strings.Contains(reqs[0].Reason, "outside the workspace") {
+			t.Fatalf("%s elevated reason = %q, want explicit unsandboxed elevation explanation", name, reqs[0].Reason)
+		}
+
+		// Denied elevated search must not run.
 		rec.deny = true
-		if _, err := func() (string, error) {
-			for _, tl := range tk.Tools() {
-				if tl.Definition().Name == name {
-					return tl.Execute(ctx, raw)
-				}
-			}
-			return "", nil
-		}(); !errors.Is(err, approval.ErrDenied) {
-			t.Fatalf("%s denied outside path err = %v, want ErrDenied", name, err)
+		if _, err := callSearchCtx(ctx, tk, elevated, args); !errors.Is(err, approval.ErrDenied) {
+			t.Fatalf("%s denied elevated outside path err = %v, want ErrDenied", name, err)
+		}
+		if got := rec.requests(); len(got) != 2 || got[1].Tool != elevated {
+			t.Fatalf("%s denied elevated approval requests = %+v", name, got)
 		}
 	}
 
@@ -467,6 +531,25 @@ func TestSearchOutsidePathRequiresApproval(t *testing.T) {
 	out := mustSearch(t, tk, "grep", map[string]any{"pattern": "needle", "include": "../*.txt"})
 	if strings.Contains(out, "secret") || !strings.Contains(out, "No matches") {
 		t.Fatalf("grep include escaped the search root: %q", out)
+	}
+}
+
+func TestSearchElevatedInsideStillAsks(t *testing.T) {
+	root := t.TempDir()
+	putFile(t, filepath.Join(root, "inside.txt"), "needle inside")
+	tk := New(root)
+	rec := &searchApprover{}
+	ctx := approval.WithApprover(context.Background(), rec)
+	out, err := callSearchCtx(ctx, tk, "grep_elevated", map[string]any{"description": "Search inside with elevated route", "pattern": "needle", "path": "."})
+	if err != nil || !strings.Contains(out, "needle inside") {
+		t.Fatalf("approved elevated inside grep = %q, %v", out, err)
+	}
+	if reqs := rec.requests(); len(reqs) != 1 || reqs[0].Tool != "grep_elevated" || reqs[0].Action != "elevated_search" {
+		t.Fatalf("elevated inside search approval = %+v", reqs)
+	}
+	rec.deny = true
+	if _, err := callSearchCtx(ctx, tk, "glob_elevated", map[string]any{"description": "Denied elevated inside glob", "pattern": "*.txt", "path": "."}); !errors.Is(err, approval.ErrDenied) {
+		t.Fatalf("denied elevated inside glob err = %v, want ErrDenied", err)
 	}
 }
 

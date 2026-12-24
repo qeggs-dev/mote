@@ -12,7 +12,17 @@ import (
 	"github.com/qeggs-dev/mote/internal/tool"
 )
 
-type globTool struct{ tk *Toolkit }
+type globTool struct {
+	tk       *Toolkit
+	elevated bool
+}
+
+func (t *globTool) toolName() string {
+	if t.elevated {
+		return GlobToolNameElevated
+	}
+	return GlobToolName
+}
 
 type globArgs struct {
 	Description string `json:"description"`
@@ -22,10 +32,14 @@ type globArgs struct {
 }
 
 func (t *globTool) Definition() llm.ToolSpec {
+	description := "Find files by filename pattern inside the workspace. Returns workspace-relative paths sorted lexicographically. Supports *, ?, [...] and ** for any number of directories; a pattern without '/' matches the basename at any depth. Traversal skips .git, .hg, .svn and node_modules (unless that directory is the explicit path) and never follows symlinks. A start path outside the workspace is rejected with a sandbox denied error; use glob_elevated to request approval for an unsandboxed search. In no-sandbox mode any start path is allowed without approval. Use limit (default 200, max 2000) and check the truncated marker when more matches exist."
+	if t.elevated {
+		description = "Elevated (unsandboxed) version of glob. In workspace mode each call first asks the user for approval; once approved, it may search any start path on the machine outside the workspace with the same glob syntax, limits, skips and output format as glob. A rejected or unavailable approval does not run. In no-sandbox mode it runs directly without approval."
+	}
 	return llm.ToolSpec{
-		Name:        GlobToolName,
-		Description: "Find files by filename pattern inside the workspace. Returns workspace-relative paths sorted lexicographically. Supports *, ?, [...] and ** for any number of directories; a pattern without '/' matches the basename at any depth. Traversal skips .git, .hg, .svn and node_modules (unless that directory is the explicit path) and never follows symlinks. Paths outside the workspace require approval; in no-sandbox mode any start path is allowed without approval. Use limit (default 200, max 2000) and check the truncated marker when more matches exist.",
-		Parameters:  json.RawMessage(globSchema),
+		Name:        t.toolName(),
+		Description: description,
+		Parameters:  json.RawMessage(globSchemaFor(t.elevated)),
 	}
 }
 
@@ -62,7 +76,7 @@ func (t *globTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	if err != nil {
 		return "", err
 	}
-	target, err := t.tk.resolveAccess(ctx, pathArg, GlobToolName, tool.Purpose(args))
+	target, err := t.tk.resolveAccess(ctx, pathArg, t.toolName(), tool.Purpose(args), t.elevated)
 	if err != nil {
 		return "", err
 	}
@@ -109,7 +123,15 @@ func (t *globTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	return b.String(), nil
 }
 
-const globSchema = `{
+func globSchemaFor(elevated bool) string {
+	pathDescription := "Optional directory (or regular file) to start searching from, relative to the workspace root. Defaults to '.'. A path outside the workspace is rejected with a sandbox denied error; use glob_elevated to request approval for an unsandboxed search."
+	if elevated {
+		pathDescription = "Optional directory (or regular file) to start searching from, relative to the workspace root or as an absolute path outside it. Defaults to '.'. In workspace mode every glob_elevated call asks the user for approval before searching; once approved any start path is allowed."
+	}
+	return strings.Replace(globSchemaTemplate, "__PATH_DESCRIPTION__", pathDescription, 1)
+}
+
+const globSchemaTemplate = `{
   "type": "object",
   "properties": {
     "description": {
@@ -122,7 +144,7 @@ const globSchema = `{
     },
     "path": {
       "type": "string",
-      "description": "Optional directory (or regular file) to start searching from, relative to the workspace root. Defaults to \".\". A path outside the workspace requires user approval."
+      "description": "__PATH_DESCRIPTION__"
     },
     "limit": {
       "type": "integer",

@@ -112,8 +112,8 @@ func Candidate(base, input string) (string, error) {
 
 // Resolve resolves input relative to root (or as an absolute path) and follows
 // symlinks on its longest existing prefix. The returned path can lie outside
-// root: callers decide whether that needs approval. Missing trailing
-// components are appended lexically to the resolved existing parent.
+// root: ordinary tools deny it, while elevated tools ask for approval. Missing
+// trailing components are appended lexically to the resolved existing parent.
 func Resolve(root, input string) (string, error) {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {

@@ -388,7 +388,7 @@ func TestWriteFileAppendConcurrentChunksAreNotLost(t *testing.T) {
 	}
 }
 
-func TestWriteFileAppendOutsideRequiresApproval(t *testing.T) {
+func TestWriteFileAppendOutsideDeniedThenElevatedApproved(t *testing.T) {
 	parent := t.TempDir()
 	root := filepath.Join(parent, "root")
 	if err := os.MkdirAll(root, 0o755); err != nil {
@@ -400,20 +400,31 @@ func TestWriteFileAppendOutsideRequiresApproval(t *testing.T) {
 	}
 	tk := New(root)
 	args := map[string]any{"description": "Append to the external log", "path": "../outside.txt", "content": "new", "append": true}
-	if _, err := callWithContext(context.Background(), tk, "write_file", args); !errors.Is(err, approval.ErrUnavailable) {
-		t.Fatalf("append outside without approver err = %v, want ErrUnavailable", err)
+
+	var seen []approval.Request
+	_, err := callWithContext(approving(t, &seen), tk, "write_file", args)
+	assertSandboxDenied(t, err, "write_file_elevated")
+	if len(seen) != 0 {
+		t.Fatalf("ordinary append outside asked for approval: %+v", seen)
 	}
 	if got := readRaw(t, outside); got != "old-" {
-		t.Fatalf("unapproved append changed outside file: %q", got)
+		t.Fatalf("denied append changed outside file: %q", got)
 	}
-	var seen []approval.Request
-	if _, err := callWithContext(approving(t, &seen), tk, "write_file", args); err != nil {
-		t.Fatalf("approved append: %v", err)
+
+	elevatedArgs := map[string]any{"description": "Append to the external log with elevated access", "path": "../outside.txt", "content": "new", "append": true}
+	if _, err := callWithContext(context.Background(), tk, "write_file_elevated", elevatedArgs); !errors.Is(err, approval.ErrUnavailable) {
+		t.Fatalf("elevated append without approver err = %v, want ErrUnavailable", err)
 	}
-	if len(seen) != 1 || seen[0].Tool != "write_file" || seen[0].Action != "write" || seen[0].Description != "Append to the external log" {
-		t.Fatalf("append approval request = %+v", seen)
+	if got := readRaw(t, outside); got != "old-" {
+		t.Fatalf("unapproved elevated append changed outside file: %q", got)
+	}
+	if _, err := callWithContext(approving(t, &seen), tk, "write_file_elevated", elevatedArgs); err != nil {
+		t.Fatalf("approved elevated append: %v", err)
+	}
+	if len(seen) != 1 || seen[0].Tool != "write_file_elevated" || seen[0].Action != "elevated_write" || seen[0].Description != "Append to the external log with elevated access" {
+		t.Fatalf("elevated append approval request = %+v", seen)
 	}
 	if got := readRaw(t, outside); got != "old-new" {
-		t.Fatalf("approved append = %q", got)
+		t.Fatalf("approved elevated append = %q", got)
 	}
 }

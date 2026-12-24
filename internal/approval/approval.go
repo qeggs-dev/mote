@@ -1,11 +1,13 @@
 // Package approval implements mote's per-turn human approval gate.
 //
-// Workspace-internal tool operations run without asking. When a tool needs to
-// touch something outside the workspace it builds a Request and calls Ask with
-// the turn context. The Host binds one Gate to every active turn through
-// WithApprover, so file tools, the shell tool and tools run by a subagent all
-// surface their request on the same session UI. A Gate holds at most one
-// pending request at a time and delivers each decision exactly once.
+// Workspace-internal ordinary tool operations run without asking; ordinary
+// tools denied at the workspace boundary never build a Request. Explicit
+// elevated (*_elevated) tools that ask to run unsandboxed, and the one-time
+// pending workspace sandbox consent, build a Request and call Ask with the
+// turn context. The Host binds one Gate to every active turn through
+// WithApprover, so elevated file/search/shell tools and tools run by a
+// subagent all surface their request on the same session UI. A Gate holds at
+// most one pending request at a time and delivers each decision exactly once.
 package approval
 
 import (

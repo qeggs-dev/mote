@@ -178,7 +178,7 @@ func TestNonZeroExitIsReturnedAsNormalResult(t *testing.T) {
 	}
 }
 
-func TestOutsideCommandRequiresApprovalAndRunsWhenAllowed(t *testing.T) {
+func TestOutsideCommandDeniedWithoutApproval(t *testing.T) {
 	parent := t.TempDir()
 	root := filepath.Join(parent, "root")
 	if err := os.MkdirAll(root, 0o755); err != nil {
@@ -195,40 +195,46 @@ func TestOutsideCommandRequiresApprovalAndRunsWhenAllowed(t *testing.T) {
 		cmd = "cat " + outside
 	}
 
-	// No approver: fails closed without executing.
-	if _, err := callShell(t, tl, context.Background(), map[string]any{"description": "Read the external file", "command": cmd}); !errors.Is(err, approval.ErrUnavailable) {
-		t.Fatalf("no-approver error = %v, want ErrUnavailable", err)
+	// No approver: ordinary outside shell is a direct sandbox denial, not an
+	// approval error, and must not run.
+	out, err := callShell(t, tl, context.Background(), map[string]any{"description": "Read the external file", "command": cmd})
+	if err == nil || out != "" {
+		t.Fatalf("ordinary outside shell = %q, %v; want sandbox denied", out, err)
+	} else if !strings.Contains(err.Error(), "sandbox denied") || !strings.Contains(err.Error(), "outside workspace") || !strings.Contains(err.Error(), "shell_elevated") {
+		t.Fatalf("ordinary outside shell err = %v, want sandbox denied naming shell_elevated", err)
+	}
+	if errors.Is(err, approval.ErrUnavailable) || errors.Is(err, approval.ErrDenied) {
+		t.Fatalf("ordinary outside shell err = %v, want a direct sandbox denial, not an approval error", err)
 	}
 
+	// Even when an approver would approve, ordinary shell must not prompt.
 	rec := recordsApproving()
-	out, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "Read the external file", "command": cmd})
-	if err != nil {
-		t.Fatalf("approved command: %v", err)
+	if out, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "Read the external file", "command": cmd}); err == nil || out != "" {
+		t.Fatalf("ordinary outside shell with approver = %q, %v; want sandbox denied", out, err)
+	} else if !strings.Contains(err.Error(), "sandbox denied") {
+		t.Fatalf("ordinary outside shell with approver err = %v, want sandbox denied", err)
 	}
-	if !strings.Contains(out, "outside-secret") || !strings.Contains(out, "exit_code: 0") {
-		t.Fatalf("approved output = %q", out)
-	}
-	reqs := rec.requests()
-	if len(reqs) != 1 {
-		t.Fatalf("approval requests = %d, want 1: %+v", len(reqs), reqs)
-	}
-	req := reqs[0]
-	if req.Tool != "shell" || req.Description != "Read the external file" || req.Action != "shell" || req.Target != cmd || req.Workspace != root || !strings.Contains(req.Reason, "outside the workspace") {
-		t.Fatalf("approval request = %+v", req)
+	if len(rec.requests()) != 0 {
+		t.Fatalf("ordinary outside shell called the approver: %+v", rec.requests())
 	}
 
-	// Denied: nothing runs and the error names description and target.
-	deny := &askRecord{decision: 1}
-	_, err = callShell(t, tl, ctxWith(deny), map[string]any{"description": "Read the external file", "command": cmd})
-	if !errors.Is(err, approval.ErrDenied) || !strings.Contains(err.Error(), "Read the external file") || !strings.Contains(err.Error(), cmd) {
-		t.Fatalf("denied error = %v", err)
+	// A denied command must never start: this one would create a marker file if
+	// the sandbox check were missing.
+	marker := filepath.Join(parent, "should-not-exist.txt")
+	badCmd := "echo bad > \"" + marker + "\""
+	rec = recordsApproving()
+	if _, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "Create an external marker", "command": badCmd}); err == nil || !strings.Contains(err.Error(), "sandbox denied") {
+		t.Fatalf("ordinary external write shell err = %v, want sandbox denied", err)
 	}
-	if len(deny.requests()) != 1 {
-		t.Fatalf("deny recorded %d requests", len(deny.requests()))
+	if len(rec.requests()) != 0 {
+		t.Fatalf("ordinary external write shell called the approver: %+v", rec.requests())
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("denied shell command started and created %q (stat err %v)", marker, err)
 	}
 }
 
-func TestRelativeTraversalAndCwdOutsideRequireApproval(t *testing.T) {
+func TestRelativeTraversalAndCwdOutsideDenied(t *testing.T) {
 	parent := t.TempDir()
 	root := filepath.Join(parent, "root")
 	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
@@ -249,33 +255,45 @@ func TestRelativeTraversalAndCwdOutsideRequireApproval(t *testing.T) {
 		traversal = "cat ../../outside.txt"
 		catX = "cat x.txt"
 	}
+	// Parent traversal is a static-scan finding: denied without approval.
 	rec := recordsApproving()
-	out, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "Read via parent traversal", "command": traversal, "cwd": "sub"})
-	if err != nil || !strings.Contains(out, "escape-data") {
-		t.Fatalf("approved traversal = %q, %v", out, err)
+	if out, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "Read via parent traversal", "command": traversal, "cwd": "sub"}); err == nil || out != "" {
+		t.Fatalf("ordinary traversal = %q, %v; want sandbox denied", out, err)
+	} else if !strings.Contains(err.Error(), "sandbox denied") || !strings.Contains(err.Error(), "outside workspace") || !strings.Contains(err.Error(), "shell_elevated") {
+		t.Fatalf("ordinary traversal err = %v, want sandbox denied naming shell_elevated", err)
 	}
-	if len(rec.requests()) != 1 || !strings.Contains(rec.requests()[0].Reason, "outside the workspace") {
-		t.Fatalf("traversal approval = %+v", rec.requests())
+	if len(rec.requests()) != 0 {
+		t.Fatalf("ordinary traversal called the approver: %+v", rec.requests())
 	}
 
-	// A cwd outside the workspace is approved on its own (no path token in the command).
+	// A cwd outside the workspace is denied on its own (no path token in the
+	// command) and nothing runs there.
+	outsideDir := filepath.Join(parent, "outside-dir")
 	rec = recordsApproving()
-	out, err = callShell(t, tl, ctxWith(rec), map[string]any{"description": "List the external directory", "command": catX, "cwd": filepath.Join(parent, "outside-dir")})
-	if err != nil || !strings.Contains(out, "x-data") {
-		t.Fatalf("approved outside cwd = %q, %v", out, err)
+	if out, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "List the external directory", "command": catX, "cwd": outsideDir}); err == nil || out != "" {
+		t.Fatalf("ordinary outside cwd = %q, %v; want sandbox denied", out, err)
+	} else if !strings.Contains(err.Error(), "sandbox denied") || !strings.Contains(err.Error(), "cwd") || !strings.Contains(err.Error(), "outside workspace") || !strings.Contains(err.Error(), "shell_elevated") {
+		t.Fatalf("ordinary outside cwd err = %v, want sandbox denied naming shell_elevated", err)
 	}
-	reqs := rec.requests()
-	if len(reqs) != 1 || reqs[0].Action != "shell" || !strings.Contains(reqs[0].Reason, "cwd is outside the workspace") {
-		t.Fatalf("outside cwd approval = %+v", reqs)
+	if len(rec.requests()) != 0 {
+		t.Fatalf("ordinary outside cwd called the approver: %+v", rec.requests())
 	}
-
-	// Outside cwd without approval fails closed before starting anything.
-	if _, err := callShell(t, tl, context.Background(), map[string]any{"description": "Run in external cwd", "command": catX, "cwd": filepath.Join(parent, "outside-dir")}); !errors.Is(err, approval.ErrUnavailable) {
-		t.Fatalf("outside cwd no-approver error = %v", err)
+	// No approver makes no difference for ordinary tools.
+	if _, err := callShell(t, tl, context.Background(), map[string]any{"description": "Run in external cwd", "command": catX, "cwd": outsideDir}); err == nil || !strings.Contains(err.Error(), "sandbox denied") {
+		t.Fatalf("ordinary outside cwd no-approver err = %v, want sandbox denied", err)
+	}
+	// Prove the process never started with the outside cwd.
+	marker := filepath.Join(outsideDir, "made.txt")
+	rec = recordsApproving()
+	if _, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "Try to write in the external cwd", "command": "echo bad > made.txt", "cwd": outsideDir}); err == nil || !strings.Contains(err.Error(), "sandbox denied") {
+		t.Fatalf("ordinary external cwd write err = %v, want sandbox denied", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("denied outside-cwd command created %q (stat err %v)", marker, err)
 	}
 }
 
-func TestEnvAndTildeReferencesRequireApproval(t *testing.T) {
+func TestEnvAndTildeReferencesDenied(t *testing.T) {
 	root := t.TempDir()
 	tl := New(root)
 	var cmd string
@@ -285,20 +303,23 @@ func TestEnvAndTildeReferencesRequireApproval(t *testing.T) {
 		cmd = "echo $HOME"
 	}
 	rec := recordsApproving()
-	if _, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "Print the home variable", "command": cmd}); err != nil {
-		t.Fatalf("approved env command: %v", err)
+	if out, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "Print the home variable", "command": cmd}); err == nil || out != "" {
+		t.Fatalf("ordinary env command = %q, %v; want sandbox denied", out, err)
+	} else if !strings.Contains(err.Error(), "sandbox denied") || !strings.Contains(err.Error(), "environment variable") || !strings.Contains(err.Error(), "shell_elevated") {
+		t.Fatalf("ordinary env command err = %v, want sandbox denied naming shell_elevated", err)
 	}
-	reqs := rec.requests()
-	if len(reqs) != 1 || !strings.Contains(reqs[0].Reason, "environment variable") {
-		t.Fatalf("env approval = %+v", reqs)
+	if len(rec.requests()) != 0 {
+		t.Fatalf("ordinary env command called the approver: %+v", rec.requests())
 	}
 
 	rec = recordsApproving()
-	if _, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "Print the tilde", "command": "echo ~"}); err != nil {
-		t.Fatalf("approved tilde command: %v", err)
+	if out, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "Print the tilde", "command": "echo ~"}); err == nil || out != "" {
+		t.Fatalf("ordinary tilde command = %q, %v; want sandbox denied", out, err)
+	} else if !strings.Contains(err.Error(), "sandbox denied") || !strings.Contains(err.Error(), "home directory") || !strings.Contains(err.Error(), "shell_elevated") {
+		t.Fatalf("ordinary tilde command err = %v, want sandbox denied naming shell_elevated", err)
 	}
-	if reqs := rec.requests(); len(reqs) != 1 || !strings.Contains(reqs[0].Reason, "home directory") {
-		t.Fatalf("tilde approval = %+v", reqs)
+	if len(rec.requests()) != 0 {
+		t.Fatalf("ordinary tilde command called the approver: %+v", rec.requests())
 	}
 }
 
@@ -374,13 +395,13 @@ func TestCanceledContextDoesNotRun(t *testing.T) {
 	}
 }
 
-func TestApprovalCancelIsContextError(t *testing.T) {
+func TestElevatedApprovalCancelIsContextError(t *testing.T) {
 	parent := t.TempDir()
 	root := filepath.Join(parent, "root")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	tl := New(root)
+	tl := New(root).Elevated()
 	rec := &askRecord{decision: 2}
 	ctx, cancel := context.WithCancel(ctxWith(rec))
 	go func() {
@@ -395,6 +416,9 @@ func TestApprovalCancelIsContextError(t *testing.T) {
 	}
 	_, err := callShell(t, tl, ctx, map[string]any{"description": "Echo outside path", "command": cmd})
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled approval = %v, want context.Canceled", err)
+		t.Fatalf("canceled elevated approval = %v, want context.Canceled", err)
+	}
+	if reqs := rec.requests(); len(reqs) != 1 || reqs[0].Tool != ElevatedToolName || reqs[0].Action != "elevated_shell" {
+		t.Fatalf("elevated cancel approval requests = %+v", reqs)
 	}
 }

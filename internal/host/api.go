@@ -694,13 +694,18 @@ func (a *api) buildAgent(ctx context.Context, sessionID string, allowStreaming b
 	}
 	pipeline := a.contextPipeline(cfg.APIKey, budget)
 	access := workspaceAccessor{a: a}
-	fileTools := files.NewWithAccess(access).Tools()
+	fileToolkit := files.NewWithAccess(access)
+	fileTools := fileToolkit.Tools()
 	fileRegistry := agent.NewRegistry(fileTools...)
 	childFileRegistry := &sandboxGatedRegistry{inner: fileRegistry, api: a}
 	parentTools := append([]tool.Tool{}, fileTools...)
-	parentTools = append(parentTools, shell.NewWithAccess(access, a.store))
+	parentTools = append(parentTools, fileToolkit.ElevatedTools()...)
+	shellTool := shell.NewWithAccess(access, a.store)
+	parentTools = append(parentTools, shellTool, shellTool.Elevated())
 	parentTools = append(parentTools, shell.NewLogTool(a.store))
-	parentTools = append(parentTools, search.NewWithAccess(access).Tools()...)
+	searchToolkit := search.NewWithAccess(access)
+	parentTools = append(parentTools, searchToolkit.Tools()...)
+	parentTools = append(parentTools, searchToolkit.ElevatedTools()...)
 	parentTools = append(parentTools, memory.New(a.store).Tools()...)
 	parentTools = append(parentTools, a.buildSubagentTool(prov, childFileRegistry, systemPrompt, budget, pipeline))
 	// baseRegistry exposes exactly the normal tools async_run may submit;

@@ -1,12 +1,14 @@
 package files
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/qeggs-dev/mote/internal/approval"
 	"github.com/qeggs-dev/mote/internal/workspace"
 )
 
@@ -55,15 +57,55 @@ func TestNoSandboxAccessAllowsOutsideWithoutApproval(t *testing.T) {
 	}
 }
 
-func TestPendingAccessFailsClosedAndWorkspaceModeStillAsks(t *testing.T) {
+func TestPendingAccessFailsClosedAndWorkspaceModeDeniesOutside(t *testing.T) {
 	root := t.TempDir()
 	pending := NewWithAccess(workspace.Static(workspace.Access{Mode: workspace.ModePending, Root: root}))
 	if _, err := modeCall(t, pending, "list_dir", map[string]any{"description": "List while consent is pending", "path": "."}); err == nil || !strings.Contains(err.Error(), "pending") {
 		t.Fatalf("pending list_dir err = %v, want consent-pending refusal", err)
 	}
+	if _, err := modeCall(t, pending, "read_file_elevated", map[string]any{"description": "Elevated read while consent is pending", "path": "."}); err == nil || !strings.Contains(err.Error(), "pending") {
+		t.Fatalf("pending elevated read err = %v, want consent-pending refusal", err)
+	}
 	workspaceTK := NewWithAccess(workspace.Static(workspace.Access{Mode: workspace.ModeWorkspace, Root: root}))
 	other := t.TempDir()
-	if _, err := modeCall(t, workspaceTK, "list_dir", map[string]any{"description": "List outside in workspace mode", "path": other}); err == nil || !strings.Contains(err.Error(), "no approver") && !strings.Contains(err.Error(), "approval") {
-		t.Fatalf("workspace-mode outside list err = %v, want approval-unavailable", err)
+	_, err := modeCall(t, workspaceTK, "list_dir", map[string]any{"description": "List outside in workspace mode", "path": other})
+	assertSandboxDenied(t, err, "list_dir_elevated")
+}
+
+func TestNoSandboxElevatedFileToolsRunWithoutApproval(t *testing.T) {
+	base := t.TempDir()
+	other := t.TempDir()
+	outside := filepath.Join(other, "outside.txt")
+	if err := os.WriteFile(outside, []byte("ELEVATED-NO-SANDBOX"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tk := NewWithAccess(workspace.Static(workspace.Access{Mode: workspace.ModeNone, Root: base}))
+	// denyAll would fail the test if any elevated call tried to ask for approval.
+	ctx := approval.WithApprover(context.Background(), approveFunc(denyAll))
+	callName := func(name string, args map[string]any) (string, error) {
+		raw, _ := json.Marshal(args)
+		for _, tl := range tk.ElevatedTools() {
+			if tl.Definition().Name == name {
+				return tl.Execute(ctx, raw)
+			}
+		}
+		t.Fatalf("unknown elevated tool %q", name)
+		return "", nil
+	}
+	if out, err := callName("read_file_elevated", map[string]any{"description": "Read outside with no sandbox", "path": outside}); err != nil || out != "ELEVATED-NO-SANDBOX" {
+		t.Fatalf("none-mode read_file_elevated = %q, %v", out, err)
+	}
+	if out, err := callName("list_dir_elevated", map[string]any{"description": "List outside with no sandbox", "path": other}); err != nil || !strings.Contains(out, "outside.txt") {
+		t.Fatalf("none-mode list_dir_elevated = %q, %v", out, err)
+	}
+	created := filepath.Join(other, "new", "created.txt")
+	if _, err := callName("write_file_elevated", map[string]any{"description": "Write outside with no sandbox", "path": created, "content": "written"}); err != nil {
+		t.Fatalf("none-mode write_file_elevated: %v", err)
+	}
+	if _, err := callName("edit_file_elevated", map[string]any{"description": "Edit outside with no sandbox", "path": created, "old_text": "written", "new_text": "edited"}); err != nil {
+		t.Fatalf("none-mode edit_file_elevated: %v", err)
+	}
+	if data, err := os.ReadFile(created); err != nil || string(data) != "edited" {
+		t.Fatalf("none-mode elevated write/edit content = %q, %v", data, err)
 	}
 }

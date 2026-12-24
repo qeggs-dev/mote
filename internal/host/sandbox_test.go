@@ -112,7 +112,9 @@ func TestStatusExposesSandboxMode(t *testing.T) {
 // TestPendingWorkspaceConsentApprovedThenWorkspaceMode: an invalid/missing
 // --workspace leaves the sandbox pending. The first workspace-scoped tool call
 // surfaces a workspace/sandbox approval; approving creates the directory and
-// enables workspace mode, where later outside access asks for approval again.
+// enables workspace mode, where ordinary inside access runs freely, ordinary
+// outside access is denied, and only the matching elevated tool asks for
+// approval and then reads outside.
 func TestPendingWorkspaceConsentApprovedThenWorkspaceMode(t *testing.T) {
 	parent := t.TempDir()
 	candidate := filepath.Join(parent, "new-workspace")
@@ -125,17 +127,23 @@ func TestPendingWorkspaceConsentApprovedThenWorkspaceMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeArgs := mkJSON(t, map[string]any{"description": "Create a note after sandbox consent", "path": "created.txt", "content": "consent-created"})
+	insideArgs := mkJSON(t, map[string]any{"description": "Read the inside note after sandbox consent", "path": "created.txt"})
 	readArgs := mkJSON(t, map[string]any{"description": "Read the outside file after the sandbox exists", "path": outside})
-	provider, _ := newFakeProvider(t, func(n int, decoded map[string]any, w http.ResponseWriter) {
+	elevatedArgs := mkJSON(t, map[string]any{"description": "Read the outside file after the sandbox exists with elevated access", "path": outside})
+	provider, requests := newFakeProvider(t, func(n int, decoded map[string]any, w http.ResponseWriter) {
 		switch n {
 		case 1:
 			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_consent_write", "write_file", writeArgs, 10, 5))
 		case 2:
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("CONSENT_APPROVED", 20, 5))
 		case 3:
-			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_after_read", "read_file", readArgs, 30, 5))
+			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_after_inside_read", "read_file", insideArgs, 25, 5))
 		case 4:
-			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("OUTSIDE_APPROVED", 40, 5))
+			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_after_read", "read_file", readArgs, 30, 5))
+		case 5:
+			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_after_elevated_read", "read_file_elevated", elevatedArgs, 35, 5))
+		case 6:
+			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("OUTSIDE_ELEVATED_APPROVED", 40, 5))
 		default:
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("unexpected", 1, 1))
 		}
@@ -161,8 +169,8 @@ func TestPendingWorkspaceConsentApprovedThenWorkspaceMode(t *testing.T) {
 	if !workspace.Same(pending.Target, candidate) || !workspace.Same(pending.Workspace, candidate) {
 		t.Fatalf("consent target/workspace = %+v, want %q", pending, candidate)
 	}
-	if !strings.Contains(pending.Description, candidate) || !strings.Contains(pending.Description, "NO-SANDBOX") {
-		t.Fatalf("consent description must name the path and the no-sandbox consequence: %q", pending.Description)
+	if !strings.Contains(pending.Description, candidate) || !strings.Contains(pending.Description, "NO-SANDBOX") || !strings.Contains(pending.Description, "*_elevated") {
+		t.Fatalf("consent description must name the path, the no-sandbox consequence and the elevated route: %q", pending.Description)
 	}
 	if !strings.Contains(pending.Reason, "workspace path is not usable") {
 		t.Fatalf("consent reason = %q", pending.Reason)
@@ -186,26 +194,42 @@ func TestPendingWorkspaceConsentApprovedThenWorkspaceMode(t *testing.T) {
 		t.Fatalf("status after approval = %+v", stApproved)
 	}
 
-	// After approval, outside access must go through the normal approval gate.
+	// After approval: an inside read runs with no prompt, an ordinary outside
+	// read is denied, and only read_file_elevated surfaces an approval card.
 	done2 := make(chan sendOutcome, 1)
 	go func() {
-		res, err := ac.SendMessage(ctx, sess.ID, "read outside now")
+		res, err := ac.SendMessage(ctx, sess.ID, "read inside then outside now")
 		done2 <- sendOutcome{res, err}
 	}()
 	pending2 := waitForPending(t, ac, sess.ID, 15*time.Second)
-	if pending2.Tool != "read_file" || pending2.Description != "Read the outside file after the sandbox exists" {
+	if pending2.Tool != "read_file_elevated" || pending2.Action != "elevated_read" || pending2.Description != "Read the outside file after the sandbox exists with elevated access" {
 		t.Fatalf("outside approval after consent = %+v", pending2)
 	}
+	if !workspace.Same(pending2.Target, outside) || !workspace.Same(pending2.Workspace, canon) || !strings.Contains(pending2.Reason, "Elevation requested") || !strings.Contains(pending2.Reason, "unsandboxed") {
+		t.Fatalf("elevated outside approval details = %+v", pending2)
+	}
+	if len(*requests) < 5 {
+		t.Fatalf("inside read and ordinary denial did not complete before elevated approval: requests=%d", len(*requests))
+	}
+	// Only the elevated call produced a pending approval; the earlier inside
+	// read and the ordinary outside denial were already handled by the model.
 	if _, err := ac.DecideApproval(ctx, sess.ID, pending2.ID, true); err != nil {
-		t.Fatalf("approve outside read: %v", err)
+		t.Fatalf("approve elevated outside read: %v", err)
 	}
 	out2 := <-done2
-	if out2.err != nil || out2.res.Content != "OUTSIDE_APPROVED" {
+	if out2.err != nil || out2.res.Content != "OUTSIDE_ELEVATED_APPROVED" {
 		t.Fatalf("second turn = %+v, %v", out2.res, out2.err)
 	}
+	if insideText, ok := toolMessageByCallID(out2.res, "call_after_inside_read"); !ok || !strings.Contains(insideText, "consent-created") {
+		t.Fatalf("inside read after consent = %q, ok=%v", insideText, ok)
+	}
 	readText, ok := toolMessageByCallID(out2.res, "call_after_read")
-	if !ok || !strings.Contains(readText, "APPROVED-OUTSIDE-CONTENT") {
-		t.Fatalf("approved outside read = %q, ok=%v", readText, ok)
+	if !ok || !strings.Contains(readText, "sandbox denied") || !strings.Contains(readText, "outside workspace") || !strings.Contains(readText, "read_file_elevated") || strings.Contains(readText, "APPROVED-OUTSIDE-CONTENT") {
+		t.Fatalf("ordinary outside read after consent = %q, ok=%v", readText, ok)
+	}
+	elevatedText, ok := toolMessageByCallID(out2.res, "call_after_elevated_read")
+	if !ok || !strings.Contains(elevatedText, "APPROVED-OUTSIDE-CONTENT") {
+		t.Fatalf("elevated outside read after approval = %q, ok=%v", elevatedText, ok)
 	}
 }
 

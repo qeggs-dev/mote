@@ -191,7 +191,7 @@ func TestHostBackgroundTaskApprovalWithinTurnAndAfterTurnEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		asyncArgs := mkAsyncArgs(t, "shell", map[string]any{"description": "Read the outside file in the background", "command": cmd})
+		asyncArgs := mkAsyncArgs(t, "shell_elevated", map[string]any{"description": "Read the outside file in the background", "command": cmd})
 		waitArgs := mkJSON(t, map[string]any{"description": "Wait for the approved background shell", "task_id": "task-1", "timeout_seconds": 20})
 		provider, _ := newFakeProvider(t, func(n int, decoded map[string]any, w http.ResponseWriter) {
 			switch n {
@@ -215,7 +215,7 @@ func TestHostBackgroundTaskApprovalWithinTurnAndAfterTurnEnd(t *testing.T) {
 			done <- sendOutcome{res, err}
 		}()
 		pending := waitForPending(t, ac, sess.ID, 20*time.Second)
-		if pending.Tool != "shell" || pending.Description != "Read the outside file in the background" {
+		if pending.Tool != "shell_elevated" || pending.Action != "elevated_shell" || pending.Description != "Read the outside file in the background" {
 			t.Fatalf("pending approval = %+v", pending)
 		}
 		if _, err := ac.DecideApproval(ctx, sess.ID, pending.ID, true); err != nil {
@@ -242,7 +242,7 @@ func TestHostBackgroundTaskApprovalWithinTurnAndAfterTurnEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		asyncArgs := mkAsyncArgs(t, "shell", map[string]any{"description": "Read outside without waiting", "command": cmd})
+		asyncArgs := mkAsyncArgs(t, "shell_elevated", map[string]any{"description": "Read outside without waiting", "command": cmd})
 		waitArgs := ""
 		provider, _ := newFakeProvider(t, func(n int, decoded map[string]any, w http.ResponseWriter) {
 			switch n {

@@ -51,7 +51,7 @@ func call(t *testing.T, tk *Toolkit, name string, args any) (string, error) {
 		}
 		raw = b
 	}
-	for _, tl := range tk.Tools() {
+	for _, tl := range append(tk.Tools(), tk.ElevatedTools()...) {
 		if tl.Definition().Name == name {
 			return tl.Execute(context.Background(), raw)
 		}

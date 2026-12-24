@@ -1,13 +1,16 @@
-// Package shell provides the built-in workspace shell tool.
+// Package shell provides the built-in workspace shell tool and its explicit
+// elevated (unsandboxed, approval-gated) counterpart shell_elevated.
 //
 // Commands run with the workspace root (or an approved cwd) as their working
 // directory and never receive the host bearer token: childenv.Sanitized drops
 // every inherited MOTE_* variable. Workspace-internal commands run
-// immediately. A cwd outside the workspace or a command that statically
-// references an outside path (absolute path, parent traversal, home or
-// environment-variable expansion) pauses for the turn's approval gate before
-// anything is executed. That scanner is a path-level heuristic, not an OS
-// sandbox: deliberately obfuscated shell expressions can evade it.
+// immediately without approval. A cwd outside the workspace or a command that
+// statically references an outside path (absolute path, parent traversal, home
+// or environment-variable expansion) is rejected with a sandbox denied error;
+// nothing is executed. The model can instead call shell_elevated, which asks
+// the user for approval and then runs the same command unsandboxed without the
+// boundary check or static scan. That scanner is a path-level heuristic, not
+// an OS sandbox: deliberately obfuscated shell expressions can evade it.
 package shell
 
 import (
@@ -35,6 +38,9 @@ import (
 
 // ToolName is the model-visible tool name.
 const ToolName = "shell"
+
+// ElevatedToolName is the model-visible explicit unsandboxed shell tool name.
+const ElevatedToolName = "shell_elevated"
 
 const (
 	// DefaultTimeout is used when timeout_seconds is omitted.
@@ -64,6 +70,7 @@ type LogSink interface {
 type Tool struct {
 	root           string
 	access         workspace.Accessor
+	elevated       bool
 	defaultTimeout time.Duration
 	maxTimeout     time.Duration
 	// maxOutputBytes is the per-stream hard capture limit (0 means
@@ -89,6 +96,35 @@ func NewWithLogStore(root string, logs LogSink) *Tool { return &Tool{root: root,
 // resolve the workspace sandbox consent before the tool runs.
 func NewWithAccess(access workspace.Accessor, logs LogSink) *Tool {
 	return &Tool{access: access, logs: logs}
+}
+
+// Elevated returns a copy of the tool as shell_elevated: in workspace mode
+// each call asks the user for approval and then runs the same implementation
+// unsandboxed (any cwd, any command, no static scan). In no-sandbox mode it
+// runs directly without approval.
+func (t *Tool) Elevated() *Tool {
+	if t == nil {
+		return &Tool{elevated: true}
+	}
+	cp := *t
+	cp.elevated = true
+	return &cp
+}
+
+// NewElevated returns a standalone elevated shell tool rooted at root.
+func NewElevated(root string) *Tool { return New(root).Elevated() }
+
+// NewElevatedWithAccess returns an elevated shell tool backed by logs and a
+// dynamic access policy.
+func NewElevatedWithAccess(access workspace.Accessor, logs LogSink) *Tool {
+	return NewWithAccess(access, logs).Elevated()
+}
+
+func (t *Tool) toolName() string {
+	if t != nil && t.elevated {
+		return ElevatedToolName
+	}
+	return ToolName
 }
 
 // accessRoot returns the base working directory and whether the workspace
@@ -167,10 +203,14 @@ func (t *Tool) effectivePreview() int {
 // Definition exposes the shell function schema. description is required and
 // every argument description is in English.
 func (t *Tool) Definition() llm.ToolSpec {
+	description := "Run a shell command in the workspace and return its exit code, stdout and stderr. Normal workspace commands run immediately without approval. A cwd outside the workspace, or a command that explicitly references a path outside it (absolute path, .. traversal, ~ or an environment variable), is rejected with a sandbox denied error before anything runs; use shell_elevated to request user approval to run the command unsandboxed. The command runs via cmd.exe /d /s /c on Windows and /bin/sh -c elsewhere. Captured stdout/stderr (up to 4 MiB per stream) are saved to SQLite; the result includes shell_log_id and read_shell_log(id=..., stream=...) pages through the stored text without dumping huge logs. The command is killed after timeout_seconds. The external-path check is a heuristic, not an OS sandbox. In no-sandbox mode (when the workspace sandbox was declined) no boundary is enforced: any cwd and any command run without approval and relative paths resolve against the current working directory."
+	if t.elevated {
+		description = "Elevated (unsandboxed) shell. In workspace mode each call first asks the user for approval; once approved, the command runs WITHOUT the workspace sandbox, the cwd boundary or the static external-path scan, so it may access any path and use any cwd just like shell in no-sandbox mode. It has the same command/cwd/timeout arguments and the same stdout/stderr capture, SQLite shell_logs logging, shell_log_id/read_shell_log paging, preview truncation, timeout, process-tree termination, context cancellation and sanitized child environment as shell. A rejected or unavailable approval does not start a process. In no-sandbox mode it runs directly without approval."
+	}
 	return llm.ToolSpec{
-		Name:        ToolName,
-		Description: "Run a shell command in the workspace and return its exit code, stdout and stderr. Normal workspace commands run immediately. A cwd outside the workspace, or a command that explicitly references a path outside it (absolute path, .. traversal, ~ or an environment variable), asks the user for approval before running. The command runs via cmd.exe /d /s /c on Windows and /bin/sh -c elsewhere. Captured stdout/stderr (up to 4 MiB per stream) are saved to SQLite; the result includes shell_log_id and read_shell_log(id=..., stream=...) pages through the stored text without dumping huge logs. The command is killed after timeout_seconds. The external-path check is a heuristic, not an OS sandbox. In no-sandbox mode (when the workspace sandbox was declined) no boundary is enforced: any cwd and any command run without approval and relative paths resolve against the current working directory.",
-		Parameters:  json.RawMessage(shellSchema),
+		Name:        t.toolName(),
+		Description: description,
+		Parameters:  json.RawMessage(shellSchemaFor(t.elevated)),
 	}
 }
 
@@ -245,23 +285,25 @@ func (t *Tool) Execute(ctx context.Context, args json.RawMessage) (string, error
 	// any command run without approval. Relative paths resolve against the
 	// base working directory returned by accessRoot.
 	if enforced {
-		cwdOutside := !workspace.Within(root, cwd)
-		if cwdOutside {
+		if t.elevated {
+			// Every elevated call in workspace mode requests elevation. The
+			// user decision is the only gate; after approval the command runs
+			// unsandboxed through the shared run path.
+			reason := "Elevation requested: this command will run WITHOUT the workspace sandbox (unsandboxed) and may access paths outside the workspace or use any cwd."
+			if !workspace.Within(root, cwd) {
+				reason += " cwd is outside the workspace: " + cwd
+			}
 			req := approval.Request{
-				Tool: ToolName, Description: description, Action: "shell",
-				Target: command, Reason: "cwd is outside the workspace: " + cwd, Workspace: root,
+				Tool: t.toolName(), Description: description, Action: "elevated_shell",
+				Target: command, Reason: reason, Workspace: root,
 			}
 			if err := approval.Ask(ctx, req); err != nil {
 				return "", err
 			}
+		} else if !workspace.Within(root, cwd) {
+			return "", fmt.Errorf("sandbox denied: cwd %q resolves to %q, outside workspace %q; ordinary shell commands cannot run there. Use shell_elevated to request user approval to run unsandboxed in an outside directory.", strings.TrimSpace(in.Cwd), cwd, root)
 		} else if findings := analyzeCommand(root, cwd, command, runtime.GOOS); len(findings) > 0 {
-			req := approval.Request{
-				Tool: ToolName, Description: description, Action: "shell",
-				Target: command, Reason: summarizeFindings(findings), Workspace: root,
-			}
-			if err := approval.Ask(ctx, req); err != nil {
-				return "", err
-			}
+			return "", fmt.Errorf("sandbox denied: command appears to access paths outside workspace %q (%s); ordinary shell commands cannot run with obvious external access. Use shell_elevated to request user approval to run this command unsandboxed, or rewrite it to stay inside the workspace.", root, summarizeFindings(findings))
 		}
 	}
 	return t.run(ctx, cwd, command, timeout)
@@ -448,6 +490,9 @@ func (t *Tool) run(ctx context.Context, cwd, command string, timeout time.Durati
 	default:
 		b.WriteString("timed_out: false\n")
 	}
+	if t.elevated {
+		b.WriteString("elevated: true\n")
+	}
 	switch {
 	case t.logs == nil:
 		// Standalone construction without a log sink keeps the legacy result
@@ -495,6 +540,13 @@ func writeStreamPreview(b *strings.Builder, name string, data []byte, preview in
 	}
 }
 
+func shellSchemaFor(elevated bool) string {
+	if elevated {
+		return shellElevatedSchema
+	}
+	return shellSchema
+}
+
 const shellSchema = `{
   "type": "object",
   "properties": {
@@ -504,11 +556,35 @@ const shellSchema = `{
     },
     "command": {
       "type": "string",
-      "description": "Required. Command line to run (cmd.exe /d /s /c on Windows, /bin/sh -c elsewhere). It runs with the workspace root as cwd unless cwd is given. Commands that explicitly reference paths outside the workspace require user approval first; in no-sandbox mode no boundary is enforced."
+      "description": "Required. Command line to run (cmd.exe /d /s /c on Windows, /bin/sh -c elsewhere). It runs with the workspace root as cwd unless cwd is given. Commands that explicitly reference paths outside the workspace are rejected with a sandbox denied error; use shell_elevated to request approval to run unsandboxed. In no-sandbox mode no boundary is enforced."
     },
     "cwd": {
       "type": "string",
-      "description": "Optional working directory, relative to the workspace root or an absolute path inside it. Defaults to the workspace root. A directory outside the workspace requires user approval; in no-sandbox mode any directory is allowed without approval."
+      "description": "Optional working directory, relative to the workspace root or an absolute path inside it. Defaults to the workspace root. A directory outside the workspace is rejected with a sandbox denied error; use shell_elevated to request approval to run unsandboxed in any directory. In no-sandbox mode any directory is allowed without approval."
+    },
+    "timeout_seconds": {
+      "type": "integer",
+      "description": "Optional timeout in seconds, 1 to 300. Defaults to 30. On timeout the process tree is killed and partial output is returned."
+    }
+  },
+  "required": ["description", "command"],
+  "additionalProperties": false
+}`
+
+const shellElevatedSchema = `{
+  "type": "object",
+  "properties": {
+    "description": {
+      "type": "string",
+      "description": "Required. A one-line description of why this elevated shell call is needed (its purpose), shown to the user with the approval request. Non-empty, max 500 characters, no control characters."
+    },
+    "command": {
+      "type": "string",
+      "description": "Required. Command line to run unsandboxed after user approval in workspace mode (cmd.exe /d /s /c on Windows, /bin/sh -c elsewhere). After approval it runs without the workspace boundary or static external-path scan, so it may access any path and use any cwd. In no-sandbox mode it runs directly without approval."
+    },
+    "cwd": {
+      "type": "string",
+      "description": "Optional working directory, relative to the workspace root or any absolute path on the machine. Defaults to the workspace root. In workspace mode every shell_elevated call asks the user for approval before running; in no-sandbox mode any directory is allowed without approval."
     },
     "timeout_seconds": {
       "type": "integer",

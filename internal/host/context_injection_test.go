@@ -432,7 +432,7 @@ func TestHostContextInjectionSurvivesCompactionHandshake(t *testing.T) {
 		mu.Unlock()
 		switch n {
 		case 1:
-			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_compact_ctx_read", "read_file", `{"description":"Read the note before compaction","path":"note.txt"}`, 12000, 10))
+			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_compact_ctx_read", "read_file", `{"description":"Read the note before compaction","path":"note.txt"}`, 18000, 10))
 		case 2:
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("HOST_COMPACTION_BRIEF", 800, 100))
 		case 3:
@@ -450,7 +450,7 @@ func TestHostContextInjectionSurvivesCompactionHandshake(t *testing.T) {
 	h := a.Handler()
 	if w := jsonCall(t, h, http.MethodPut, "/api/v1/config", wire.ConfigUpdateRequest{
 		BaseURL: provider.URL + "/v1", Model: "fake-model", APIKey: "k", SystemPrompt: &systemPrompt,
-		ContextLimitTokens: hostIntPtr(30000), CompactAfterTokens: hostIntPtr(10000), KeepRecentMessages: hostIntPtr(0),
+		ContextLimitTokens: hostIntPtr(30000), CompactAfterTokens: hostIntPtr(16000), KeepRecentMessages: hostIntPtr(0),
 	}); w.Code != http.StatusOK {
 		t.Fatalf("config = %d %s", w.Code, w.Body.String())
 	}

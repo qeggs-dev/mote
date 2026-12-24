@@ -12,16 +12,17 @@ mote 用 Go 编写：同一个二进制按 `--role` 参数加载 Starter、Host�
 - **Agent 核心**：OpenAI 兼容 `/chat/completions` Provider、受限的工具调用循环、会话持久化；配置（base URL、模型、API Key）存储在 SQLite 中。
 - **APPEND_ONLY Session Log**：schema v4 把每一轮的事件追加到 `session_log`（思维链、assistant 内容、tool/call、tool/result、压缩摘要）；模型上下文只加载 model-visible 投影（默认不含思维链；可按模型开启 `send_reasoning` 回传），其余按需查数据库。
 - **自动上下文压缩**：达到阈值时用当前 Provider 为旧前缀生成持久摘要，随后以 User 消息请求模型确认 "Got It" 并填入 User "Continue the task." 再继续任务；默认保留最近 100 条结构合法的消息（可在尾部回退到完整 tool 配对），旧日志 Append-only 保留。上下文上限 / 阈值 / 保留消息数 / 思维链回传都是**每个模型单独设置**（默认 128000 / 96000 / 100 / false），在 WebUI 设置页可调；`MOTE_CONTEXT_LIMIT_TOKENS`、`MOTE_COMPACT_AFTER_TOKENS` 作为未配置模型的环境回退，每回合最多 4 次压缩。
-- **Workspace、审批与工具**：`--workspace DIR` 显式指定沙盒；未设置/无效时首次 Workspace 工具调用前经现有审批 UI 询问是否用候选路径建立沙盒，批准后启用 Workspace 边界与外部访问审批，拒绝则进入 **无沙盒模式**（CLI/WebUI 有明确警示）。Workspace 内文件读写与 shell 自动执行，外部访问（含 symlink 逃逸）先审批。工具包含 `list_dir`、`read_file`、`write_file`、`edit_file`、`shell`、`glob`、`grep`、`read_shell_log`、`memory_write/search/read/list`、`subagent` 等，每次调用必须带 `description`；`subagent` 使用独立子 session、全新上下文，继承审批与压缩预算。
+- **Workspace、沙盒拦截与提权**：`--workspace DIR` 显式指定沙盒；未设置/无效时首次 Workspace 工具调用前经审批 UI 询问是否用候选路径建立沙盒，拒绝则进入 **无沙盒模式**（CLI/WebUI 明确警示）。Workspace 内文件读写与 shell 自动执行，不逐次授权；普通 `list_dir`/`read_file`/`write_file`/`edit_file`/`glob`/`grep`/`shell` 越界时由沙盒直接返回 `sandbox denied`（不弹审批）。需要外部访问时改用对应 `*_elevated` 工具（如 `shell_elevated`）申请提权：审批通过后走另一条**无沙箱但功能相同**的路线（同样的输出/日志/超时/取消），拒绝则不执行。所有工具调用必须带 `description`；`subagent` 使用独立子 session、全新上下文，当前仅含沙盒内四文件工具。当前沙盒为路径级解析+shell 静态扫描，不是内核级隔离，细节见 docs/workspace-approval.md。
 - **Shell 日志、搜索、分片 IO 与 SQLite 记忆**：`shell` 每次执行的 stdout/stderr 自动写入 `shell_logs` 表并返回 `shell_log_id`（`read_shell_log` 按 ID 分页查）；`glob` / `grep` 搜索路径与内容；`read_file` 支持 `offset/limit` 行分片，`write_file` 支持 `append:true` 原子分片追加；`memories` 表与有限记忆工具跨会话持久化（不暴露任意 SQL）。
 - **统一后台任务池**：普通工具调用经 Host 任务池提交并隐式等待；`async_run` 将任意普通工具作为后台任务并返回 `task_id`，用 `wait_task` 等待结果，另有 `task_status` / `task_list` / `cancel_task`。任务在 Host 进程内存中，可跨回合等待（需审批的调用应在原回合内等待），关机会取消未完成任务。
 - **可扩展上下文注入**：请求前经 `internal/contextinject` Pipeline 收集按优先级排序且有字符预算的上下文块，以一条带 `<mote-context kind=...>` 标记的 system 消息紧跟顶层系统提示注入（不写日志/不进入用户历史）；内置 `agent-instructions`（Workspace `AGENTS.md`）、`runtime-context`、`time-context`、`system-reminder`、`tool-guidance`、`memory-guidance`、`skill-catalog`（`.mote/skills/*/SKILL.md` 元数据）；新 Provider 可注册扩展。
+- **全流程流式输出（默认）**：OpenAI 兼容 / Anthropic / Gemini Provider 均支持 SSE 流式与非流式 `Chat`，Agent 实时发出文本/推理/工具步骤事件；Host 新增 SSE 端点 `/api/v1/sessions/{id}/messages/stream` 与 WebUI 同源代理，原同步 `/messages` 端点保持兼容。WebUI 与 CLI 默认增量显示并在 `done` 后按最终 entries 收敛；每模型设置 `streaming`（默认 true），可在 WebUI 设置页或 `/config set streaming` 关闭并回退整条非流式链路。
 - CLI Client：默认在交互 TTY 上提供对话优先的全屏多行输入框（Enter 发送、Ctrl+J / Shift+Enter 换行、`/` 开头执行斜杠命令、Tab 补全与候选、`?` 快捷键面板、Thinking spinner 与中断）；Esc 进入 NORMAL 模态（类 Vim 键位：h/j/k/l、dd、yy/p、u…），NORMAL 按 `:` 可用 `:sessions`、`:new`、`:use`、`:history`、`:export [file]`、`:config`、`:status`、`:version`、`:help`、`:quit` 等命令；工具调用与结果默认折叠为仅含编号、工具名与 description 的条目，用 `:tools` / `:expand` / `:collapse` / `:toggle` 查看或改变展开状态；默认交互输入框会把 assistant Markdown 渲染为 ANSI SGR（标题/粗体/斜体/行内代码/代码块/列表/引用/链接/分隔线）；仅旧式无 ANSI Escape 的老终端兼容模式用 `--cli-mode=ansi`（或旧别名 `--cli-vim=false`）。CLI 忙碌期间若出现待审批请求，输入区会变成审批输入框，必须键入 y/yes 或 n/no（不分大小写，Enter 提交）；WebUI 的输入区则替换为审批卡片，有「审批通过」「审批拒绝」按钮。启动时摘要模型配置；`/config`、`/sessions`、`/new`、`/use`、`/history`、`/export`、`/status`、`/version` 等命令与旧版一致；非 TTY 自动回退原有逐行界面。
-- WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史）、LLM 配置表单；工具调用与结果合并折叠、思维链折叠，折叠摘要显示模型填写的操作描述，卡片更单调且为直角；亮白/暗色主题沿用 DSH 的语义配色、细边框与系统字体栈；输入区下方有 DSH 风格会话统计栏（轮/步、平均 tok/s、输入与缓存命中率、总计、最近上下文 token）；界面 i18n 支持 12 种常见语言（顶栏切换、自动检测、记住选择）；设置中心管理协议（OpenAI 兼容 / Anthropic / Gemini）、API Key、思考强度、自定义系统提示词、每模型上下文上限/收缩阈值/保留最近消息数、思维链回传开关（send_reasoning）、亮暗/跟随系统主题、密码与锁定；支持发送中插话、Session Log 导出；设置密码后可锁定 Host 并整个文件加密数据库（未设密码不加密）；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。
+- WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史）、LLM 配置表单；工具调用与结果合并折叠、思维链折叠，折叠摘要显示模型填写的操作描述，卡片更单调且为直角；亮白/暗色主题沿用 DSH 的语义配色、细边框与系统字体栈；输入区下方有 DSH 风格会话统计栏（轮/步、平均 tok/s、输入与缓存命中率、总计、最近上下文 token）；界面 i18n 支持 12 种常见语言（顶栏切换、自动检测、记住选择）；设置中心管理协议（OpenAI 兼容 / Anthropic / Gemini）、API Key、思考强度、自定义系统提示词、每模型上下文上限/收缩阈值/保留最近消息数、思维链回传开关（send_reasoning）、流式输出开关（streaming）、亮暗/跟随系统主题、密码与锁定；支持发送中插话、Session Log 导出；设置密码后可锁定 Host 并整个文件加密数据库（未设密码不加密）；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。
 - MCP stdio 客户端库（JSON-RPC 2.0、initialize、tools/list、tools/call）已实现；尚未接入 Host。
 - 纯 Go 依赖（含 SQLite），`CGO_ENABLED=0` 可静态构建。
 
-> Agent 对话目前是同步（非流式）的；A2A / ACP 适配器、MCP 工具装配与流式输出留待后续阶段。WebUI 的浏览器交互逻辑由单测、端到端测试及可选 headless 浏览器 DOM 冒烟覆盖；像素级视觉未做自动回归。
+> A2A / ACP 适配器、MCP 工具装配留待后续阶段。WebUI 的浏览器交互逻辑由单测、端到端测试及可选 headless 浏览器 DOM 冒烟覆盖；像素级视觉未做自动回归。
 
 ## 构建
 
@@ -111,8 +112,9 @@ TTY 默认输入框（对话优先）；完整键位、边界与终端差异见 
 - [会话日志](docs/session-log.md)：APPEND_ONLY `session_log`、事件类型、model-visible 投影与审计查询。
 - [自动上下文压缩](docs/context-compaction.md)：每模型上限/阈值/保留最近 100 条、User "Got It" / "Continue the task." 握手、持久化边界、环境回退与已知限制。
 - [上下文注入](docs/context-injection.md)：Provider/Registry/Pipeline 扩展点、内置 kinds、优先级/预算/安全清理与 ephemeral 注入取舍。
+- [流式输出](docs/streaming.md)：Provider SSE 解析、Agent 事件、Host SSE 端点、WebUI/CLI 增量渲染、每模型 streaming 开关与回退行为。
 - [LLM 配置与思维链回传](docs/llm.md)：每模型 `send_reasoning` 及 OpenAI / Anthropic / Gemini 的请求差异。
-- [工具：文件、Shell、搜索、日志与分片 IO](docs/tools.md)：全部工具的表单/参数、`shell_logs`、分片读写、`read_shell_log`、glob/grep 与审批。
+- [工具：文件、Shell、搜索、日志与分片 IO](docs/tools.md)：全部 25 个工具（含 `*_elevated` 提权路线）的参数、`shell_logs`、分片读写、`read_shell_log`、glob/grep 与审批。
 - [Workspace 与访问审批](docs/workspace-approval.md)：Workspace 边界、沙盒同意/pending/no-sandbox、审批 HTTP 协议、CLI y/yes/n/no 与 WebUI 审批卡片、静态检测安全边界。
 - [任务池与异步工具](docs/tasks.md)：统一任务池、`async_run` / `wait_task` / 任务状态/取消、并发/队列、审批与生命周期边界。
 - [记忆系统](docs/memory.md)：SQLite `memories` 表与 `memory_write` / `memory_search` / `memory_read` / `memory_list` 有限接口。

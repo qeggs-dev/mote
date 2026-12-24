@@ -54,7 +54,9 @@ func TestBuiltinRuntimeContextModes(t *testing.T) {
 		"Working directory: " + root,
 		"Shell used by the shell tool: cmd.exe /d /s /c",
 		"Workspace sandbox: workspace (enforced) at " + root,
-		"targets outside it require user approval",
+		"Ordinary file, search and shell tools run freely inside this root without approval",
+		"targets outside it are denied by the sandbox",
+		"*_elevated tool to request user approval",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("workspace runtime context missing %q:\n%s", want, text)
@@ -291,7 +293,7 @@ func TestBuiltinTimeContextUsesInjectedClock(t *testing.T) {
 
 func TestBuiltinGuidanceFollowsOfferedTools(t *testing.T) {
 	root := t.TempDir()
-	parentTools := []string{"list_dir", "read_file", "write_file", "edit_file", "shell", "read_shell_log", "glob", "grep", "memory_write", "memory_search", "memory_read", "memory_list", "subagent", "async_run", "wait_task", "task_status", "task_list", "cancel_task"}
+	parentTools := []string{"list_dir", "read_file", "write_file", "edit_file", "shell", "read_shell_log", "glob", "grep", "memory_write", "memory_search", "memory_read", "memory_list", "subagent", "async_run", "wait_task", "task_status", "task_list", "cancel_task", "list_dir_elevated", "read_file_elevated", "write_file_elevated", "edit_file_elevated", "glob_elevated", "grep_elevated", "shell_elevated"}
 	childTools := []string{"list_dir", "read_file", "write_file", "edit_file"}
 	run := func(tools []string) Result {
 		env := workspaceEnv(root)
@@ -307,7 +309,7 @@ func TestBuiltinGuidanceFollowsOfferedTools(t *testing.T) {
 	}
 	parent := run(parentTools)
 	toolText := textOf(parent, KindToolGuidance)
-	for _, want := range []string{"description", "500 characters", "Purpose: <description>", "async_run", "wait_task", "read_shell_log", "subagent", "Workspace boundary", "approval", "Never reveal or exfiltrate secrets"} {
+	for _, want := range []string{"description", "500 characters", "Purpose: <description>", "async_run", "wait_task", "read_shell_log", "subagent", "Workspace boundary", "sandbox denied", "Elevated tools", "list_dir_elevated", "read_file_elevated", "write_file_elevated", "edit_file_elevated", "glob_elevated", "grep_elevated", "shell_elevated", "approval", "Never reveal or exfiltrate secrets"} {
 		if !strings.Contains(toolText, want) {
 			t.Errorf("parent tool guidance missing %q:\n%s", want, toolText)
 		}
@@ -332,6 +334,11 @@ func TestBuiltinGuidanceFollowsOfferedTools(t *testing.T) {
 			t.Errorf("child (file tools only) guidance mentions %q:\n%s", unwanted, childToolText)
 		}
 	}
+	for _, unwanted := range []string{"elevated", "Elevated", "shell_elevated", "glob_elevated"} {
+		if strings.Contains(childToolText, unwanted) {
+			t.Errorf("child (file tools only) guidance mentions unavailable elevated route %q:\n%s", unwanted, childToolText)
+		}
+	}
 	if len(blocksOfKind(child.Blocks, KindMemoryGuidance)) != 0 {
 		t.Fatal("child without memory tools received memory guidance")
 	}
@@ -341,7 +348,7 @@ func TestBuiltinGuidanceFollowsOfferedTools(t *testing.T) {
 		t.Fatal("no offered tools still produced guidance blocks")
 	}
 	unspecified := run(nil)
-	if !strings.Contains(textOf(unspecified, KindToolGuidance), "async_run") {
+	if !strings.Contains(textOf(unspecified, KindToolGuidance), "async_run") || !strings.Contains(textOf(unspecified, KindToolGuidance), "shell_elevated") {
 		t.Fatal("nil tools (unspecified) should include all guidance sections")
 	}
 	_ = textOf(unspecified, KindMemoryGuidance)

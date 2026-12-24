@@ -1,6 +1,6 @@
 # 工具：文件、搜索、shell 日志、记忆与子代理
 
-Workspace 沙盒有三种状态：`workspace`（显式有效 `--workspace DIR` 或用户同意建立，规范化为绝对且解析 symlink 的目录）、`pending`（未设置/无效且未持久同意，第一次文件/shell/搜索工具调用前先询问）、`none`（用户拒绝后进入 **no-sandbox 模式**：无边界、无路径审批）。父 Agent 的 registry 注册 **18 个工具**：13 个普通工具（下表，最后 5 个是任务控制工具）——
+Workspace 沙盒有三种状态：`workspace`（显式有效 `--workspace DIR` 或用户同意建立，规范化为绝对且解析 symlink 的目录）、`pending`（未设置/无效且未持久同意，第一次文件/shell/搜索工具调用前先询问）、`none`（用户拒绝后进入 **no-sandbox 模式**：无边界、无路径审批）。父 Agent 的 registry 注册 **25 个工具**：13 个普通沙盒工具 + 7 个 elevated 提权工具 + 5 个任务控制工具（下表）——
 
 | 工具 | 必需参数 | 可选参数 | 行为 |
 |---|---|---|---|
@@ -23,27 +23,44 @@ Workspace 沙盒有三种状态：`workspace`（显式有效 `--workspace DIR` �
 | `task_list` | `description` | `session_id`、`limit`（默认 20，最大 100） | 列出 Host 内存中保留的任务（最新在前） |
 | `cancel_task` | `description`、`task_id` | — | 取消 queued/running 任务；终态为 no-op |
 
-**子代理**的 registry 仍然只有四个文件工具（`list_dir`、`read_file`、`write_file`、`edit_file`，自动带有新的分片参数），不含 `shell`、`glob`/`grep`、`read_shell_log`、`memory_*` 与 `subagent`。父 Agent 的完整工具集在 `internal/host/api.go` 的 `buildAgent` 组装；搜索在 `internal/tools/search`，记忆在 `internal/tools/memory`，`read_shell_log` 在 `internal/tools/shell/logtool.go`。
+### elevated 提权路线（无沙箱、审批后功能相同）
+
+以下 7 个工具是普通工具的**显式提权对应物**：参数 schema（必填/可选字段、类型、`additionalProperties:false`、`description` 必填）与普通版一致，英文说明强调 approval/unsandboxed；成功后与普通版共用同一实现，结果格式、错误、原子写、分片读写、glob/grep 跳过与 limit、shell 的日志/预览/超时/进程树终止/ctx 取消和环境清理完全相同，只是**没有 Workspace 边界，也不跑 shell 静态扫描**。
+
+| elevated 工具 | 对应普通工具 | 行为 |
+|---|---|---|
+| `list_dir_elevated` | `list_dir` | 批准后无边界列任意目录 |
+| `read_file_elevated` | `read_file` | 批准后无边界读取任意文件（原文/分片参数与输出相同） |
+| `write_file_elevated` | `write_file` | 批准后无边界覆盖/append 任意文件（原子写、权限位、父目录创建相同） |
+| `edit_file_elevated` | `edit_file` | 批准后无边界精确替换任意文件 |
+| `glob_elevated` | `glob` | 批准后以任意外部起点做文件名搜索，输出相对 Workspace 的路径 |
+| `grep_elevated` | `grep` | 批准后以任意外部起点搜内容，跳过/限制规则相同 |
+| `shell_elevated` | `shell` | 批准后无边界、任意 cwd、任意命令运行，不跑外部扫描；输出/日志/超时/取消与 `shell` 相同，结果多一行 `elevated: true` |
+
+**子代理**的 registry 仍然只有四个普通文件工具（`list_dir`、`read_file`、`write_file`、`edit_file`，自动带有新的分片参数），**不提供任何 elevated 工具**，也不含 `shell`、`glob`/`grep`、`read_shell_log`、`memory_*` 与 `subagent`；因此子代理被 Workspace 沙盒限制（越界只会得到 sandbox denied，无法提权）。父 Agent 的完整工具集在 `internal/host/api.go` 的 `buildAgent` 组装；搜索在 `internal/tools/search`，记忆在 `internal/tools/memory`，`read_shell_log` 在 `internal/tools/shell/logtool.go`。
 
 所有工具的名字、英文描述与 JSON Schema 都由 `Definition()` 暴露给模型；所有 schema 都是 `additionalProperties:false`。参数 JSON 的字段名与上表一致（`old_text`、`new_text`、`replace_all`、`case_sensitive`、`timeout_seconds` 等为 snake_case）。
 
-工具使用规则（`description` 必填、workspace 边界/审批、`async_run`/`wait_task`、`read_shell_log`、`subagent` 等）现在由每次请求的上下文注入 `tool-guidance` 提供，并只描述本次真正提供的工具（子代理仅四个文件工具时不会看到 async_run/memory 提示）；记忆工具的使用提示在 `memory-guidance`。`defaultSystemPrompt` 只保留角色/工作方式，自定义 `system_prompt` 也原样使用。注入的契约、优先级与安全边界见 [context-injection.md](context-injection.md)。
+工具使用规则（`description` 必填、workspace 普通沙盒/直接拒绝 vs `*_elevated` 审批后无沙箱、`async_run`/`wait_task`、`read_shell_log`、`subagent` 等）现在由每次请求的上下文注入 `tool-guidance` 提供，并只描述本次真正提供的工具（子代理仅四个普通文件工具时不会看到 async_run/memory 或 elevated 提示，只看到普通工具的 sandbox denied 规则）；记忆工具的使用提示在 `memory-guidance`。`defaultSystemPrompt` 只保留角色/工作方式，自定义 `system_prompt` 也原样使用。注入的契约、优先级与安全边界见 [context-injection.md](context-injection.md)。
 
 ## 必填操作描述（`description`）
 
-每个工具调用都必须带非空的 `description` 字符串，用来说明**这次调用要做什么/为什么需要它**（用户规则 R-005）。所有 18 个工具的 schema 都把 `description` 列入 `required`，并在 `Execute` 的任何副作用之前用 `internal/tool.RequireDescription` 校验：`strings.TrimSpace` 后非空；不得含任何 Unicode 控制字符（换行、制表符、NUL 等）；按 rune 计最多 500 字符。失败返回英文错误（`description is required` / `description must be a single line without control characters` / `description must be at most 500 characters`）。
+每个工具调用都必须带非空的 `description` 字符串，用来说明**这次调用要做什么/为什么需要它**（用户规则 R-005）。所有 25 个工具（含 7 个 elevated）的 schema 都把 `description` 列入 `required`，并在 `Execute` 的任何副作用之前用 `internal/tool.RequireDescription` 校验：`strings.TrimSpace` 后非空；不得含任何 Unicode 控制字符（换行、制表符、NUL 等）；按 rune 计最多 500 字符。失败返回英文错误（`description is required` / `description must be a single line without control characters` / `description must be at most 500 characters`）。
 
 Agent 对带有效 `description` 的工具调用，在模型可见的工具结果前加一行 `Purpose: <description>`（成功和工具执行错误都带；description 无效/缺失时只有 error）。该行进入下一轮模型历史与 append-only 会话日志的 `tool/result.content`。UI 折叠摘要直接展示该描述。
 
-## Workspace 边界与审批
+## Workspace 边界与审批（阶段 15 两条路线）
 
-> **阶段 12B 更新**：`--workspace` 缺省/无效不再默认 cwd 或报 usage；Host 进入 `pending` 沙盒状态并在首次工作区工具调用前通过 approval 协议询问（`Tool:"workspace"`, `Action:"sandbox"`），批准则创建/规范化目录并启用 `workspace` 模式，拒绝进入 `none`（no-sandbox）模式。工具的动态 `workspace.Accessor` 读取该状态：`pending` 时 fail closed，`none` 时文件/shell/搜索工具不做边界检查也不调用 `approval.Ask`。详见 [workspace-approval.md](workspace-approval.md)。
+> **阶段 12B 基础**：`--workspace` 缺省/无效进入 `pending`；首次工作区工具调用通过 approval 协议询问是否建立沙盒（`Tool:"workspace"`, `Action:"sandbox"`）：批准→`workspace`（可创建候选目录），拒绝→`none`（no-sandbox）。`pending` 时工具自身 fail closed。**阶段 15 更新**：workspace 模式下普通工具越界不再审批放行，而是直接拒绝；需要访问外部时显式调用 `*_elevated` 工具，先审批再以无沙箱模式执行。详见 [workspace-approval.md](workspace-approval.md)。
 
-- 文件、搜索与 shell 工具都接受相对路径和绝对路径；用 `internal/workspace.Resolve` 解析（最长已存在前缀 `EvalSymlinks`，缺失尾部拼回）。**最终目标在 Workspace 内**（包括绝对路径、`../root/inside` 回绕、指向内部的 symlink）→ 直接执行、不询问。
-- **目标在 Workspace 外**（含 symlink 指向外面）→ `approval.Ask` 阻塞等用户决定：`Tool` 是工具名，`Action` 为 `list` / `read` / `write` / `edit` / `search` / `shell`，`Target` 为解析后的绝对路径（shell 是完整命令），`Description` 是模型的必填描述，`Reason` 说明越界，`Workspace` 是根。批准后**重新解析并比对目标**再执行（审批期间目标改变会拒绝）；拒绝/取消/无 approver 则不执行并返回明确错误。
-- `glob` / `grep` 的 `path` 起点在 Workspace 外时同样先审批（`Action:"search"`）；搜索遍历过程中**不跟随任何 symlink**（文件或目录），因此 include/path 都不能借 symlink 逃出 Workspace。已批准的外部起点本身会被遍历。
-- `write_file` / `edit_file` 不允许把 Workspace 根目录本身作为目标。写入使用同目录临时文件 + rename，并保留既有权限位；新文件 0644。
-- **这是路径级与审批层面的边界，不是操作系统级沙箱**：Host 以启动用户权限运行。`shell` 的外部路径检测是静态启发式，不能抵抗故意混淆的 shell 表达式或程序内部的访问（见 [workspace-approval.md](workspace-approval.md)）。
+- 文件、搜索与 shell 工具都接受相对路径和绝对路径；用 `internal/workspace.Resolve` 解析（最长已存在前缀 `EvalSymlinks`，缺失尾部拼回）。**普通工具的目标在 Workspace 内**（包括绝对路径、`../root/inside` 回绕、指向内部的 symlink）→ 直接执行、不询问。
+- **普通工具的目标在 Workspace 外**（含 symlink 指向外面、shell cwd 越界或静态扫描命中）→ **不调用 `approval.Ask`**，直接返回 Go error（Agent 标记 `is_error=true`），形如 `sandbox denied: ... outside workspace ...; use read_file_elevated ...`；不读/写外部文件、不启动 shell。错误包含对应 elevated 工具名，模型据此改走提权路线。
+- **elevated 工具**在 workspace 模式下每次调用先 `approval.Ask`：`Tool` 为 `read_file_elevated` / `write_file_elevated` / `edit_file_elevated` / `list_dir_elevated` / `glob_elevated` / `grep_elevated` / `shell_elevated`，`Action` 为 `elevated_read` / `elevated_write` / `elevated_edit` / `elevated_list` / `elevated_search` / `elevated_shell`，`Target` 为解析后的绝对路径（shell 是完整命令），`Description` 是必填描述，`Reason` 以 “Elevation requested … unsandboxed … outside the workspace” 说明请求提权，`Workspace` 是根。**即使目标在 Workspace 内，elevated 也会先问**（选择 elevated 本身就是提权请求）。批准后**重新解析并比对目标**（审批期间目标改变会拒绝）再执行共享的无边界实现；拒绝/取消/无 approver 则不执行并返回明确错误（`ErrDenied`/`ErrUnavailable`/ctx error）。`shell_elevated` 不跑外部扫描。
+- `glob` / `grep` 的普通版 `path` 起点在 Workspace 外时直接 sandbox denied；`glob_elevated`/`grep_elevated` 审批后可搜索外部起点（`Action:"elevated_search"`）。搜索遍历过程中**不跟随任何 symlink**（文件或目录），因此 include/path 都不能借 symlink 逃出普通搜索起点；elevated 批准后的外部起点本身会被遍历。
+- `write_file` / `edit_file`（及其 elevated 版）不允许把 Workspace 根目录本身作为目标。写入使用同目录临时文件 + rename，并保留既有权限位；新文件 0644；`write_file_elevated` 与普通版共享原子追加和 `writeMu` 串行化。
+- **`pending` 下的 elevated**：先走现有沙盒 consent（批准→进入 workspace，然后同一调用**仍需第二次** elevated 审批；拒绝→进入 none，同一调用直接无沙箱执行、无需第二次审批）；无 approver/ctx 取消在 consent 阶段即失败关闭。
+- **`none` 模式**：普通与 elevated 工具都无边界、无路径审批、无 shell 静态扫描；elevated 直接执行不调用 `approval.Ask`。
+- **这是路径级与审批层面的边界，不是操作系统级沙箱**：Host 以启动用户权限运行。普通 `shell` 的外部路径检测是静态启发式，不能抵抗故意混淆的 shell 表达式或程序内部的访问；被批准的 `shell_elevated` 有意绕过一切边界与扫描（见 [workspace-approval.md](workspace-approval.md)）。
 
 ## read_file：无分片与行分片
 
@@ -87,7 +104,7 @@ line4
   ```
   到达 `limit` 时只返回前 `limit` 条并写 `truncated=true` 与 `[truncated: showing first N of M match(es); ...]`；扫描到 `MaxScanFiles = 200000` 个文件仍未结束时写 `[truncated: stopped scanning after 200000 files]`。无匹配明确返回 `No files match pattern "..." under "...".`
 - 遍历跳过目录名 `.git`、`.hg`、`.svn`、`node_modules`（除非该目录就是显式 `path` 起点）；不跟随 symlink，跳过不可读条目并注明数量。
-- 外部 `path` 需审批（`Action:"search"`）。无 approver 返回 `approval.ErrUnavailable`。
+- 普通 `glob` 的外部 `path` **直接返回 sandbox denied**（不调用审批，错误提示用 `glob_elevated`）；`glob_elevated` 在 workspace 模式下先 `approval.Ask`（`Action:"elevated_search"`），批准后无边界搜索；无 approver 返回 `approval.ErrUnavailable`，拒绝返回 `ErrDenied`。
 
 ## grep：按内容搜索
 
@@ -98,17 +115,20 @@ line4
 - `include` 在打开任何文件前过滤候选相对路径，不会越出搜索起点（保证不越界读取）；以 `/` 开头的非法 include 会报错。无效正则返回 `invalid regular expression "..." : ...`。
 - **跳过**：`.git`/`.hg`/`.svn`/`node_modules` 目录、所有 symlink、前 8000 字节含 NUL 的二进制文件、大于 `2 MiB` 的文件、长度超过 `64 KiB` 的行（按处理后的行字节计）。这些都只在尾部 `[note: ...]` 中给出计数，不会报错中断。
 - 匹配行的摘要最多约 `400 字节`（长行围绕匹配位置开窗，前后用 `…` 标示）；完整行不一定全部返回。
-- `path` 越界同样先经 `approval.Ask`（`Action:"search"`）。`path` 为单个文件时只搜该文件。
+- 普通 `grep` 的 `path` 越界直接 sandbox denied（提示用 `grep_elevated`）；`grep_elevated` 在 workspace 模式下先审批（`Action:"elevated_search"`）再以无边界实现搜索。`path` 为单个文件时只搜该文件。
 - 目录遍历使用与 `glob` 同一个 walker：最多扫描 `MaxScanFiles` 个文件并在结果中标注截断/不可读条目。
 
-## shell：执行与自动保存日志
+## shell / shell_elevated：执行与自动保存日志
 
-参数（`additionalProperties:false`，英文参数说明）：`description`（必填）、`command`（必填、非空、无 NUL）、`cwd`（可选，Workspace 相对或内部绝对路径；必须是已存在目录）、`timeout_seconds`（可选整数 1..300，缺省 30）。
+参数（`additionalProperties:false`，英文参数说明；两者参数一致）：`description`（必填）、`command`（必填、非空、无 NUL）、`cwd`（可选，相对 Workspace 或绝对路径；必须是已存在目录）、`timeout_seconds`（可选整数 1..300，缺省 30）。
+
+- **普通 `shell`（workspace 模式）**：cwd 必须在 Workspace 内且静态扫描无 finding，否则 **直接 sandbox denied、不启动进程**，错误提示改用 `shell_elevated`。Workspace 内正常命令无审批。
+- **`shell_elevated`（提权无沙箱）**：workspace 模式下每次调用先 `approval.Ask`（`Tool:"shell_elevated"`, `Action:"elevated_shell"`, `Target`=完整命令，`Reason` 以 “Elevation requested … unsandboxed …” 说明）；批准后可以任意 cwd、任意命令、不跑外部扫描，但复用完全相同的捕获/预览/日志/超时/进程树终止/ctx 取消/`MOTE_*` 清理实现。结果在 `timed_out` 后多一行 `elevated: true`（普通 shell 输出不变）。`shell_logs` 表结构未变，`read_shell_log` 不单列 elevated 标记（结果中的 `elevated: true` 与 `shell_log_id` 可关联）。`none` 模式下 `shell_elevated` 直接执行、不审批；`pending` 下先同意沙盒（批准→workspace 后仍需 elevated 审批；拒绝→none 后直接执行）。
 
 - Windows：`cmd.exe /d /s /c "<command>"`；Unix：`/bin/sh -c <command>`；stdin 为 null。子进程环境经 `childenv.Sanitized` 删除**所有 `MOTE_*`**（含 `MOTE_HOST_TOKEN`），PATH 等保留。
 - 超时/ctx 取消杀整个进程树：Unix 进程组 SIGKILL，Windows Job Object（`KILL_ON_JOB_CLOSE` + `TerminateJobObject`）。
 - **捕获与预览是两层上限**：每流硬捕获上限 `DefaultMaxCaptureBytes = 4 MiB`（`Tool.maxOutputBytes` 测试可覆盖），**捕获到的全部字节**（含两个流分开）保存到 `shell_logs`；返回给模型的预览每流默认 `DefaultPreviewBytes = 64 KiB`。超过捕获上限时终止命令、置 `truncated=true` 并记录已捕获的 4 MiB（因此日志本身可能不完整，文档与 `read_shell_log` 都以 `truncated` 明确标注）。预览被截断不影响完整捕获落库。
-- **每次实际启动的 shell 执行都会自动保存日志**：成功、非零退出、超时、输出截断，以及调用方 `ctx` 取消（取消时仍先用脱离取消的 5 秒上下文保存已捕获的 stdout/stderr，然后把 `ctx.Err()` 返回给 Agent）。参数错误、审批拒绝/取消、进程无法启动不会产生日志。Host 通过 `shell.NewWithAccess(workspaceAccessor{a: a}, a.store)` 注入动态沙盒状态与 `*store.Store`；独立单测用的 `shell.New(root)` 不持久化（保持旧输出形状，无 `shell_log_id` 行）。
+- **每次实际启动的 shell 执行都会自动保存日志**：成功、非零退出、超时、输出截断，以及调用方 `ctx` 取消（取消时仍先用脱离取消的 5 秒上下文保存已捕获的 stdout/stderr，然后把 `ctx.Err()` 返回给 Agent）。参数错误、审批拒绝/取消、进程无法启动不会产生日志。Host 通过 `shell.NewWithAccess(workspaceAccessor{a: a}, a.store)` 注入动态沙盒状态与 `*store.Store`，并用 `shellTool.Elevated()` 注册共享同一 access/log sink 的 `shell_elevated`；独立单测用的 `shell.New(root)` 不持久化（保持旧输出形状，无 `shell_log_id` 行）。`shell_elevated` 的结果与普通 shell 相同，只在 `timed_out` 后多 `elevated: true`。
 - 正常结果文本（未超时/未截断捕获时）：
 
   ```text
@@ -123,11 +143,11 @@ line4
   (empty)
   ```
 
-  结果保留 `exit_code` / `duration_ms` / `timed_out` / `stdout:` / `stderr:` 字段。超时是正常结果（`timed_out: true`、`exit_code: -1`）；输出超过捕获上限是正常结果（`timed_out: false`、`exit_code: -1`、`note: ...`）；非零退出也是正常结果。只有启动失败、参数错误、审批拒绝/取消才返回 Go error。
+  结果保留 `exit_code` / `duration_ms` / `timed_out` / `stdout:` / `stderr:` 字段。超时是正常结果（`timed_out: true`、`exit_code: -1`）；输出超过捕获上限是正常结果（`timed_out: false`、`exit_code: -1`、`note: ...`）；非零退出也是正常结果。只有启动失败、参数错误、普通 shell 的 `sandbox denied`、elevated 审批拒绝/取消/不可用才返回 Go error。
 - 预览截断标记：`[stdout preview truncated: showing first 65536 of 123456 captured bytes; use read_shell_log(id=7, stream="stdout", offset=65536) to read more]`；捕获上限标记：`[stdout truncated at 4194304 bytes: per-stream capture limit reached]`。
 - 保存失败（磁盘/DB 错误）不会吞掉命令输出：结果改带 `shell_log_id: unavailable` 与 `shell_log_error: ...`，命令输出仍正常返回；此时不会有可查询的日志。
 - 日志的 `created_at` 是 UTC RFC3339Nano；`duration_ms` 是命令实际耗时。`task_id` 列可空保留；阶段 12B 的任务池是纯内存的，不写 `shell_logs.task_id`（后台 shell 仍通过返回的 `shell_log_id` + `read_shell_log` 查看输出）。
-- 静态外部路径扫描与审批行为见 [workspace-approval.md](workspace-approval.md)（该扫描是启发式，不是沙箱）。
+- 普通 `shell` 的静态外部路径扫描在 workspace 模式命中时直接 `sandbox denied`（不审批、不启动进程），错误提示改用 `shell_elevated`；`shell_elevated` 在 workspace 模式下每次审批后完全无沙箱、不运行扫描。`none` 模式下两者都直接执行。扫描是启发式，不是沙箱；详见 [workspace-approval.md](workspace-approval.md)。
 - SQLite 中可直接查完整日志：`SELECT id, command, cwd, exit_code, timed_out, truncated, length(stdout), length(stderr), CAST(stdout AS TEXT) FROM shell_logs ORDER BY id DESC;`；`stdout`/`stderr` 为 BLOB 原始字节；完整 schema 见 [database.md](database.md)。
 
 ### read_shell_log：按 id 分页读日志
@@ -145,11 +165,11 @@ line4
 
 ## 后台任务工具
 
-`async_run` / `wait_task` / `task_status` / `task_list` / `cancel_task` 的完整语义、schema、示例、并发/取消/审批约束与内存上限见 [tasks.md](tasks.md)。要点：所有非控制工具调用都经 Host TaskPool 提交为任务（普通调用隐式等待）；`async_run` 立刻返回 `task_id` 且后台任务在原 SendMessage 返回后继续运行；`wait_task` 返回目标的结果/错误（幂等），失败时是 `is_error` 工具错误；任务只在 Host 内存，重启/锁定即丢，关机取消全部；需要审批的后台任务须在原回合内用 `wait_task` 保持 gate 打开。
+`async_run` / `wait_task` / `task_status` / `task_list` / `cancel_task` 的完整语义、schema、示例、并发/取消/审批约束与内存上限见 [tasks.md](tasks.md)。要点：所有非控制工具调用都经 Host TaskPool 提交为任务（普通调用隐式等待）；`async_run` 立刻返回 `task_id` 且后台任务在原 SendMessage 返回后继续运行；`wait_task` 返回目标的结果/错误（幂等），失败时是 `is_error` 工具错误；任务只在 Host 内存，重启/锁定即丢，关机取消全部；需要审批的后台任务须在原回合内用 `wait_task` 保持 gate 打开。`async_run` 的 targets 来自完整父工具列表，**包含全部 `*_elevated` 工具**（例如 `async_run(tool:"shell_elevated", arguments:{...})` 会按 elevated 审批规则走同一 gate，没有额外白名单）。
 
 ## 失败语义
 
-- 文件不存在、是目录、参数缺少/类型错误、读文件超限、路径越界、`old_text` 匹配 0 次或多次（无 `replace_all`）、`description` 缺失/含控制字符/超长、无效正则/glob、`limit`/`offset` 越界、`shell log id` 不存在、`memory id` 不存在等都以 Go error 返回给 `Agent.executeTool`。
+- 文件不存在、是目录、参数缺少/类型错误、读文件超限、普通工具的路径越界（`sandbox denied: ... outside workspace ...`，含 symlink 逃逸/外部 cwd/静态扫描命中；错误给出对应 `*_elevated` 工具名）、elevated 审批拒绝/取消/不可用（`approval denied by user` / ctx error / `approval unavailable`）、`old_text` 匹配 0 次或多次（无 `replace_all`）、`description` 缺失/含控制字符/超长、无效正则/glob、`limit`/`offset` 越界、`shell log id` 不存在、`memory id` 不存在等都以 Go error 返回给 `Agent.executeTool`。
 - Agent 会把这类错误转成 `tool` 消息的 `error: ...`（有有效 description 时前面带 `Purpose: ...`）交给模型，让模型有机会修正（例如先 `read_file` 再重试 `edit_file`，或调整 `read_file` 的 offset）。
 - `read_file` 不自动转换行尾；在 Windows 上读到的 CRLF 文本需要按原文匹配。分片返回的原始行同样保留 CRLF。
 
@@ -168,6 +188,25 @@ Purpose: Update greeting.txt to say hello to the user
 Replaced 1 occurrence(s) in "greeting.txt".
 ```
 
+普通工具越界被拒绝后改走提权路线的模型调用示例：
+
+```json
+{"name":"read_file","arguments":"{\"description\":\"Read the external release notes\",\"path\":\"../release-notes.txt\"}"}
+```
+
+```text
+Purpose: Read the external release notes
+error: sandbox denied: path "../release-notes.txt" resolves to ".../release-notes.txt", outside workspace ".../workspace"; ordinary file tools cannot access it. Use read_file_elevated to request user approval to run this operation unsandboxed.
+```
+
+模型随后调用提权工具（同样必须带 `description`）：
+
+```json
+{"name":"read_file_elevated","arguments":"{\"description\":\"Read the external release notes with user-approved elevated access\",\"path\":\"../release-notes.txt\"}"}
+```
+
+workspace 模式下这会先经过现有审批 UI/CLI（`tool=read_file_elevated`, `action=elevated_read`, `target=<解析后的绝对路径>`, `reason=Elevation requested ... unsandboxed ...`）；批准后才读取文件，拒绝/无 approver 不执行。`none` 模式下 elevated 直接执行不弹审批。
+
 `internal/e2e` 的 `TestAgentEditsWorkspaceFileThroughCLI` 用真实二进制验证：CLI 配置 OpenAI 兼容端点 → 假 Provider 返回带 `description` 的 `edit_file` 工具调用 → Host 修改工作目录里的 `greeting.txt` → 第二轮 Provider 返回最终回答；会话日志保留 5 行事件（user / assistant / tool.call / tool.result / assistant），模型可见 `messages` 为 4 条，工具结果含 Purpose 行。`internal/host/tools_expansion_test.go` 用假 Provider 走真实 Host 回合，覆盖 `glob` → `grep` → `read_file` 分片 → `write_file` append → `shell` → `read_shell_log` → `memory_write`/`memory_search`/`memory_read`/`memory_list` 及跨 session 回忆。
 
-旧的「没有 shell 工具 / 没有审批面板」说明已过时：shell 工具与逐次审批（Host API、WebUI 审批卡片、CLI 审批输入）见 [workspace-approval.md](workspace-approval.md)。自动上下文压缩的阈值、持久边界与已知限制见 [context-compaction.md](context-compaction.md)；数据库 schema 见 [database.md](database.md)。
+旧的「没有 shell 工具 / 没有审批面板」说明已过时：普通工具的 Workspace 内直接执行、越界直接 `sandbox denied`，以及 `*_elevated` 工具的逐次提权审批（复用 Host API、WebUI 审批卡片、CLI 审批输入）见 [workspace-approval.md](workspace-approval.md)。自动上下文压缩的阈值、持久边界与已知限制见 [context-compaction.md](context-compaction.md)；数据库 schema 见 [database.md](database.md)。

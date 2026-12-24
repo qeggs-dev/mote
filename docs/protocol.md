@@ -92,22 +92,22 @@ X-Mote-Protocol: 0.2.0
 - 配置存入 SQLite 的 `settings`；设置密码并锁定/正常退出后数据库整体加密，未设置密码则保持明文。未配置时对话返回 400 `CONFIG_REQUIRED`。
 - 锁定状态：除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock`、`POST /api/v1/shutdown` 之外的受保护端点返回 423 `HOST_LOCKED`。
 
-### 审批（Workspace 外部访问）
+### 审批（提权工具 / Workspace 沙盒同意）
 
-Workspace 内的工具操作直接执行；Workspace 外的访问先由工具调用 `approval.Ask`（每回合一个 `approval.Gate`，绑在回合 context）。Host 把 pending 暴露给同一 session 的 `GET /api/v1/sessions/{id}/approval`；`POST /api/v1/sessions/{id}/approval` 提交决定。
+阶段 15 起，workspace 模式下普通文件/搜索/shell 工具在 Workspace 内直接执行；越界普通工具**不再**调用审批，而是直接返回 `sandbox denied: ... outside workspace ...` 工具错误（提示对应 `*_elevated` 工具）。显式 `*_elevated` 工具（`read_file_elevated` 等 7 个）在 workspace 模式下每次调用先 `approval.Ask`（每回合一个 `approval.Gate`，绑在回合 context）；`none` 模式下直接执行不审批；`pending` 下先出现沙盒同意，批准后 elevated 还需第二次提权审批。Host 把 pending 暴露给同一 session 的 `GET /api/v1/sessions/{id}/approval`；`POST /api/v1/sessions/{id}/approval` 提交决定。协议/wire 字段没有变化，复用既有审批 UI。
 
-请求对象（`wire.ApprovalRequest`）：
+请求对象（`wire.ApprovalRequest`，elevated 示例）：
 
 ```json
-{"id":"apr-3-9f1c2a4b5d6e","tool":"read_file","description":"Read the external release notes","action":"read","target":"D:\\outside\\notes.txt","reason":"path resolves outside the workspace","workspace":"D:\\work\\repo"}
+{"id":"apr-3-9f1c2a4b5d6e","tool":"read_file_elevated","description":"Read the external release notes with elevated access","action":"elevated_read","target":"D:\\outside\\notes.txt","reason":"Elevation requested: this operation will run WITHOUT the workspace sandbox (unsandboxed) and may access paths outside the workspace.","workspace":"D:\\work\\repo"}
 ```
 
 - `GET` 无活跃回合或无 pending → `200 {"pending":null}`（不是 404；仅会话不存在才是 404）。`reason` 可省略；`workspace` 始终是 Host 的规范 Workspace 路径（只读字段）。
 - `POST` 的 `approve` 必须显式给布尔值（Go 端用 `*bool`）；缺少 id 或 approve 返回 400 `BAD_REQUEST`。id 不匹配当前 pending → 409 且 pending **不被清除**；无 pending（从未有、已决定、回合结束/取消已清理）→ 409。成功只接受一次：第二次 POST 同一 id 也是 409。并发决定只有一个成功。
 - 决定会解除 `POST /api/v1/sessions/{id}/messages` 的阻塞：批准 → 工具继续执行并把结果写入日志；拒绝 → 工具返回 `approval denied by user: ... <description> ... <target>` 的 `is_error=true` 结果，模型可以继续或改方案。客户端取消 SendMessage HTTP 请求 → 回合 ctx 取消 → 清 pending 并取消 Ask（返回 ctx 错误，不是正常结果）；回合结束时 gate 关闭。
-- 子代理共享父回合 gate：子代理触发的 pending 只出现在**父会话**的 approval 端点。
+- 子代理共享父回合 gate 但只有四个普通文件工具：`pending` 时子的首次文件调用可在**父会话**触发沙盒同意；进入 workspace 后子的越界普通文件操作直接 sandbox denied，**不弹审批也不能 elevated**。
 - 错误码：沿用 `CONFLICT`（409，区分 no pending / stale id）。`GET/POST` 都走既有 Bearer + `X-Mote-Protocol` + 锁定 423 保护。
-- **Workspace 沙盒同意**（阶段 12B）复用同一个 pending 协议：`sandbox_mode=pending` 时第一次文件/shell/搜索工具调用前会出现 `tool:"workspace"`、`action:"sandbox"`、`target`/`workspace`=候选路径的请求；`description` 说明候选路径与拒绝后为 no-sandbox，`reason` 给出未设置/无效原因及触发工具。`approve:true` 建立目录并进入 workspace 模式；`approve:false` 进入 `none`（no-sandbox）模式并让当前工具调用继续。无 approver / gate 关闭 / ctx 取消保持 pending 并 fail closed。
+- **Workspace 沙盒同意**（阶段 12B）复用同一个 pending 协议：`sandbox_mode=pending` 时第一次文件/shell/搜索工具调用前会出现 `tool:"workspace"`、`action:"sandbox"`、`target`/`workspace`=候选路径的请求；`description` 说明候选路径与拒绝后为 no-sandbox，`reason` 给出未设置/无效原因及触发工具。`approve:true` 建立目录并进入 workspace 模式：触发者若是 `*_elevated`，同一调用还需第二次提权审批；若普通工具则按 workspace 规则继续（越界直接 denied）。`approve:false` 进入 `none`（no-sandbox）模式并让当前工具调用继续（普通与 elevated 都直接无边界执行，不再二次审批）。无 approver / gate 关闭 / ctx 取消保持 pending 并 fail closed。
 - **后台任务池**（阶段 12B）不新增 HTTP 端点：`async_run`/`wait_task`/`task_status`/`task_list`/`cancel_task` 是普通模型工具，走 `POST .../messages` 的同一条回合链路；任务只在 Host 内存，重启/锁定即丢；关机取消全部。详见 [tasks.md](tasks.md)。
 - 详细设计与客户端见 [workspace-approval.md](workspace-approval.md)。
 

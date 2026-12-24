@@ -31,7 +31,9 @@ const (
 // touch the filesystem and are not gated.
 func isWorkspaceScopedTool(name string) bool {
 	switch name {
-	case "list_dir", "read_file", "write_file", "edit_file", "glob", "grep", "shell":
+	case "list_dir", "read_file", "write_file", "edit_file", "glob", "grep", "shell",
+		"list_dir_elevated", "read_file_elevated", "write_file_elevated", "edit_file_elevated",
+		"glob_elevated", "grep_elevated", "shell_elevated":
 		return true
 	}
 	return false
@@ -239,7 +241,7 @@ func (a *api) applyWorkspaceOnStoreOpen(ctx context.Context) {
 // sandboxConsentRequest builds the user-facing approval request for the
 // one-time workspace sandbox consent.
 func sandboxConsentRequest(candidate, note, toolName, description string) approval.Request {
-	descriptionText := fmt.Sprintf("Create a workspace sandbox at %s? Approve: confine file and shell tools to this directory (outside access will need approval). Reject: run in NO-SANDBOX mode with unrestricted file and shell access and no path approval.", candidate)
+	descriptionText := fmt.Sprintf("Create a workspace sandbox at %s? Approve: confine ordinary file and shell tools to this directory (outside access is denied to them; the *_elevated tools ask for approval before running unsandboxed). Reject: run in NO-SANDBOX mode with unrestricted file and shell access and no path approval.", candidate)
 	reason := "No workspace path is configured for this Host."
 	if strings.TrimSpace(note) != "" {
 		reason = "The configured workspace path is not usable: " + note

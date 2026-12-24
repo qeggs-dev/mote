@@ -29,8 +29,8 @@
 - **普通调用**：任务的 ctx 派生自调用方 ctx。`SendMessage` 的 HTTP 请求 ctx 取消 → Agent 返回 ctx 错误并中止回合，该任务被判 `cancelled`。
 - **后台任务**：`async_run` 用 `context.WithoutCancel(callerCtx)` 派生任务 ctx（保留 context value，去掉取消与 deadline），所以原 `SendMessage` 返回后任务继续运行，之后的新 SendMessage（同 session 或其它 session）可以 `wait_task(task_id=...)`。Host 关机 / 锁定时池会取消所有 queued/running 任务。
 - **审批 gate**：后台任务保留创建时 turn 的 `approval` gate（Approver 随 ctx 传递）。
-  - 模型在**同一回合**调用 `async_run` 后接着 `wait_task`（回合仍在进行）→ 任务的越界审批显示在原会话，用户批准后任务继续，`wait_task` 拿到结果。
-  - 原回合**已经结束**（gate 在 `unregisterTurn` 时 `Close`）→ 任务里的 `approval.Ask` 立即得到 `approval gate is closed`，任务失败（`wait_task` 返回错误），**不会永久挂起也不会绕过审批**。需要审批的后台任务应在原回合内用 `wait_task` 保持等待。
+  - 模型在**同一回合**调用 `async_run` 后接着 `wait_task`（回合仍在进行）→ 后台目标若是 `*_elevated`（例如 `shell_elevated`）或处于 pending consent，其 `approval.Ask` 显示在原会话，用户批准后任务继续，`wait_task` 拿到结果。**普通工具（如 `shell`/`read_file`）越界不审批，任务直接失败为 `sandbox denied` 并提示对应 elevated 工具**；模型可在同回合改提交 `*_elevated`。`async_run` 的可用 targets 来自完整父工具列表，自动包含所有 elevated（无额外白名单）；子代理 targets 仍只有四个普通文件工具。
+  - 原回合**已经结束**（gate 在 `unregisterTurn` 时 `Close`）→ 任务里的 `approval.Ask`（elevated 或 pending consent）立即得到 `approval gate is closed`，任务失败（`wait_task` 返回错误），**不会永久挂起也不会绕过审批**。需要审批的后台任务应在原回合内用 `wait_task` 保持等待。
   - 没有 approver 的调用（例如测试直接调用工具）仍 fail closed（`*approval.UnavailableError`）。
   - 同一 gate 同时只允许一个 pending；并发审批 Ask 得到 `ErrBusy`。
 - **`cancel_task`**：queued 任务立即变成 `cancelled` 且永不执行；running 任务取消其 ctx（`shell` 的进程树机制会杀整个子进程树，超时/取消也会保存已有 stdout/stderr 日志），工具返回后状态变 `cancelled`；终态任务是 no-op，返回「already <status>; nothing to cancel」。`cancel_task` 返回后想观察最终结果用 `task_status` 或 `wait_task`。
@@ -46,7 +46,7 @@
 {"description":"Run the slow test suite in the background","tool":"shell","arguments":{"description":"Run go test in the background","command":"go test ./..."}}
 ```
 
-- `tool`：已注册的正常工具名（`shell`、`read_file`、`glob`、`grep`、`memory_*`、`subagent` 等）。未知工具 → 立即错误并列出可用工具；`async_run`/`wait_task`/`task_status`/`task_list`/`cancel_task` → 立即错误（task-control 工具不能作 target，防递归/自等）。
+- `tool`：已注册的正常工具名（`shell`、`shell_elevated`、`read_file`、`read_file_elevated`、`glob`、`glob_elevated`、`grep`、`memory_*`、`subagent` 等；完整父工具列表自动包含 7 个 elevated）。未知工具 → 立即错误并列出可用工具；`async_run`/`wait_task`/`task_status`/`task_list`/`cancel_task` → 立即错误（task-control 工具不能作 target，防递归/自等）。
 - `arguments`：**目标工具自己的完整参数对象**，必须包含目标自己的必填 `description`（提交前用 `tool.RequireDescription` 校验；缺了直接报错，不产生任务）。
 - 成功立即返回（不等待）：
 
@@ -85,9 +85,9 @@
 ## 与 Agent / Host 的接线
 
 - `agent.Options.TaskPool *tasks.Pool` 非空时，`Agent.executeTool` 把每个**非控制**工具调用提交到池并 `Wait`：成功返回内容（仍加该调用自己的 `Purpose:` 前缀），工具错误仍是 `error: ...` 的 is_error 结果，ctx 取消仍向上返回。五个控制工具直接通过 `Tools` 执行。
-- `host.buildAgent(ctx, sessionID)` 每次 Send 构建：`async_run` 的目标 registry 是「13 个正常工具」的 `sandboxGatedRegistry`（不含任务工具）；完整 registry = 那 13 个 + 5 个任务工具并再包一层 consent gate；`agent.Options.TaskPool = a.pool`。
+- `host.buildAgent(ctx, sessionID)` 每次 Send 构建：`async_run` 的目标 registry 是「20 个正常工具」（13 个普通 + 7 个 elevated）的 `sandboxGatedRegistry`（不含任务工具；`async_run` 自动允许 elevated）；完整 registry = 那 20 个 + 5 个任务工具并再包一层 consent gate；`agent.Options.TaskPool = a.pool`。
 - 子代理仍只有 4 个文件工具（不含任务控制工具），但子 Agent 也拿到同一个 `TaskPool`，它的文件调用同样记为 foreground 任务（通过嵌套规则不额外占槽）。
-- gate consent 由 `sandboxGatedRegistry.Execute` 在 `ensureWorkspaceConsent` 里完成（见 [workspace-approval.md](workspace-approval.md)），因此 foreground、async、子代理三条路径都在执行前处理 pending 沙盒。
+- gate consent 由 `sandboxGatedRegistry.Execute` 在 `ensureWorkspaceConsent` 里对普通与 elevated 共 14 个工作区工具完成（见 [workspace-approval.md](workspace-approval.md)），因此 foreground、async、子代理三条路径都在执行前处理 pending 沙盒；elevated 的提权审批在进入工具实现后经同一个 ctx 里的回合 gate 发出。
 
 ## 示例：跨回合等待后台上限
 

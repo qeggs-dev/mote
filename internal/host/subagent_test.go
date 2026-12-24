@@ -120,8 +120,8 @@ func TestHostSubagentRunsFreshChildSessionWithFileToolsOnly(t *testing.T) {
 			if len(base) != 2 || base[0]["role"] != "system" || base[0]["content"] != parentSystem || base[1]["role"] != "user" || base[1]["content"] != parentPrompt {
 				t.Errorf("parent first request = %+v", msgs)
 			}
-			if len(names) != 18 || !requestToolNamesContain(names, "list_dir", "read_file", "write_file", "edit_file", "shell", "subagent", "read_shell_log", "glob", "grep", "memory_write", "memory_search", "memory_read", "memory_list", "async_run", "wait_task", "task_status", "task_list", "cancel_task") {
-				t.Errorf("parent tools = %v, want all 18 host tools", names)
+			if len(names) != 25 || !requestToolNamesContain(names, "list_dir", "read_file", "write_file", "edit_file", "shell", "subagent", "read_shell_log", "glob", "grep", "memory_write", "memory_search", "memory_read", "memory_list", "async_run", "wait_task", "task_status", "task_list", "cancel_task", "list_dir_elevated", "read_file_elevated", "write_file_elevated", "edit_file_elevated", "glob_elevated", "grep_elevated", "shell_elevated") {
+				t.Errorf("parent tools = %v, want all 25 host tools", names)
 			}
 			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_parent_delegate", "subagent", string(parentToolArgs), 10, 5))
 		case 2: // child, fresh context
@@ -129,7 +129,7 @@ func TestHostSubagentRunsFreshChildSessionWithFileToolsOnly(t *testing.T) {
 			if len(base) != 2 || base[0]["role"] != "system" || base[0]["content"] != childSystem || base[1]["role"] != "user" || base[1]["content"] != childPrompt {
 				t.Errorf("child first request = %+v", msgs)
 			}
-			if len(names) != 4 || !requestToolNamesContain(names, "list_dir", "read_file", "write_file", "edit_file") || requestToolNamesContain(names, "subagent") {
+			if len(names) != 4 || !requestToolNamesContain(names, "list_dir", "read_file", "write_file", "edit_file") || requestToolNamesContain(names, "subagent") || requestToolNamesContain(names, "read_file_elevated") {
 				t.Errorf("child tools = %v, want exactly four file tools and no subagent", names)
 			}
 			for _, forbidden := range []string{parentPrompt, "call_parent_delegate", "PARENT_ONLY_GOAL"} {
@@ -158,7 +158,7 @@ func TestHostSubagentRunsFreshChildSessionWithFileToolsOnly(t *testing.T) {
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse(childReport, 2000, 20))
 		case 4: // parent, after subagent tool result
 			base := withoutContextInjection(msgs)
-			if len(base) != 4 || len(names) != 18 || !requestToolNamesContain(names, "subagent") {
+			if len(base) != 4 || len(names) != 25 || !requestToolNamesContain(names, "subagent") {
 				t.Errorf("parent second request = %d msgs, tools=%v", len(base), names)
 			}
 			if len(base) == 4 {
@@ -423,7 +423,7 @@ func TestHostSubagentFailureBecomesToolErrorAndParentRecovers(t *testing.T) {
 
 func TestHostSubagentInheritsCompactionBudget(t *testing.T) {
 	t.Setenv(envContextLimitTokens, "30000")
-	t.Setenv(envCompactAfterTokens, "10000")
+	t.Setenv(envCompactAfterTokens, "16000")
 	a, st := newTestAPI(t)
 	workdir := t.TempDir()
 	a.workdir = workdir
@@ -453,7 +453,7 @@ func TestHostSubagentInheritsCompactionBudget(t *testing.T) {
 			if len(names) != 4 || requestToolNamesContain(names, "subagent") {
 				t.Errorf("child first request tools = %v, want file tools only", names)
 			}
-			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_child_compact_read", "read_file", `{"description":"Read child-note.txt before compaction","path":"child-note.txt"}`, 12000, 10))
+			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_child_compact_read", "read_file", `{"description":"Read child-note.txt before compaction","path":"child-note.txt"}`, 18000, 10))
 		case 3:
 			if len(names) != 0 {
 				t.Errorf("child summary request tools = %v, want none", names)
@@ -480,7 +480,7 @@ func TestHostSubagentInheritsCompactionBudget(t *testing.T) {
 			}
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("CHILD_FINAL", 50, 10))
 		case 6:
-			if len(names) != 18 || !requestToolNamesContain(names, "subagent") {
+			if len(names) != 25 || !requestToolNamesContain(names, "subagent") {
 				t.Errorf("parent second request tools = %v, want subagent again", names)
 			}
 			msgs := openAIRequestMessages(decoded)
@@ -554,7 +554,7 @@ func TestHostSubagentInheritsCompactionBudget(t *testing.T) {
 	if err := sessionlog.DecodeData(childLog[4], &boundary); err != nil {
 		t.Fatal(err)
 	}
-	if !boundary.Compaction || boundary.TriggerTokens != 10000 || boundary.Text != "CHILD_BRIEF: note read; report pending" || boundary.Ack != "Got It" || boundary.ContinueMessage != sessionlog.CompactionContinueMessage {
+	if !boundary.Compaction || boundary.TriggerTokens != 16000 || boundary.Text != "CHILD_BRIEF: note read; report pending" || boundary.Ack != "Got It" || boundary.ContinueMessage != sessionlog.CompactionContinueMessage {
 		t.Fatalf("child compaction boundary = %+v", boundary)
 	}
 	childMessages, err := st.ListModelMessages(context.Background(), childID)
