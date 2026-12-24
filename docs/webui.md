@@ -12,7 +12,7 @@ mote web: http://127.0.0.1:<port>/?key=<browser-key>
 
 ## 界面
 
-- 顶部：Host 状态条（版本、协议、schema、PID、启动时间）、「导出会话日志」按钮（有当前会话时可用）与「设置」入口（原配置弹窗扩展）。
+- 顶部：Host 状态条（版本、协议、schema、PID、启动时间）与「导出会话日志」按钮（有当前会话时可用）。「设置」入口位于**左下角会话侧边栏底部**（`.sidebar-foot` 内、配置摘要下方），不再占用顶栏。
 - 左侧：会话列表、新建会话、模型配置摘要。
 - 主区：按 `seq` 渲染完整 `session_log` 的 `entries`（不是只用模型可见的 `messages`）：`user/message` 为用户气泡；`assistant/message` 显示正文，并在 `reasoning` 非空时先显示一个默认折叠的「思维链 · 单行预览」块：summary 展示推理原文的**单行预览**（所有换行/连续空白折叠为空格，所以换行后直接接着显示下一行开头），超宽时用省略号截断且不换行；点击展开后显示原始多行全文（保留换行）。`tool/call` 用 `call_id` 找对应的 `tool/result`，把调用名、参数、结果全文放进**同一个**默认折叠的 `<details class="tool-group">` 卡片组；summary 形如「工具调用 · 编辑文件 · 更新 greeting.txt 的问候语」（工具名按界面语言本地化；操作描述取 `tool/call.data.arguments` JSON 的必填 `description` 字段，旧日志没有时回退「工具调用 · 工具名 · 参数摘要」），展开后包含「操作描述 / 调用参数 / 结果」三段、seq/time/call id 与错误/未完成/无对应调用的状态标注。没有对应结果的 call 和没有对应 call 的 result 都不会被丢弃。未知类型的未来日志行仍以折叠的原始 JSON 显示，便于审计。
 - 输入区：多行 textarea，`Enter` 发送、`Shift+Enter` 换行；`Esc` 关闭配置面板，或在输入框聚焦时清空草稿；输入框随内容自动长高（上限 200px 后内部滚动）。 回合进行中（发送按钮显示「插话」）输入框与按钮保持可用：按 Enter 不再开第二个回合，而是 `POST /api/ui/sessions/{id}/steer`；成功后清空输入、在消息末尾乐观显示带「插话」标签的用户气泡，等待原回合的最终响应返回后再按完整 `entries` 重绘。若回合刚好结束（409 `CONFLICT`）则显示提示并保留输入。
@@ -47,7 +47,7 @@ WebUI 的亮色主题以**亮白画布**为底（`#ffffff`），侧栏与低层 
 
 ## 设置、主题与 Host 锁定
 
-顶栏「设置」打开扩展后的设置弹窗（原 `#config-panel` 模态，内部滚动分组）：
+左下角侧边栏底部的「设置」按钮打开扩展后的设置弹窗（原 `#config-panel` 模态，内部滚动分组）：
 
 - **模型**：协议 `<select id="config-protocol">`（`openai` 兼容 Chat Completions / `anthropic` Messages / `gemini` generateContent）、Base URL、Model、API Key（始终空白，留空保持旧 key，不回显）、思考强度 `<select id="config-reasoning">`（默认 / low / medium / high）、初始系统提示词 `<textarea id="config-system-prompt">`（空=内置默认；非空覆盖角色描述但 Host 仍追加每次工具调用必须带 `description` 的规则）。保存走 `PUT /api/ui/config`；GET 回填新字段；`password_set` 决定安全区状态。
 - **外观**：`<select id="config-theme">` 跟随系统 / 浅色 / 深色，保存在 `localStorage["mote.theme"]`，即时在 `<html data-theme="…">` 生效并在下次打开恢复；`system` 使用 `prefers-color-scheme`。CSS 对 `data-theme` 强制亮/暗 token，保留与 DSH 相同的配色、细描边与系统字体。
