@@ -1,5 +1,7 @@
 # LLM Provider 与推理回传
 
+> 流式（streaming）接口、三个协议的 SSE 解析与容错见 [streaming.md](streaming.md)。`llm.Provider.Chat` 非流式接口保持不变；实现 `llm.StreamingProvider.ChatStream` 的 Provider 支持增量 reasoning/text/tool-call 事件并返回与非流式同构的 `Response`。Agent 在模型 `streaming=true`（默认）时优先使用该接口，Chat-only Provider 自动回退；`send_reasoning` 仍独立控制是否把历史 reasoning 回传到后续请求。
+
 mote 的 Provider 抽象在 `internal/llm`，具体协议实现在 `internal/llm/openai`、`internal/llm/anthropic` 与 `internal/llm/gemini`。Provider 都接收同一份 `llm.Request`/`llm.Message`，Host 通过 `buildLLMProvider` 按配置协议选择。
 
 ## 默认：不重放 reasoning

@@ -3,6 +3,7 @@ package clientcli
 import (
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/qeggs-dev/mote/internal/failure"
@@ -15,6 +16,7 @@ const helpText = `Commands:
   /config                       show LLM configuration (API key stays redacted)
   /config set URL MODEL [KEY]   configure an OpenAI-compatible endpoint
   /config set model VALUE       change only one field (base_url|model|api_key)
+  /config set streaming BOOL    enable/disable streaming output (true|false)
   /sessions                     list sessions
   /new [title]                  create and select a session
   /use SESSION-ID               select an existing session
@@ -135,6 +137,12 @@ func (r *repl) config(rest string) error {
 		case "api_key":
 			change.APIKey = args[1]
 			secret = args[1]
+		case "streaming":
+			flag, parseErr := strconv.ParseBool(strings.ToLower(args[1]))
+			if parseErr != nil {
+				return failure.New(failure.Usage, "streaming must be true or false")
+			}
+			change.Streaming = &flag
 		}
 	} else if len(args) == 2 || len(args) == 3 {
 		change.BaseURL, change.Model = args[0], args[1]
@@ -162,13 +170,14 @@ func (r *repl) config(rest string) error {
 	if err != nil {
 		return redactSecret(err, secret)
 	}
+	r.streaming = cfg.Streaming
 	printConfig(r.out, cfg)
 	return nil
 }
 
 func isConfigField(s string) bool {
 	switch strings.ToLower(s) {
-	case "base_url", "model", "api_key":
+	case "base_url", "model", "api_key", "streaming":
 		return true
 	}
 	return false
@@ -188,7 +197,7 @@ func redactSecret(err error, secret string) error {
 }
 
 func printConfig(w io.Writer, cfg wire.ConfigResponse) {
-	fmt.Fprintf(w, "base_url: %s\nmodel: %s\napi_key_set: %t\n", cfg.BaseURL, cfg.Model, cfg.APIKeySet)
+	fmt.Fprintf(w, "base_url: %s\nmodel: %s\napi_key_set: %t\nstreaming: %t\n", cfg.BaseURL, cfg.Model, cfg.APIKeySet, cfg.Streaming)
 }
 
 func (r *repl) sessions() error {
@@ -280,6 +289,26 @@ func (r *repl) sendTurn(text string) (wire.SendMessageResponse, error) {
 		fmt.Fprintf(r.out, "(new session %s)\n", id)
 	}
 	return r.api.SendMessage(r.ctx, r.current, text)
+}
+
+// sendTurnStreaming posts one Agent turn through the streaming endpoint and
+// forwards each non-terminal SSE event to onEvent. With streaming disabled it
+// uses the original non-streaming SendMessage path.
+func (r *repl) sendTurnStreaming(text string, onEvent func(wire.StreamEvent)) (wire.SendMessageResponse, error) {
+	if id, err := r.makeSessionIfNeeded(text); err != nil {
+		return wire.SendMessageResponse{}, err
+	} else if id != "" {
+		fmt.Fprintf(r.out, "(new session %s)\n", id)
+	}
+	if !r.streaming {
+		return r.api.SendMessage(r.ctx, r.current, text)
+	}
+	return r.api.SendMessageStream(r.ctx, r.current, text, func(ev wire.StreamEvent) error {
+		if onEvent != nil {
+			onEvent(ev)
+		}
+		return nil
+	})
 }
 
 func (r *repl) chat(text string) (bool, error) {

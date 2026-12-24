@@ -80,9 +80,25 @@ func (r *repl) chatWithApproval(ctx context.Context, text string, lines <-chan s
 	sessionID := r.current
 	sendCtx, cancelSend := context.WithCancel(ctx)
 	defer cancelSend()
+	streaming := r.streaming
+	events := make(chan wire.StreamEvent, 64)
+	printer := &lineStreamPrinter{out: out}
 	done := make(chan lineChatResult, 1)
 	go func() {
-		res, err := r.api.SendMessage(sendCtx, sessionID, text)
+		var res wire.SendMessageResponse
+		var err error
+		if streaming {
+			res, err = r.api.SendMessageStream(sendCtx, sessionID, text, func(ev wire.StreamEvent) error {
+				select {
+				case events <- ev:
+					return nil
+				case <-sendCtx.Done():
+					return sendCtx.Err()
+				}
+			})
+		} else {
+			res, err = r.api.SendMessage(sendCtx, sessionID, text)
+		}
 		done <- lineChatResult{res: res, err: err}
 	}()
 
@@ -97,15 +113,37 @@ func (r *repl) chatWithApproval(ctx context.Context, text string, lines <-chan s
 		if pending != nil {
 			input = lines
 		}
+		var eventCh <-chan wire.StreamEvent
+		if streaming {
+			eventCh = events
+		}
 		select {
 		case <-ctx.Done():
 			cancelSend()
 			return false, nil
+		case ev := <-eventCh:
+			printer.handle(ev)
 		case res := <-done:
+			if streaming {
+				for {
+					select {
+					case ev := <-events:
+						printer.handle(ev)
+						continue
+					default:
+					}
+					break
+				}
+				printer.finish()
+			}
 			if res.err != nil {
 				return false, res.err
 			}
-			r.renderTurn(res.res)
+			if streaming {
+				r.renderTurnStreamed(res.res, printer.wroteText)
+			} else {
+				r.renderTurn(res.res)
+			}
 			return false, nil
 		case line, ok := <-input:
 			if !ok {

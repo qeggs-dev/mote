@@ -65,11 +65,12 @@ func (o Options) forcedClassic() (bool, error) {
 }
 
 type repl struct {
-	ctx     context.Context
-	api     *apiclient.Client
-	out     io.Writer
-	errOut  io.Writer
-	current string
+	ctx       context.Context
+	api       *apiclient.Client
+	out       io.Writer
+	errOut    io.Writer
+	current   string
+	streaming bool
 }
 
 // Run connects to a Host, prints its status and reads commands or chat input
@@ -151,7 +152,13 @@ func Run(ctx context.Context, opts Options) error {
 		}
 	}
 
-	r := &repl{ctx: ctx, api: api, out: opts.Out, errOut: opts.Err}
+	// Streaming defaults to on; when /api/v1/config advertises streaming=false
+	// (the per-model opt-out), or an older Host omits the field, the client
+	// keeps the original synchronous SendMessage path.
+	r := &repl{ctx: ctx, api: api, out: opts.Out, errOut: opts.Err, streaming: true}
+	if cfgErr == nil {
+		r.streaming = cfg.Streaming
+	}
 	if useVim {
 		handled, vimErr := runVimSession(ctx, r, opts, startup.String())
 		if handled {

@@ -310,6 +310,7 @@ function makeService(opts) {
       }
       if (b.keep_recent_messages !== undefined && b.keep_recent_messages !== null) { ctx.keep_recent_messages = b.keep_recent_messages; }
       if (b.send_reasoning !== undefined && b.send_reasoning !== null) { ctx.send_reasoning = !!b.send_reasoning; }
+      if (b.streaming !== undefined && b.streaming !== null) { svc.config.streaming = !!b.streaming; }
       if (ctx.compact_after_tokens > ctx.context_limit_tokens) {
         return { status: 400, body: { error: { code: 'BAD_REQUEST', message: 'compact_after_tokens exceeds context_limit_tokens' } } };
       }
@@ -447,6 +448,14 @@ function createEnv(svc, options) {
     if (!route) { return Promise.reject(new Error('unexpected fetch ' + key)); }
     return Promise.resolve(route(call)).then(function (res) {
       if (!res || typeof res.status !== 'number') { throw new Error('bad mocked response for ' + key); }
+      if (res.streamController) {
+        const sc = res.streamController;
+        return {
+          ok: res.status >= 200 && res.status < 300, status: res.status,
+          body: { getReader: function () { return sc.reader(); } },
+          text: function () { return Promise.resolve(''); }
+        };
+      }
       const text = res.body === undefined ? '' : JSON.stringify(res.body);
       return { ok: res.status >= 200 && res.status < 300, status: res.status, text: function () { return Promise.resolve(text); } };
     });
@@ -470,6 +479,7 @@ function createEnv(svc, options) {
     Intl: Intl,
     Date: Date,
     Promise: Promise,
+    TextDecoder: TextDecoder,
     setTimeout: setTimeout,
     clearTimeout: clearTimeout
   };
@@ -1333,6 +1343,294 @@ async function testApprovalStaleConflictAndRetryableError() {
   console.log('testApprovalStaleConflictAndRetryableError ok');
 }
 
+function makeStreamController() {
+  const queue = [];
+  let waiter = null;
+  let closed = false;
+  const sc = {
+    cancelled: 0,
+    push: function (chunk) {
+      if (closed) { return; }
+      if (waiter) { const w = waiter; waiter = null; w({ value: chunk, done: false }); }
+      else { queue.push(chunk); }
+    },
+    close: function () {
+      if (closed) { return; }
+      closed = true;
+      if (waiter) { const w = waiter; waiter = null; w({ value: undefined, done: true }); }
+    },
+    reader: function () {
+      return {
+        read: function () {
+          if (queue.length) { return Promise.resolve({ value: queue.shift(), done: false }); }
+          if (closed) { return Promise.resolve({ value: undefined, done: true }); }
+          return new Promise(function (resolve) { waiter = resolve; });
+        },
+        cancel: function () { sc.cancelled++; queue.length = 0; closed = true; return Promise.resolve(); }
+      };
+    }
+  };
+  return sc;
+}
+
+function sseFrame(ev) {
+  return 'event: ' + ev.type + '\ndata: ' + JSON.stringify(ev) + '\n\n';
+}
+
+function findClass(node, cls) {
+  if (!node) { return null; }
+  if (node.classList && node.classList.contains(cls)) { return node; }
+  const kids = node.children || [];
+  for (let i = 0; i < kids.length; i++) {
+    const found = findClass(kids[i], cls);
+    if (found) { return found; }
+  }
+  return null;
+}
+
+function liveNode(env) {
+  const kids = env.els.messages.children;
+  for (let i = 0; i < kids.length; i++) {
+    if (kids[i].getAttribute && kids[i].getAttribute('data-streaming') === 'true') { return kids[i]; }
+  }
+  return null;
+}
+
+function findSSECall(env) {
+  return env.calls.find(function (c) { return c.path.indexOf('/messages/stream') !== -1; }) || null;
+}
+
+async function testStreamingIncrementalToolAndDoneConvergence() {
+  const sc = makeStreamController();
+  const finalEntries = [
+    { seq: 1, type: 'user/message', time: '2026-01-02T03:04:05Z', data: { text: 'Hello' } },
+    { seq: 2, type: 'assistant/message', time: '2026-01-02T03:04:06Z', data: { content: 'Hi there' } },
+    { seq: 3, type: 'user/message', time: '2026-01-02T03:04:07Z', data: { text: 'hello' } },
+    { seq: 4, type: 'assistant/message', time: '2026-01-02T03:04:08Z', data: { content: 'Hello world' } }
+  ];
+  const svc = makeService({
+    config: { streaming: true },
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages/stream': function () { return { status: 200, streamController: sc }; }
+    }
+  });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  assert.equal(env.mote.state.config.streaming, true);
+  els.input.value = 'hello';
+  fire(els.composer, 'submit');
+  await waitRounds(6);
+  assert.equal(env.mote.state.sending, true);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/messages'), 0);
+  const call = findSSECall(env);
+  assert.ok(call, 'streaming endpoint was not called');
+  assert.equal(call.headers['X-Mote-Web'], '1');
+  assert.equal(call.headers['Accept'], 'text/event-stream');
+  assert.equal(call.body.text, 'hello');
+  let live = liveNode(env);
+  assert.ok(live, 'live assistant bubble missing after send');
+  assert.ok(findClass(live, 'live-content'));
+
+  sc.push(sseFrame({ type: 'step_started', step: 1 }));
+  await waitRounds(2);
+  live = liveNode(env);
+  assert.equal(findClass(live, 'stream-status').textContent, env.mote.t('stream.step', { step: '1' }));
+
+  sc.push(sseFrame({ type: 'reasoning_delta', step: 1, delta: 'think ' }));
+  await waitRounds(2);
+  live = liveNode(env);
+  assert.equal(findClass(live, 'reasoning-text').textContent, 'think ');
+  assert.equal(findClass(live, 'live-reasoning').hidden, false);
+
+  const text1 = sseFrame({ type: 'text_delta', step: 1, delta: 'Hel' });
+  sc.push(text1.slice(0, 9));
+  await waitRounds(2);
+  sc.push(text1.slice(9) + sseFrame({ type: 'text_delta', step: 1, delta: 'lo' }));
+  await waitRounds(2);
+  live = liveNode(env);
+  assert.equal(findClass(live, 'live-content').textContent, 'Hello');
+  assert.equal(findClass(live, 'reasoning-text').textContent, 'think ');
+
+  sc.push(sseFrame({ type: 'tool_call_started', step: 1, index: 0, call_id: 'c1', name: 'read_file' }));
+  await waitRounds(2);
+  live = liveNode(env);
+  let rows = findClass(live, 'live-tools').children;
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].getAttribute('data-tool-state'), 'running');
+  assert.ok(rows[0].textContent.indexOf('read_file') !== -1);
+  assert.ok(rows[0].textContent.indexOf(env.mote.t('stream.tool_running')) !== -1);
+
+  sc.push(sseFrame({ type: 'tool_call_completed', step: 1, index: 0, call_id: 'c1', name: 'read_file', arguments: '{"path":"a.txt"}' }));
+  sc.push(sseFrame({ type: 'tool_result', step: 1, index: 0, call_id: 'c1', name: 'read_file', content: 'contents', is_error: false }));
+  await waitRounds(3);
+  live = liveNode(env);
+  rows = findClass(live, 'live-tools').children;
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].getAttribute('data-tool-state'), 'done');
+  assert.ok(rows[0].textContent.indexOf('a.txt') !== -1);
+  assert.ok(rows[0].textContent.indexOf(env.mote.t('stream.tool_done')) !== -1);
+
+  const done = {
+    type: 'done',
+    response: { content: 'Hello world', steps: 1, tool_calls: 1, usage: {}, messages: [], entries: copy(finalEntries) }
+  };
+  sc.push(sseFrame(done));
+  await waitRounds(16);
+  assert.equal(env.mote.state.sending, false);
+  assert.equal(env.mote.state.live, null);
+  assert.equal(liveNode(env), null, 'live bubble must disappear after done');
+  assert.equal(env.mote.state.entries.length, 4);
+  const rendered = els.messages.textContent;
+  assert.equal(rendered.split('Hello world').length - 1, 1, 'done content must not be duplicated');
+  assert.equal(els.sendingIndicator.hidden, true);
+  console.log('testStreamingIncrementalToolAndDoneConvergence ok');
+}
+
+async function testStreamingErrorAndDisconnectCleanup() {
+  const sc = makeStreamController();
+  const svc = makeService({
+    config: { streaming: true },
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages/stream': function () { return { status: 200, streamController: sc }; }
+    }
+  });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  els.input.value = 'will fail';
+  fire(els.composer, 'submit');
+  await waitRounds(6);
+  sc.push(sseFrame({ type: 'text_delta', step: 1, delta: 'partial' }));
+  await waitRounds(2);
+  assert.equal(findClass(liveNode(env), 'live-content').textContent, 'partial');
+  sc.push(sseFrame({ type: 'error', error: { code: 'INTERNAL', message: 'provider exploded' } }));
+  await waitRounds(12);
+  assert.equal(env.mote.state.sending, false);
+  assert.equal(env.mote.state.live, null);
+  assert.equal(liveNode(env), null, 'live bubble must be cleared on error');
+  assert.equal(env.mote.state.entries.length, 2, 'failed turn leaves previous entries intact');
+  assert.equal(els.chatError.hidden, false);
+  assert.ok(els.chatError.textContent.indexOf('provider exploded') !== -1);
+  assert.equal(els.input.value, 'will fail', 'failed input restored for retry');
+
+  const sc2 = makeStreamController();
+  const svc2 = makeService({
+    config: { streaming: true },
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages/stream': function () { return { status: 200, streamController: sc2 }; }
+    }
+  });
+  const env2 = createEnv(svc2);
+  await waitRounds();
+  env2.els.input.value = 'cut off';
+  fire(env2.els.composer, 'submit');
+  await waitRounds(6);
+  sc2.push(sseFrame({ type: 'text_delta', step: 1, delta: 'half' }));
+  await waitRounds(2);
+  sc2.close();
+  await waitRounds(12);
+  assert.equal(env2.mote.state.sending, false);
+  assert.equal(env2.mote.state.live, null);
+  assert.equal(liveNode(env2), null);
+  assert.equal(env2.els.chatError.hidden, false);
+  assert.ok(env2.els.chatError.textContent.indexOf(env2.mote.t('stream.disconnected')) !== -1);
+  console.log('testStreamingErrorAndDisconnectCleanup ok');
+}
+
+async function testStreamingConfigToggleUsesNonStreamPath() {
+  const svc = makeService({ config: { streaming: true } });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  fire(els.configOpen, 'click');
+  await waitRounds();
+  assert.equal(els.configStreaming.checked, true, 'streaming checkbox must default to checked when config.streaming is true');
+
+  els.configStreaming.checked = false;
+  fire(els.configForm, 'submit');
+  await waitRounds();
+  const put = lastCall(env, 'PUT', '/api/ui/config');
+  assert.ok(put);
+  assert.equal(put.body.streaming, false);
+  assert.equal(env.mote.state.config.streaming, false);
+  assert.equal(els.configStreaming.checked, false);
+
+  fire(els.configClose, 'click');
+  els.input.value = 'off path';
+  fire(els.composer, 'submit');
+  await waitRounds(14);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/messages'), 1);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/messages/stream'), 0);
+  assert.equal(env.mote.state.sending, false);
+  assert.equal(env.mote.state.live, null);
+
+  env.mote.state.config.streaming = true;
+  els.input.value = 'on path';
+  fire(els.composer, 'submit');
+  await waitRounds(14);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/messages'), 1);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/messages/stream'), 1);
+  console.log('testStreamingConfigToggleUsesNonStreamPath ok');
+}
+
+async function testStreamingWithApprovalCoexist() {
+  const sc = makeStreamController();
+  let pendingNow = null;
+  const finalEntries = [
+    { seq: 1, type: 'user/message', time: '2026-01-02T03:04:05Z', data: { text: 'Hello' } },
+    { seq: 2, type: 'assistant/message', time: '2026-01-02T03:04:06Z', data: { content: 'Hi there' } },
+    { seq: 3, type: 'user/message', time: '2026-01-02T03:04:07Z', data: { text: 'needs approval' } },
+    { seq: 4, type: 'assistant/message', time: '2026-01-02T03:04:08Z', data: { content: 'approved result' } }
+  ];
+  const svc = makeService({
+    config: { streaming: true },
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages/stream': function () { return { status: 200, streamController: sc }; },
+      'GET /api/ui/sessions/sess-1/approval': function () { return { status: 200, body: { pending: pendingNow ? copy(pendingNow) : null } }; },
+      'POST /api/ui/sessions/sess-1/approval': function () { pendingNow = null; return { status: 200, body: { ok: true, id: 'apr-stream-1', approve: true } }; }
+    }
+  });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  els.input.value = 'needs approval';
+  fire(els.composer, 'submit');
+  await waitRounds(6);
+  sc.push(sseFrame({ type: 'step_started', step: 1 }));
+  sc.push(sseFrame({ type: 'text_delta', step: 1, delta: 'before approval ' }));
+  await waitRounds(3);
+  assert.equal(findClass(liveNode(env), 'live-content').textContent, 'before approval ');
+
+  pendingNow = { id: 'apr-stream-1', tool: 'shell', description: 'Run outside command', action: 'shell', target: 'ls /tmp', reason: 'outside', workspace: '/w' };
+  await env.mote.pollApproval(env.mote.state.approvalPollSeq);
+  await waitRounds(4);
+  assert.equal(env.mote.state.sending, true);
+  assert.equal(env.mote.state.approval.id, 'apr-stream-1');
+  assert.equal(els.approvalCard.hidden, false);
+  assert.equal(els.composer.hidden, true);
+  assert.ok(liveNode(env), 'live bubble remains while approval card is pending');
+  assert.equal(findClass(liveNode(env), 'live-content').textContent, 'before approval ');
+
+  els.approvalApprove.click();
+  await waitRounds(6);
+  assert.equal(env.mote.state.approval, null);
+  assert.equal(els.approvalCard.hidden, true);
+  assert.equal(env.mote.state.sending, true);
+
+  sc.push(sseFrame({ type: 'text_delta', step: 1, delta: 'after approval' }));
+  await waitRounds(2);
+  assert.equal(findClass(liveNode(env), 'live-content').textContent, 'before approval after approval');
+
+  sc.push(sseFrame({ type: 'done', response: { content: 'approved result', steps: 1, tool_calls: 0, usage: {}, messages: [], entries: copy(finalEntries) } }));
+  await waitRounds(16);
+  assert.equal(env.mote.state.sending, false);
+  assert.equal(env.mote.state.live, null);
+  assert.equal(liveNode(env), null);
+  assert.ok(els.messages.textContent.indexOf('approved result') !== -1);
+  console.log('testStreamingWithApprovalCoexist ok');
+}
+
 (async function () {
   try {
     await testStartupSettingsAndTheme();
@@ -1343,7 +1641,11 @@ async function testApprovalStaleConflictAndRetryableError() {
     await testContextSettingsAndReasoning();
     await testApprovalCardApproveReject();
     await testApprovalStaleConflictAndRetryableError();
-    console.log(JSON.stringify({ ok: true, scenarios: 8 }));
+    await testStreamingIncrementalToolAndDoneConvergence();
+    await testStreamingErrorAndDisconnectCleanup();
+    await testStreamingConfigToggleUsesNonStreamPath();
+    await testStreamingWithApprovalCoexist();
+    console.log(JSON.stringify({ ok: true, scenarios: 12 }));
     process.exit(0);
   } catch (err) {
     console.error(err && err.stack ? err.stack : err);

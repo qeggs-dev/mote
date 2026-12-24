@@ -66,10 +66,11 @@ type fakeModelContext struct {
 	CompactAfterTokens int
 	KeepRecentMessages int
 	SendReasoning      bool
+	Streaming          bool
 }
 
 func defaultFakeModelContext() fakeModelContext {
-	return fakeModelContext{ContextLimitTokens: 128000, CompactAfterTokens: 96000, KeepRecentMessages: 100}
+	return fakeModelContext{ContextLimitTokens: 128000, CompactAfterTokens: 96000, KeepRecentMessages: 100, Streaming: true}
 }
 
 func (f *fakeHost) effectiveContextLocked(model string) fakeModelContext {
@@ -255,7 +256,7 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			BaseURL: f.baseURL, Model: f.model, APIKeySet: f.apiKey != "",
 			Protocol: f.protocol, ReasoningEffort: f.reasoningEffort, SystemPrompt: f.systemPrompt,
 			ContextLimitTokens: ctx.ContextLimitTokens, CompactAfterTokens: ctx.CompactAfterTokens,
-			KeepRecentMessages: ctx.KeepRecentMessages, SendReasoning: ctx.SendReasoning,
+			KeepRecentMessages: ctx.KeepRecentMessages, SendReasoning: ctx.SendReasoning, Streaming: ctx.Streaming,
 			PasswordSet: f.password != "",
 		}
 		f.mu.Unlock()
@@ -331,6 +332,9 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if in.SendReasoning != nil {
 			ctx.SendReasoning = *in.SendReasoning
 		}
+		if in.Streaming != nil {
+			ctx.Streaming = *in.Streaming
+		}
 		if ctx.CompactAfterTokens > ctx.ContextLimitTokens {
 			f.mu.Unlock()
 			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "compact_after_tokens exceeds context_limit_tokens"))
@@ -341,7 +345,7 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			BaseURL: f.baseURL, Model: f.model, APIKeySet: f.apiKey != "",
 			Protocol: f.protocol, ReasoningEffort: f.reasoningEffort, SystemPrompt: f.systemPrompt,
 			ContextLimitTokens: ctx.ContextLimitTokens, CompactAfterTokens: ctx.CompactAfterTokens,
-			KeepRecentMessages: ctx.KeepRecentMessages, SendReasoning: ctx.SendReasoning,
+			KeepRecentMessages: ctx.KeepRecentMessages, SendReasoning: ctx.SendReasoning, Streaming: ctx.Streaming,
 			PasswordSet: f.password != "",
 		}
 		f.mu.Unlock()
@@ -520,6 +524,67 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		if sid, ok := testSessionMessagesStreamID(path); ok {
+			if r.Method != http.MethodPost {
+				writeTestError(w, http.StatusMethodNotAllowed, failure.New(failure.MethodNotAllowed, "method not allowed"))
+				return
+			}
+			var in wire.SendMessageRequest
+			if err := json.Unmarshal(bodyBytes, &in); err != nil {
+				writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid JSON request body"))
+				return
+			}
+			text := strings.TrimSpace(in.Text)
+			if text == "" {
+				writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "text is required"))
+				return
+			}
+			f.mu.Lock()
+			sess, found := f.findSessionLocked(sid)
+			if !found {
+				f.mu.Unlock()
+				writeTestError(w, http.StatusNotFound, failure.New(failure.NotFound, "session not found: %s", sid))
+				return
+			}
+			reply := "回声：" + text
+			next := int64(len(f.entries[sid]) + 1)
+			f.entries[sid] = append(f.entries[sid],
+				testLogEntry(next, sessionlog.TypeUser, sessionlog.UserMessageData{Text: text}),
+				testLogEntry(next+1, sessionlog.TypeAssistant, sessionlog.AssistantMessageData{Content: reply}),
+			)
+			sess.UpdatedAt = "2026-01-05T06:07:10Z"
+			for i := range f.sessions {
+				if f.sessions[i].ID == sid {
+					f.sessions[i] = sess
+				}
+			}
+			entries := append([]sessionlog.Entry{}, f.entries[sid]...)
+			msgs, err := sessionlog.ModelMessages(entries)
+			if err != nil {
+				f.mu.Unlock()
+				writeTestError(w, http.StatusInternalServerError, failure.New(failure.Internal, "project messages: %v", err))
+				return
+			}
+			resp := wire.SendMessageResponse{Content: reply, Steps: 1, Messages: msgs, Entries: entries}
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			send := func(ev wire.StreamEvent) {
+				data, _ := json.Marshal(ev)
+				_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, data)
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+			_, _ = io.WriteString(w, ": stream-open\n\n")
+			send(wire.StreamEvent{Type: wire.StreamEventStepStarted, Step: 1})
+			send(wire.StreamEvent{Type: wire.StreamEventTextDelta, Step: 1, Delta: reply})
+			send(wire.StreamEvent{Type: wire.StreamEventStepCompleted, Step: 1})
+			send(wire.StreamEvent{Type: wire.StreamEventDone, Response: &resp})
+			return
+		}
 		id, ok := testSessionMessagesID(path)
 		if !ok {
 			writeTestError(w, http.StatusNotFound, failure.New(failure.NotFound, "no such endpoint: %s", path))
@@ -599,6 +664,15 @@ func testSessionMessagesID(path string) (string, bool) {
 }
 
 // testSessionActionPath mirrors one-phase-8 Host session subresource route.
+func testSessionMessagesStreamID(path string) (string, bool) {
+	rest, ok := strings.CutPrefix(path, "/api/v1/sessions/")
+	if !ok {
+		return "", false
+	}
+	id, tail, ok := strings.Cut(rest, "/")
+	return id, ok && id != "" && tail == "messages/stream"
+}
+
 func testSessionActionPath(path, action string) (string, bool) {
 	rest, ok := strings.CutPrefix(path, "/api/v1/sessions/")
 	if !ok {

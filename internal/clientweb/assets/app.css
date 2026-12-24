@@ -448,3 +448,16 @@ html[data-theme="dark"] .approval-message { color: #ff9c8f; }
 .sandbox-banner.sandbox-pending { background: var(--surface-subtle); }
 .sandbox-banner.sandbox-none { background: var(--err-soft); color: var(--err); font-weight: 600; border-bottom: 2px solid var(--err); }
 .sandbox-banner strong { font-weight: 700; }
+/* Streaming assistant bubble: updated in place while SSE events arrive. */
+.stream-status { margin: 0.25rem 0; font-size: 0.85em; opacity: 0.75; }
+.msg.streaming .live-content { white-space: pre-wrap; }
+.live-tools { display: flex; flex-direction: column; gap: 0.25rem; margin-top: 0.4rem; }
+.live-tool { font-size: 0.85em; padding: 0.2rem 0.45rem; border-inline-start: 2px solid currentColor; opacity: 0.85; white-space: pre-wrap; overflow-wrap: anywhere; }
+.live-tool.running { color: #9a6700; }
+.live-tool.done { color: #1a7f37; }
+.live-tool.error { color: #cf222e; }
+@media (prefers-color-scheme: dark) {
+  .live-tool.running { color: #d29922; }
+  .live-tool.done { color: #3fb950; }
+  .live-tool.error { color: #f85149; }
+}

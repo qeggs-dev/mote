@@ -14,13 +14,15 @@ mote 的 Agent 在每次主 Provider 调用前检查上下文预算。达到阈�
 | `compact_after_tokens` | `CompactAfterTokens` | `96000`（未指定时为上限的 75%） | 非负整数且 `<= context_limit_tokens`；显式 `0`（或 WebUI 留空提交的 `0`）表示按上限的 75% 自动取值，并覆盖 env 回退。 |
 | `keep_recent_messages` | `KeepRecentMessages` | `100` | 整数 `0..1000`；压缩后保留的最近模型可见消息条数（安全边界可能多保留若干条，见下）。 |
 | `send_reasoning` | `SendReasoning` | `false` | bool；是否把此前 assistant 的 reasoning 回传给后续模型请求，见 [llm.md](llm.md)。 |
+| `streaming` | `Streaming` | `true` | bool；模型流式输出总开关。摘要/ack 内部调用在 true 时也走 `ChatStream` 但静默（不向用户发内部 delta），false 时走原 `Chat`；见 [streaming.md](streaming.md)。 |
 
 解析优先级（逐字段）：**per-model 显式值 > 环境变量回退 > built-in 默认**。
 
+- `streaming` 没有 env 回退；默认 true。
 - 环境变量回退只对未显式配置的 limit/threshold 生效：`MOTE_CONTEXT_LIMIT_TOKENS`（正整数，≤4,000,000）和 `MOTE_COMPACT_AFTER_TOKENS`（正整数，≤ limit）。仅给 env 上限时阈值是它的 75%；仅给 env 阈值且高于默认上限时，上限兼容地抬到该阈值。`keep_recent_messages` 与 `send_reasoning` 没有 env 回退。
 - 例如模型没有显式 limit/threshold 且 env 设置 `MOTE_CONTEXT_LIMIT_TOKENS=30000`、`MOTE_COMPACT_AFTER_TOKENS=20000`，生效值为 `30000 / 20000 / 100 / false`；该模型显式 `compact_after_tokens=0` 时，阈值变为 `limit * 75%`，不再用 env 阈值。
 - `PUT /api/v1/config` 对提供字段做完整校验，并在任何 setting 写入前验证合并后的有效组合（`compact_after_tokens <= limit`）；非法字段或冲突返回 400 `BAD_REQUEST` 且不改任何设置。环境变量自身非法时，配置读取/修改/对话请求返回 400 `CONFIG_REQUIRED`。
-- env 回退仍由 Starter 原样白名单透传给 Host（`MOTE_CONTEXT_LIMIT_TOKENS`、`MOTE_COMPACT_AFTER_TOKENS`）。子代理共享父当次 `buildAgent` 得到的同一组预算（limit / threshold / keep_recent / send_reasoning）。
+- env 回退仍由 Starter 原样白名单透传给 Host（`MOTE_CONTEXT_LIMIT_TOKENS`、`MOTE_COMPACT_AFTER_TOKENS`）。子代理共享父当次 `buildAgent` 得到的同一组预算（limit / threshold / keep_recent / send_reasoning / streaming）。
 
 ## 触发时机、估算与上限
 
@@ -33,7 +35,7 @@ mote 的 Agent 在每次主 Provider 调用前检查上下文预算。达到阈�
 
 ## 压缩流程（摘要 User + Got It 握手）
 
-一次触发包含两类真实模型调用，均由当前配置的同一 Provider 完成（不递归进入 Agent 主循环）：
+一次触发包含两类真实模型调用，均由当前配置的同一 Provider 完成（不递归进入 Agent 主循环）。模型 `streaming=true` 时这两个内部调用也使用 `ChatStream`，但 Agent 传入静默回调，不会把摘要/ack 的 thinking 或 text 作为主响应 delta 发给用户；`Result.Usage`、日志边界字段和非流式完全一致。
 
 1. **切分旧历史与保留尾段**：`splitMessagesForCompaction(history, keep_recent_messages)` 选择最近尾段；细节见下节。
 2. **摘要调用**：`Tools` 为空，消息为固定的英文摘要 system 提示 + 仅由**将被替换的旧消息**展成的纯文本 transcript。提示要求保留用户目标、约束/偏好/决策、关键发现、文件/路径/符号/命令/工具结果与错误、已完成事项和未完成事项/下一步；不臆造、不调用工具、只返回 brief。transcript 不含保留尾段，也不含 reasoning 文本（`[assistant tool call]` 和 `[tool result]` 会保留）。`MaxOutputTokens = min(2048, ContextLimitTokens/8)`（至少 1）。预算 ≥ 512 且摘要请求加输出超限时，transcript 保留开头约 1/3 和结尾约 2/3，中段替换为 `... [middle of transcript omitted to stay within the context budget] ...`，尽量让摘要调用自身落在预算内。

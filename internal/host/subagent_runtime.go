@@ -36,6 +36,7 @@ func (a *api) buildSubagentTool(provider llm.Provider, fileTools tool.Registry, 
 			KeepRecentMessages: &keepRecent,
 			SendReasoning:      budget.SendReasoning,
 			ContextInjector:    injector,
+			Streaming:          budget.Streaming,
 		})
 		if err != nil {
 			return subagent.Result{SessionID: childSess.ID}, fmt.Errorf("construct subagent: %w", err)

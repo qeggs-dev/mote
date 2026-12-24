@@ -115,6 +115,11 @@ type vimUI struct {
 	approvalNote     string
 	approvalBusy     bool
 	approvalResolved map[string]bool
+
+	// live is the transient streaming block rendered after the committed
+	// transcript while a turn is running. It is cleared on finish/interrupt so
+	// the final markdown/tool rendering is never duplicated.
+	live liveState
 }
 
 func newVimUI(width, height int, log *logView) *vimUI {
@@ -229,6 +234,7 @@ func (u *vimUI) interrupt() {
 	if u.cancelActive != nil {
 		u.cancelActive()
 	}
+	u.live = liveState{}
 	u.busy = false
 	u.cancelActive = nil
 	u.activeSeq = 0
@@ -641,6 +647,7 @@ func (u *vimUI) finishChat(res chatResult) bool {
 	u.cancelActive = nil
 	u.activeSeq = 0
 	u.spin = 0
+	u.live = liveState{}
 	u.clearApprovalState()
 	if res.output != "" {
 		u.log.appendOutput(res.output)

@@ -77,12 +77,19 @@ type wireToolFunction struct {
 }
 
 type chatRequest struct {
-	Model           string        `json:"model"`
-	Messages        []wireMessage `json:"messages"`
-	Tools           []wireTool    `json:"tools,omitempty"`
-	Stream          bool          `json:"stream"`
-	MaxTokens       int           `json:"max_tokens,omitempty"`
-	ReasoningEffort string        `json:"reasoning_effort,omitempty"`
+	Model           string         `json:"model"`
+	Messages        []wireMessage  `json:"messages"`
+	Tools           []wireTool     `json:"tools,omitempty"`
+	Stream          bool           `json:"stream"`
+	StreamOptions   *streamOptions `json:"stream_options,omitempty"`
+	MaxTokens       int            `json:"max_tokens,omitempty"`
+	ReasoningEffort string         `json:"reasoning_effort,omitempty"`
+}
+
+// streamOptions asks OpenAI-compatible servers to include the final usage
+// chunk. Servers that reject the field are retried once without it.
+type streamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
 }
 
 type promptTokensDetails struct {
@@ -149,56 +156,7 @@ func (p *Provider) Chat(ctx context.Context, req llm.Request) (llm.Response, err
 		return llm.Response{}, fmt.Errorf("openai: model is required")
 	}
 
-	payload := chatRequest{
-		Model:           model,
-		Messages:        make([]wireMessage, 0, len(req.Messages)),
-		Stream:          false,
-		MaxTokens:       req.MaxOutputTokens,
-		ReasoningEffort: strings.TrimSpace(p.cfg.ReasoningEffort),
-	}
-	for _, m := range req.Messages {
-		wm := wireMessage{
-			Role:       string(m.Role),
-			Content:    m.Content,
-			ToolCallID: m.ToolCallID,
-			Name:       m.Name,
-		}
-		if req.SendReasoning && m.Role == llm.RoleAssistant && m.Reasoning != "" {
-			wm.ReasoningContent = m.Reasoning
-		}
-		if len(m.ToolCalls) > 0 {
-			wm.ToolCalls = make([]wireToolCall, 0, len(m.ToolCalls))
-			for _, tc := range m.ToolCalls {
-				wm.ToolCalls = append(wm.ToolCalls, wireToolCall{
-					ID:   tc.ID,
-					Type: "function",
-					Function: wireFunctionCall{
-						Name:      tc.Name,
-						Arguments: tc.Arguments,
-					},
-				})
-			}
-		}
-		payload.Messages = append(payload.Messages, wm)
-	}
-	if len(req.Tools) > 0 {
-		payload.Tools = make([]wireTool, 0, len(req.Tools))
-		for _, tool := range req.Tools {
-			params := tool.Parameters
-			if len(bytes.TrimSpace(params)) == 0 || string(bytes.TrimSpace(params)) == "null" {
-				params = json.RawMessage(minimalSchema)
-			}
-			payload.Tools = append(payload.Tools, wireTool{
-				Type: "function",
-				Function: wireToolFunction{
-					Name:        tool.Name,
-					Description: tool.Description,
-					Parameters:  params,
-				},
-			})
-		}
-	}
-
+	payload := p.buildChatRequest(model, req, false)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return llm.Response{}, fmt.Errorf("openai: encode request: %w", err)
@@ -292,4 +250,61 @@ func (p *Provider) statusError(resp *http.Response) error {
 		}
 	}
 	return fmt.Errorf("openai: HTTP %d: %s", resp.StatusCode, msg)
+}
+
+// buildChatRequest converts a provider-neutral request into the OpenAI chat
+// completions wire shape. The streaming path uses the same conversion with
+// stream=true so non-streaming behavior is unchanged.
+func (p *Provider) buildChatRequest(model string, req llm.Request, stream bool) chatRequest {
+	payload := chatRequest{
+		Model:           model,
+		Messages:        make([]wireMessage, 0, len(req.Messages)),
+		Stream:          stream,
+		MaxTokens:       req.MaxOutputTokens,
+		ReasoningEffort: strings.TrimSpace(p.cfg.ReasoningEffort),
+	}
+	for _, m := range req.Messages {
+		wm := wireMessage{
+			Role:       string(m.Role),
+			Content:    m.Content,
+			ToolCallID: m.ToolCallID,
+			Name:       m.Name,
+		}
+		if req.SendReasoning && m.Role == llm.RoleAssistant && m.Reasoning != "" {
+			wm.ReasoningContent = m.Reasoning
+		}
+		if len(m.ToolCalls) > 0 {
+			wm.ToolCalls = make([]wireToolCall, 0, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				wm.ToolCalls = append(wm.ToolCalls, wireToolCall{
+					ID:   tc.ID,
+					Type: "function",
+					Function: wireFunctionCall{
+						Name:      tc.Name,
+						Arguments: tc.Arguments,
+					},
+				})
+			}
+		}
+		payload.Messages = append(payload.Messages, wm)
+	}
+	if len(req.Tools) > 0 {
+		payload.Tools = make([]wireTool, 0, len(req.Tools))
+		for _, tool := range req.Tools {
+			params := tool.Parameters
+			if len(bytes.TrimSpace(params)) == 0 || string(bytes.TrimSpace(params)) == "null" {
+				params = json.RawMessage(minimalSchema)
+			}
+			payload.Tools = append(payload.Tools, wireTool{
+				Type: "function",
+				Function: wireToolFunction{
+					Name:        tool.Name,
+					Description: tool.Description,
+					Parameters:  params,
+				},
+			})
+		}
+	}
+
+	return payload
 }

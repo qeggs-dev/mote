@@ -335,6 +335,15 @@ Ctrl+C/D/? 等全局键与 INSERT 相同。
 - 非 TTY 模式与自动化/测试（stdio 管道）完全兼容，不会输出任何 ANSI 控制序列。
 - ANSI 模式（--cli-mode=ansi / 旧别名）在任何 TTY 状态下都保证此逐行行为。
 
+## 流式输出（默认开启）
+
+CLI 启动时从 `GET /api/v1/config` 读取 `streaming`（默认 true）存入 `repl.streaming`；`/config set streaming true|false` 修改当前模型设置，`/config` 显示 `streaming: true|false`。`streaming=false`（或旧 Host 缺字段）时完全使用原同步 `POST .../messages` 路径。
+
+- **TUI（默认 TTY 界面）**：发送时调用 `apiclient.SendMessageStream`（SSE `POST .../messages/stream`），事件通过 `streamResult` channel 回到主事件循环，`vimUI.applyStreamEvent` 更新 `u.live`，`renderFrame` 在已提交 transcript 之后追加 live 区块：状态行（`✻ 流式输出 · 第 N 步` / 压缩）、`✻ 思考中…` 与最近最多 30 行 dim 思考文本、可见文本增量、`→ tool · 运行中/完成/出错`。该区块不写入 `u.log`；`finishChat` 清空 live 后仍用原有 `applyTurn` 渲染最终 assistant Markdown 和默认折叠的工具条目，`done` 后不会重复文本。`interrupt()`（Esc/Ctrl+C）清空 live 并取消 ctx，迟到事件按 sequence 丢弃。审批按键与 120ms approval 轮询不变，审批卡片期间 live 保留。
+- **ANSI 模式 / 非 TTY 行模式**：`chatWithApproval` 使用流式端点，`lineStreamPrinter` 将 text delta 原样（去掉控制字符含 ESC，保留换行/制表）写到输出；reasoning delta 以一行 `[thinking] ` 前缀开始、随后纯文本增量；**不发出任何 ANSI Escape**。结束后 `renderTurnStreamed` 打印工具调用/结果与统计行并跳过已流式显示的 assistant 正文；若流没有任何 text delta（Provider 仅支持 Chat 的服务端会自动回退 done），则按旧 `renderTurn` 完整打印 `done` 的内容。SSE error/断流先输出已到达文本再向 stderr 报错。
+- `streaming=false` 时 `sendTurnStreaming`/`chatWithApproval` 调用 `api.SendMessage`，TUI `startChat` 调 `sendTurn`，无 SSE、无 live 区块。
+- 事件与端点定义见 [streaming.md](streaming.md)。
+
 ## 已知边界与测试
 
 - 历史与撤销只在本次 Client 进程内有效，不跨进程持久化。清空草稿缓冲只保留最近

@@ -136,6 +136,12 @@ func generateContentEndpoint(baseURL, model string) string {
 	return normalizeBaseURL(baseURL) + "/models/" + url.PathEscape(model) + ":generateContent"
 }
 
+// streamGenerateContentEndpoint builds the SSE streaming endpoint. The API key
+// never appears in the URL; callers send it in the x-goog-api-key header.
+func streamGenerateContentEndpoint(baseURL, model string) string {
+	return normalizeBaseURL(baseURL) + "/models/" + url.PathEscape(model) + ":streamGenerateContent?alt=sse"
+}
+
 // statusError formats a non-2xx response without ever exposing the API key.
 func (p *Provider) statusError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))

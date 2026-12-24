@@ -177,10 +177,10 @@ func TestBrowserAPIFlow(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &rawCfg); err != nil {
 		t.Fatal(err)
 	}
-	if len(rawCfg) != 11 {
-		t.Errorf("GET config fields = %v, want exactly the 11 redacted config fields", rawCfg)
+	if len(rawCfg) != 12 {
+		t.Errorf("GET config fields = %v, want exactly the 12 redacted config fields", rawCfg)
 	}
-	for _, k := range []string{"base_url", "model", "api_key_set", "protocol", "reasoning_effort", "system_prompt", "context_limit_tokens", "compact_after_tokens", "keep_recent_messages", "send_reasoning", "password_set"} {
+	for _, k := range []string{"base_url", "model", "api_key_set", "protocol", "reasoning_effort", "system_prompt", "context_limit_tokens", "compact_after_tokens", "keep_recent_messages", "send_reasoning", "streaming", "password_set"} {
 		if _, ok := rawCfg[k]; !ok {
 			t.Errorf("GET config missing %q", k)
 		}

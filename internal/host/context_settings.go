@@ -21,6 +21,7 @@ type modelContextProfile struct {
 	CompactAfterTokens *int  `json:"compact_after_tokens,omitempty"`
 	KeepRecentMessages *int  `json:"keep_recent_messages,omitempty"`
 	SendReasoning      *bool `json:"send_reasoning,omitempty"`
+	Streaming          *bool `json:"streaming,omitempty"`
 }
 
 type modelContextProfiles map[string]modelContextProfile
@@ -41,6 +42,9 @@ func cloneModelContextProfile(p modelContextProfile) modelContextProfile {
 	}
 	if p.SendReasoning != nil {
 		out.SendReasoning = boolPtr(*p.SendReasoning)
+	}
+	if p.Streaming != nil {
+		out.Streaming = boolPtr(*p.Streaming)
 	}
 	return out
 }
@@ -164,7 +168,13 @@ func resolveContextSettings(profile modelContextProfile, env contextBudget) (con
 	if profile.SendReasoning != nil {
 		sendReasoning = *profile.SendReasoning
 	}
-	return contextBudget{ContextLimitTokens: limit, CompactAfterTokens: threshold, KeepRecentMessages: keep, SendReasoning: sendReasoning}, nil
+	// Streaming is on by default for every model; an explicit false switches
+	// the whole turn back to the non-streaming code path.
+	streaming := true
+	if profile.Streaming != nil {
+		streaming = *profile.Streaming
+	}
+	return contextBudget{ContextLimitTokens: limit, CompactAfterTokens: threshold, KeepRecentMessages: keep, SendReasoning: sendReasoning, Streaming: streaming}, nil
 }
 
 func (a *api) effectiveContextForModel(ctx context.Context, model string) (contextBudget, error) {

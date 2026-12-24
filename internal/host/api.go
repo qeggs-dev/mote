@@ -256,6 +256,12 @@ func (a *api) routeSession(w http.ResponseWriter, r *http.Request, id, sub strin
 		default:
 			methodNotAllowed(w, "GET, POST")
 		}
+	case "messages/stream":
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		a.protect(a.sendMessageStream(id)).ServeHTTP(w, r)
 	case "approval":
 		switch r.Method {
 		case http.MethodGet:
@@ -429,7 +435,7 @@ func configResponseOf(cfg llmConfig, budget contextBudget) wire.ConfigResponse {
 		Protocol: cfg.Protocol, ReasoningEffort: cfg.ReasoningEffort,
 		SystemPrompt:       cfg.SystemPrompt,
 		ContextLimitTokens: budget.ContextLimitTokens, CompactAfterTokens: budget.CompactAfterTokens,
-		KeepRecentMessages: budget.KeepRecentMessages, SendReasoning: budget.SendReasoning, PasswordSet: cfg.PasswordSet,
+		KeepRecentMessages: budget.KeepRecentMessages, SendReasoning: budget.SendReasoning, Streaming: budget.Streaming, PasswordSet: cfg.PasswordSet,
 	}
 }
 
@@ -520,7 +526,7 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	profile := cloneModelContextProfile(profiles[in.Model])
-	contextChanged := in.ContextLimitTokens != nil || in.CompactAfterTokens != nil || in.KeepRecentMessages != nil || in.SendReasoning != nil
+	contextChanged := in.ContextLimitTokens != nil || in.CompactAfterTokens != nil || in.KeepRecentMessages != nil || in.SendReasoning != nil || in.Streaming != nil
 	if in.ContextLimitTokens != nil {
 		profile.ContextLimitTokens = intPtr(*in.ContextLimitTokens)
 	}
@@ -532,6 +538,9 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.SendReasoning != nil {
 		profile.SendReasoning = boolPtr(*in.SendReasoning)
+	}
+	if in.Streaming != nil {
+		profile.Streaming = boolPtr(*in.Streaming)
 	}
 	if _, err := resolveContextSettings(profile, envBudget); err != nil {
 		writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid context settings: %v", err))
@@ -656,7 +665,11 @@ func buildLLMProvider(cfg llmConfig) (llm.Provider, error) {
 	}
 }
 
-func (a *api) buildAgent(ctx context.Context, sessionID string) (*agent.Agent, error) {
+// buildAgent constructs the turn's Agent. When allowStreaming is true and the
+// model's streaming setting is enabled (the default), the agent uses the
+// provider's streaming API; legacy callers pass false to force the original
+// non-streaming behavior.
+func (a *api) buildAgent(ctx context.Context, sessionID string, allowStreaming bool) (*agent.Agent, error) {
 	cfg, err := a.readLLMConfig(ctx)
 	if err != nil {
 		return nil, err
@@ -710,9 +723,78 @@ func (a *api) buildAgent(ctx context.Context, sessionID string) (*agent.Agent, e
 		KeepRecentMessages: &keepRecent,
 		SendReasoning:      budget.SendReasoning,
 		ContextInjector:    pipeline,
+		Streaming:          allowStreaming && budget.Streaming,
 	})
 }
 
+// runTurn executes one Agent turn for a session under the global turn mutex
+// and per-session turn registration. It is shared by the legacy non-streaming
+// endpoint and the SSE streaming endpoint so turn ownership, steering, approval
+// gates, locking and response assembly cannot drift apart. When streaming is
+// true, events are forwarded to emit synchronously from the turn goroutine.
+func (a *api) runTurn(w http.ResponseWriter, r *http.Request, id, text string, streaming bool, emit func(agent.Event)) (wire.SendMessageResponse, error) {
+	var out wire.SendMessageResponse
+	if _, err := a.store.GetSession(r.Context(), id); err != nil {
+		return out, err
+	}
+	a.turnMu.Lock()
+	defer a.turnMu.Unlock()
+	if err := r.Context().Err(); err != nil {
+		return out, err
+	}
+	// Register the turn (and its approval gate) before building the agent so
+	// every tool call during this turn, including subagent calls, resolves the
+	// same per-turn approver from its context. turnMu still serializes turns
+	// globally.
+	turn := a.registerTurn(id)
+	defer a.unregisterTurn(id, turn)
+	ctx := approval.WithApprover(r.Context(), turn.gate)
+	ag, err := a.buildAgent(ctx, id, streaming)
+	if err != nil {
+		return out, err
+	}
+	var result agent.Result
+	if streaming {
+		result, err = ag.SendStream(ctx, id, text, turn.steer, func(ev agent.Event) {
+			if emit != nil {
+				emit(ev)
+			}
+		})
+	} else {
+		result, err = ag.SendWithSteer(ctx, id, text, turn.steer)
+	}
+	if err != nil {
+		return out, err
+	}
+	messages, err := a.store.ListModelMessages(ctx, id)
+	if err != nil {
+		return out, err
+	}
+	if messages == nil {
+		messages = []llm.Message{}
+	}
+	entries, err := a.store.ListLog(ctx, id)
+	if err != nil {
+		return out, err
+	}
+	if entries == nil {
+		entries = []sessionlog.Entry{}
+	}
+	return wire.SendMessageResponse{
+		Content:     result.Content,
+		Steps:       result.Steps,
+		ToolCalls:   result.ToolCalls,
+		Compactions: result.Compactions,
+		Usage:       result.Usage,
+		Messages:    messages,
+		Entries:     entries,
+	}, nil
+}
+
+// sendMessage is the legacy non-streaming endpoint. It keeps its complete JSON
+// response contract and always runs the original non-streaming provider path,
+// even when the model's streaming setting is enabled. Clients that want live
+// output use POST /api/v1/sessions/{id}/messages/stream.
 func (a *api) sendMessage(id string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in wire.SendMessageRequest
@@ -725,54 +807,12 @@ func (a *api) sendMessage(id string) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "text is required"))
 			return
 		}
-		if _, err := a.store.GetSession(r.Context(), id); err != nil {
-			writeFailure(w, err)
-			return
-		}
-		a.turnMu.Lock()
-		defer a.turnMu.Unlock()
-		// Register the turn (and its approval gate) before building the agent so
-		// every tool call during this turn, including subagent calls, resolves
-		// the same per-turn approver from its context. turnMu still serializes
-		// turns globally.
-		turn := a.registerTurn(id)
-		defer a.unregisterTurn(id, turn)
-		ctx := approval.WithApprover(r.Context(), turn.gate)
-		ag, err := a.buildAgent(ctx, id)
+		resp, err := a.runTurn(w, r, id, text, false, nil)
 		if err != nil {
 			writeFailure(w, err)
 			return
 		}
-		result, err := ag.SendWithSteer(ctx, id, text, turn.steer)
-		if err != nil {
-			writeFailure(w, err)
-			return
-		}
-		messages, err := a.store.ListModelMessages(ctx, id)
-		if err != nil {
-			writeFailure(w, err)
-			return
-		}
-		if messages == nil {
-			messages = []llm.Message{}
-		}
-		entries, err := a.store.ListLog(ctx, id)
-		if err != nil {
-			writeFailure(w, err)
-			return
-		}
-		if entries == nil {
-			entries = []sessionlog.Entry{}
-		}
-		writeJSON(w, http.StatusOK, wire.SendMessageResponse{
-			Content:     result.Content,
-			Steps:       result.Steps,
-			ToolCalls:   result.ToolCalls,
-			Compactions: result.Compactions,
-			Usage:       result.Usage,
-			Messages:    messages,
-			Entries:     entries,
-		})
+		writeJSON(w, http.StatusOK, resp)
 	}
 }
 

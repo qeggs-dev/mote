@@ -65,6 +65,16 @@ type Options struct {
 	// and are counted in the context-budget estimate. Only plain system-role
 	// text messages are accepted (see ContextInjector).
 	ContextInjector ContextInjector
+
+	// Streaming enables incremental model output when the configured provider
+	// implements llm.StreamingProvider. Chat-only providers transparently use
+	// the non-streaming Chat method. The zero value preserves non-streaming
+	// behavior for existing embedders and tests.
+	Streaming bool
+	// OnEvent, when non-nil, receives incremental turn events for every Send
+	// (step, text, reasoning, tool and compaction events). SendStream can supply
+	// a per-call callback instead.
+	OnEvent func(Event)
 }
 
 // ContextInjector contributes request-scoped context messages for one main
@@ -100,6 +110,8 @@ type Agent struct {
 	sendReasoning      bool
 	taskPool           *tasks.Pool
 	contextInjector    ContextInjector
+	streaming          bool
+	onEvent            func(Event)
 }
 
 // New validates opts and returns an Agent. MaxSteps <= 0 defaults to 8. The
@@ -137,6 +149,8 @@ func New(opts Options) (*Agent, error) {
 		sendReasoning:      opts.SendReasoning,
 		taskPool:           opts.TaskPool,
 		contextInjector:    opts.ContextInjector,
+		streaming:          opts.Streaming,
+		onEvent:            opts.OnEvent,
 	}, nil
 }
 
@@ -154,6 +168,17 @@ func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, e
 // step boundary (before the next provider call, or before finishing after a
 // would-be final answer) and become part of the visible history.
 func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, steer <-chan string) (Result, error) {
+	return a.send(ctx, sessionID, userText, steer, a.onEvent)
+}
+
+// SendStream is SendWithSteer with a per-call event callback. Events are
+// delivered synchronously from the turn goroutine; a nil callback is allowed.
+// Callers should pass a non-nil ctx and cancel it to stop streaming promptly.
+func (a *Agent) SendStream(ctx context.Context, sessionID, userText string, steer <-chan string, onEvent func(Event)) (Result, error) {
+	return a.send(ctx, sessionID, userText, steer, onEvent)
+}
+
+func (a *Agent) send(ctx context.Context, sessionID, userText string, steer <-chan string, onEvent func(Event)) (Result, error) {
 	var result Result
 	if ctx == nil {
 		ctx = context.Background()
@@ -208,6 +233,12 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 	compactionsLeft := maxCompactionsPerSend
 	allowCompaction := true
 
+	emit := func(ev Event) {
+		if onEvent != nil {
+			onEvent(ev)
+		}
+	}
+
 	for step := 0; step < a.maxSteps; step++ {
 		if err := ctx.Err(); err != nil {
 			return result, fmt.Errorf("agent: step %d: %w", step+1, err)
@@ -237,6 +268,7 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 			// check below) without writing a duplicate boundary.
 			toSummarize, kept, ok := splitMessagesForCompaction(history, a.keepRecentMessages)
 			if ok {
+				emit(Event{Type: EventCompaction, Step: result.Steps + 1})
 				outcome, err := a.compactSession(ctx, sessionID, toSummarize, kept, effectiveTokens)
 				if err != nil {
 					return result, err
@@ -275,8 +307,30 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 			req.Tools = append([]llm.ToolSpec(nil), definitions...)
 		}
 
+		stepNumber := result.Steps + 1
+		emit(Event{Type: EventStepStarted, Step: stepNumber})
 		chatStarted := time.Now()
-		resp, err := a.provider.Chat(ctx, req)
+		startedTools := map[int]bool{}
+		resp, err := a.callModel(ctx, req, stepNumber, func(ev llm.StreamEvent) {
+			mapped := streamEventToAgentEvent(ev, stepNumber)
+			if ev.Type == llm.StreamToolCallDelta {
+				if !startedTools[ev.Index] {
+					startedTools[ev.Index] = true
+					emit(Event{Type: EventToolCallStarted, Step: stepNumber, Index: ev.Index, CallID: ev.ID, Name: ev.Name})
+				}
+				// An id/name-only chunk announces the call; there is no argument
+				// fragment to forward as a delta event.
+				if ev.Delta == "" {
+					return
+				}
+				emit(mapped)
+				return
+			}
+			if ev.Delta == "" {
+				return
+			}
+			emit(mapped)
+		})
 		chatDuration := time.Since(chatStarted)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -289,6 +343,13 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 		}
 
 		result.Steps++
+		emit(Event{Type: EventStepCompleted, Step: stepNumber, FinishReason: resp.FinishReason})
+		for i, call := range resp.Message.ToolCalls {
+			if !startedTools[i] {
+				emit(Event{Type: EventToolCallStarted, Step: stepNumber, Index: i, CallID: call.ID, Name: call.Name})
+			}
+			emit(Event{Type: EventToolCallCompleted, Step: stepNumber, Index: i, CallID: call.ID, Name: call.Name, Arguments: call.Arguments})
+		}
 		addUsage(&result.Usage, resp.Usage)
 		lastPromptTokens = resp.Usage.PromptTokens
 		lastEstimatedTokens = currentEstimate
@@ -333,7 +394,7 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 			continue
 		}
 
-		for _, call := range assistant.ToolCalls {
+		for callIndex, call := range assistant.ToolCalls {
 			if err := ctx.Err(); err != nil {
 				return result, fmt.Errorf("agent: tool %q: %w", call.Name, err)
 			}
@@ -348,6 +409,7 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 			if _, err := a.store.AppendLog(ctx, sessionID, sessionlog.TypeToolResult, sessionlog.ToolResultData{CallID: call.ID, Name: call.Name, Content: content, IsError: isErr}); err != nil {
 				return result, fmt.Errorf("agent: append tool result: %w", err)
 			}
+			emit(Event{Type: EventToolResult, Step: stepNumber, Index: callIndex, CallID: call.ID, Name: call.Name, Content: content, IsError: isErr})
 			toolMsg := llm.Message{
 				Role:       llm.RoleTool,
 				Content:    content,
@@ -519,4 +581,22 @@ func (a *Agent) loadModelMessages(ctx context.Context, sessionID string) ([]llm.
 		return nil, fmt.Errorf("agent: SendReasoning requires a store with reasoning-inclusive model projection")
 	}
 	return a.store.ListModelMessages(ctx, sessionID)
+}
+
+// callModel performs one model call. When streaming is enabled and the provider
+// implements llm.StreamingProvider it uses ChatStream and forwards provider
+// events to onProviderEvent (which may be nil to stay silent, e.g. for internal
+// compaction calls). Otherwise it uses the non-streaming Chat method.
+func (a *Agent) callModel(ctx context.Context, req llm.Request, step int, onProviderEvent func(llm.StreamEvent)) (llm.Response, error) {
+	if a.streaming {
+		if sp, ok := a.provider.(llm.StreamingProvider); ok {
+			return sp.ChatStream(ctx, req, func(ev llm.StreamEvent) error {
+				if onProviderEvent != nil {
+					onProviderEvent(ev)
+				}
+				return nil
+			})
+		}
+	}
+	return a.provider.Chat(ctx, req)
 }

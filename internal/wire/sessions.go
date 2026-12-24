@@ -18,6 +18,7 @@ type ConfigResponse struct {
 	CompactAfterTokens int    `json:"compact_after_tokens"`
 	KeepRecentMessages int    `json:"keep_recent_messages"`
 	SendReasoning      bool   `json:"send_reasoning"`
+	Streaming          bool   `json:"streaming"`
 	PasswordSet        bool   `json:"password_set"`
 }
 
@@ -36,6 +37,7 @@ type ConfigUpdateRequest struct {
 	CompactAfterTokens *int    `json:"compact_after_tokens,omitempty"`
 	KeepRecentMessages *int    `json:"keep_recent_messages,omitempty"`
 	SendReasoning      *bool   `json:"send_reasoning,omitempty"`
+	Streaming          *bool   `json:"streaming,omitempty"`
 }
 
 // SessionListResponse is the GET /api/v1/sessions body.

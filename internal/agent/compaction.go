@@ -463,7 +463,7 @@ type compactionOutcome struct {
 // returned without appending a boundary; all earlier log rows stay untouched.
 func (a *Agent) compactSession(ctx context.Context, sessionID string, toSummarize, kept []llm.Message, effectiveTokens int) (compactionOutcome, error) {
 	req := a.buildSummaryRequest(toSummarize)
-	resp, err := a.provider.Chat(ctx, req)
+	resp, err := a.callModel(ctx, req, 0, nil)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return compactionOutcome{}, fmt.Errorf("agent: compact context: summary provider chat: %w", ctxErr)
@@ -480,7 +480,7 @@ func (a *Agent) compactSession(ctx context.Context, sessionID string, toSummariz
 	}
 	outcome := compactionOutcome{prompt: buildCompactionUserMessage(summary), summaryUsage: summaryUsage}
 
-	ackResp, err := a.provider.Chat(ctx, a.buildAckRequest(outcome.prompt))
+	ackResp, err := a.callModel(ctx, a.buildAckRequest(outcome.prompt), 0, nil)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return compactionOutcome{}, fmt.Errorf("agent: compact context: acknowledgment provider chat: %w", ctxErr)

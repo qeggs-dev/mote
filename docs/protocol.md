@@ -26,12 +26,13 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 | `GET /version` | 无 | 可读版本与协议三元组；也是就绪探针 |
 | `GET /api/v1/status` | 是 | Host 状态：PID、启动时间、版本、协议、schema 版本、`locked`、**`workspace`**（基/候选路径；锁定时仍可用）、**`sandbox_mode`**（`pending` | `workspace` | `none`） |
 | `POST /api/v1/shutdown` | 是 | 请求 Host 优雅关停，返回 202 与 `{"status":"shutting_down"}` |
-| `GET /api/v1/config` | 是 | 脱敏配置：`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、当前模型生效的 `context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning`、`password_set` |
-| `PUT /api/v1/config` | 是 | 写入模型/协议/思考强度/初始提示词及该模型的上下文/推理回传设置；`api_key` 为空时保留原 key |
+| `GET /api/v1/config` | 是 | 脱敏配置：`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、当前模型生效的 `context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning` / `streaming`、`password_set` |
+| `PUT /api/v1/config` | 是 | 写入模型/协议/思考强度/初始提示词及该模型的上下文/推理回传/流式设置；`api_key` 为空时保留原 key |
 | `GET /api/v1/sessions` | 是 | 会话列表（`updated_at` 降序） |
 | `POST /api/v1/sessions` | 是 | 创建会话；body 可选 `{"title":"..."}`；返回 201 |
 | `GET /api/v1/sessions/{id}/messages` | 是 | 会话元数据 + 模型可见消息 `messages` + 完整日志 `entries`（`seq` 升序） |
-| `POST /api/v1/sessions/{id}/messages` | 是 | 运行一轮 Agent（同步，非流式），返回最终回答与历史 |
+| `POST /api/v1/sessions/{id}/messages` | 是 | 运行一轮 Agent（同步，非流式），返回最终回答与历史；即使该模型 streaming=true 也强制走原有非流式 Provider 路径 |
+| `POST /api/v1/sessions/{id}/messages/stream` | 是 | 同一回合链路的 SSE 流式端点（`text/event-stream`，事件见下与 [streaming.md](streaming.md)）；成功以 `done` 事件返回完整 `wire.SendMessageResponse` |
 | `POST /api/v1/sessions/{id}/steer` | 是 | 向进行中的回合插话（202 `{"accepted":true}`；没有活跃回合一 → 409 `CONFLICT`） |
 | `GET /api/v1/sessions/{id}/approval` | 是 | 当前进行中回合的待审批请求：`{"pending":null}` 或 `{"pending":{id,tool,description,action,target,reason,workspace}}`；会话不存在 404 |
 | `POST /api/v1/sessions/{id}/approval` | 是 | 决定：body `{"id":"apr-…","approve":true\|false}`；200 `{"ok":true,"id":"…","approve":…}`；无 pending/过期 id/gate 关闭 → 409 `CONFLICT`；缺 id 或缺 boolean approve → 400 |
@@ -74,19 +75,19 @@ X-Mote-Protocol: 0.2.0
 `GET /api/v1/config`：
 
 ```json
-{"base_url":"https://api.example.test/v1","model":"example-model","api_key_set":true,"protocol":"openai","reasoning_effort":"high","system_prompt":"","context_limit_tokens":128000,"compact_after_tokens":96000,"keep_recent_messages":100,"send_reasoning":false,"password_set":false}
+{"base_url":"https://api.example.test/v1","model":"example-model","api_key_set":true,"protocol":"openai","reasoning_effort":"high","system_prompt":"","context_limit_tokens":128000,"compact_after_tokens":96000,"keep_recent_messages":100,"send_reasoning":false,"streaming":true,"password_set":false}
 ```
 
 `PUT /api/v1/config` 请求体：
 
 ```json
-{"base_url":"https://api.example.test/v1","model":"example-model","api_key":"sk-...","protocol":"openai","reasoning_effort":"high","system_prompt":"You are a focused pair programmer.","context_limit_tokens":200000,"compact_after_tokens":150000,"keep_recent_messages":50,"send_reasoning":false}
+{"base_url":"https://api.example.test/v1","model":"example-model","api_key":"sk-...","protocol":"openai","reasoning_effort":"high","system_prompt":"You are a focused pair programmer.","context_limit_tokens":200000,"compact_after_tokens":150000,"keep_recent_messages":50,"send_reasoning":false,"streaming":true}
 ```
 
 - `base_url` 与 `model` 必填；`base_url` 必须是带 host 的 http(s) URL。
 - `api_key` 可选；为空/省略表示保留已保存的 key。响应从不包含 key，只有 `api_key_set`。
 - `protocol` 可选：`openai`（默认）/`anthropic`/`gemini`；省略保持原值。`reasoning_effort` 可选 `low`/`medium`/`high` 或显式空串清除；`system_prompt` 空串恢复内置默认。两者省略/null 保持原值，校验失败返回 400 且不写入任何字段。
-- 上下文与推理回传设置是**每模型**一份，存在 `settings` 的 `llm.model_context_profiles` JSON map 中；新值写入本次生效的 `model` 名下。`context_limit_tokens`（默认 128000，范围 1..4,000,000）、`compact_after_tokens`（默认 limit 的 75%=96000；`0` 表示自动 75%，必须 `<= context_limit_tokens`）、`keep_recent_messages`（默认 100，范围 0..1000）、`send_reasoning`（默认 false）。这些字段在 `ConfigUpdateRequest` 中是指针：省略或 JSON `null` 保留目标模型原值；旧客户端不发送它们不会清除 per-model 值。
+- 上下文、推理回传与流式设置是**每模型**一份，存在 `settings` 的 `llm.model_context_profiles` JSON map 中；新值写入本次生效的 `model` 名下。`context_limit_tokens`（默认 128000，范围 1..4,000,000）、`compact_after_tokens`（默认 limit 的 75%=96000；`0` 表示自动 75%，必须 `<= context_limit_tokens`）、`keep_recent_messages`（默认 100，范围 0..1000）、`send_reasoning`（默认 false）、`streaming`（默认 **true**，per-model 布尔开关）。这些字段在 `ConfigUpdateRequest` 中是指针：省略或 JSON `null` 保留目标模型原值；旧客户端不发送它们不会清除 per-model 值。
 - 上下文解析优先级：该模型显式字段 > 环境变量回退（仅未显式设置的 limit/threshold）> built-in 默认。`PUT` 在写任何设置前校验字段及合并后的 `compact_after_tokens <= context_limit_tokens`，非法返回 400 `BAD_REQUEST` 且不产生部分写入。`GET` 返回当前模型生效的合并值。详见 [context-compaction.md](context-compaction.md)；`send_reasoning` 的 Provider 支持与限制见 [llm.md](llm.md)。
 - 配置存入 SQLite 的 `settings`；设置密码并锁定/正常退出后数据库整体加密，未设置密码则保持明文。未配置时对话返回 400 `CONFIG_REQUIRED`。
 - 锁定状态：除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock`、`POST /api/v1/shutdown` 之外的受保护端点返回 423 `HOST_LOCKED`。
@@ -165,7 +166,9 @@ Workspace 内的工具操作直接执行；Workspace 外的访问先由工具调
 
 - 文本为空 → 400 `BAD_REQUEST`；session 不存在 → 404 `NOT_FOUND`；未配置模型 → 400 `CONFIG_REQUIRED`。
 - `compactions` 是加法可选字段（`omitempty`，零值省略，仍在 0.2.0 兼容范围内）：本轮成功落盘的自动压缩次数（一次压缩包含一次摘要 + 一次真实 ack，计 1）。`steps` 只计主 Provider 的任务 assistant 步数，不含摘要与 ack 握手调用；`usage` 累计所有主调用及成功压缩的摘要/ack 调用 token 用量。`messages` 是末尾的 model-visible 投影；若本轮发生过压缩，它从最新摘要边界开始（新格式为 User 摘要 -> assistant ack -> User `Continue the task.` -> retained tail -> 后续消息）。
-- 对话是**同步**的：Provider 与工具调用全部完成后才返回；没有 SSE/streaming。
+- 旧端点 `POST .../messages` 是**同步、非流式**的：Provider 与工具调用全部完成后才返回 JSON，且总是使用原有非流式 Provider 路径（不受 `streaming` 设置影响），兼容旧客户端。
+- 新增 `POST .../messages/stream` 为 SSE 流式端点：请求体相同，成功 `200 text/event-stream`，先一个 `: stream-open` 注释，随后 `event: step_started|step_completed|reasoning_delta|text_delta|tool_call_started|tool_call_delta|tool_call_completed|tool_result|compaction|done|error`；每条 data 是 JSON `wire.StreamEvent`（`type` 与 event 名一致）。`done` 的 `response` 是完整 `wire.SendMessageResponse`；`error` 的 `error` 是 `failure.Error`。请求校验与 session 404 在 SSE 头之前按普通 JSON HTTP 错误返回；流开始后错误作为终止 `error` 事件。`streaming=false` 的模型走流端点时仍以 `done` 返回，但只会有 step/done 事件、没有文本增量；只实现 `llm.Provider.Chat` 的自建 Provider 也会自动回退并以 `done` 结束。
+- 流式端点与旧端点共用 `runTurn`（全局 `turnMu`、活跃回合注册、审批 gate、steer、ContextInjector、压缩、任务池与最终响应组装）。审批期间 SSE 保持打开，继续用原 `GET/POST .../approval`；客户端断开导致请求 ctx 取消、Agent 停止、gate 关闭与回合注销。详见 [streaming.md](streaming.md)。
 - Host 以全局轮次互斥串行处理对话请求，避免同一时刻交错写入消息历史。
 - 如果客户端断开，请求 context 被取消，Agent 停止在下一个检查点。
 
@@ -200,5 +203,7 @@ Host 启动并开始提供 HTTP 服务后，在 stdout 输出恰好一行 JSON�
 - WebUI 浏览器拿不到 Host 令牌；浏览器与 WebUI Client 之间使用独立的随机会话 key（首次访问后换成 HttpOnly、SameSite=Strict 的 Cookie）。
 
 ## WebUI 的浏览器 API
+
+流式代理：`POST /api/ui/sessions/{id}/messages/stream`（cookie + `X-Mote-Web: 1` + 同源校验）把浏览器请求转发到 Host 的 SSE 端点并逐事件重新序列化（错误经 bearer 脱敏）；浏览器断开时取消上游请求。旧的 `POST /api/ui/sessions/{id}/messages` 保持同步 JSON 行为。详见 [streaming.md](streaming.md) 与 [webui.md](webui.md)。
 
 WebUI Client 另有一组自有同源接口 `/api/ui/*`（cookie 鉴权，写请求要求 `X-Mote-Web: 1` 与同源检查），只用于浏览器与 WebUI Client 间交互，不代替本章的 Host bearer 协议。审批代理为 `GET /api/ui/sessions/{id}/approval` 与 `POST /api/ui/sessions/{id}/approval`（POST 需 `X-Mote-Web: 1` + 同源；透传 Host 的 pending/决定，409→409；`GET /api/ui/status` 也包含 `workspace`）。详见 [webui.md](webui.md) 与 [workspace-approval.md](workspace-approval.md)。

@@ -35,7 +35,9 @@
     approval: null,
     approvalPollSeq: 0,
     approvalTimer: null,
-    approvalSubmitting: false
+    approvalSubmitting: false,
+    live: null,
+    streamAbort: null
   };
 
   function t(key, vars) { return i18n.t(key, vars); }
@@ -81,6 +83,7 @@
       configCompactAfter: byId('config-compact-after'),
       configKeepRecent: byId('config-keep-recent'),
       configSendReasoning: byId('config-send-reasoning'),
+      configStreaming: byId('config-streaming'),
       configTheme: byId('config-theme'),
       configSummary: byId('config-summary'),
       passwordStatus: byId('password-status'),
@@ -410,6 +413,7 @@
     if (els.configCompactAfter) { els.configCompactAfter.value = cfg.compact_after_tokens === undefined || cfg.compact_after_tokens === null ? '' : String(cfg.compact_after_tokens); }
     if (els.configKeepRecent) { els.configKeepRecent.value = cfg.keep_recent_messages === undefined || cfg.keep_recent_messages === null ? '' : String(cfg.keep_recent_messages); }
     if (els.configSendReasoning) { els.configSendReasoning.checked = !!cfg.send_reasoning; }
+    if (els.configStreaming) { els.configStreaming.checked = cfg.streaming !== false; }
     if (els.configApiKey) { els.configApiKey.value = ''; }
   }
 
@@ -479,6 +483,7 @@
       return;
     }
     var sendReasoning = !!(els.configSendReasoning && els.configSendReasoning.checked);
+    var streaming = !!(els.configStreaming && els.configStreaming.checked);
     var payload = {
       base_url: els.configBaseUrl.value.trim(),
       model: els.configModel.value.trim(),
@@ -492,12 +497,14 @@
       contextLimit === previous.context_limit_tokens &&
       compactAfter === previous.compact_after_tokens &&
       keepRecent === previous.keep_recent_messages &&
-      sendReasoning === !!previous.send_reasoning);
+      sendReasoning === !!previous.send_reasoning &&
+      streaming === (previous.streaming !== false));
     if (!(modelChanged && contextUntouched)) {
       payload.context_limit_tokens = contextLimit;
       payload.compact_after_tokens = compactAfter;
       payload.keep_recent_messages = keepRecent;
       payload.send_reasoning = sendReasoning;
+      payload.streaming = streaming;
     }
     var keyValue = els.configApiKey.value;
     if (keyValue !== '') { payload.api_key = keyValue; }
@@ -1170,7 +1177,7 @@
     }
     var entryCount = state.entries ? state.entries.length : 0;
     var pending = state.pendingSteers || [];
-    if (entryCount === 0 && pending.length === 0) {
+    if (entryCount === 0 && pending.length === 0 && !state.live) {
       showPlaceholder(t('messages.empty_session'));
       return;
     }
@@ -1179,6 +1186,7 @@
     for (var i = 0; i < pending.length; i++) {
       els.messages.appendChild(renderPendingSteer(pending[i]));
     }
+    if (state.live) { els.messages.appendChild(buildLiveDom()); }
     els.messages.scrollTop = els.messages.scrollHeight;
   }
 
@@ -1435,6 +1443,331 @@
     });
   }
 
+  // ---- streaming responses -------------------------------------------------
+  // state.live holds the in-flight assistant bubble: accumulated text,
+  // reasoning, current step and tool status. It is rendered into a dedicated
+  // DOM node that is updated in place as SSE events arrive. On done the live
+  // state is cleared and the authoritative final entries are rendered instead,
+  // so no text is duplicated.
+  var liveDom = null;
+
+  function streamingEnabled() {
+    // The Host config defaults streaming to true. Configs without the field
+    // (older Hosts / fake harnesses) keep the legacy non-streaming path.
+    return !!(state.config && state.config.streaming === true);
+  }
+
+  function newLiveState() {
+    return { content: '', reasoning: '', step: 0, tools: [], status: '' };
+  }
+
+  function ensureLiveTool(ev) {
+    var live = state.live;
+    if (!live) { return null; }
+    var found = null;
+    var i;
+    if (ev.call_id) {
+      for (i = 0; i < live.tools.length; i++) {
+        if (live.tools[i].call_id === ev.call_id) { found = live.tools[i]; break; }
+      }
+    }
+    if (!found) {
+      var idx = typeof ev.index === 'number' ? ev.index : 0;
+      for (i = 0; i < live.tools.length; i++) {
+        if (live.tools[i].index === idx) { found = live.tools[i]; break; }
+      }
+    }
+    if (!found) {
+      found = { index: typeof ev.index === 'number' ? ev.index : 0, call_id: ev.call_id || '', name: ev.name || '', arguments: '', content: '', is_error: false, hasResult: false };
+      live.tools.push(found);
+    }
+    if (ev.call_id && !found.call_id) { found.call_id = ev.call_id; }
+    if (ev.name) { found.name = ev.name; }
+    return found;
+  }
+
+  function applyStreamEvent(ev) {
+    if (!ev || !ev.type) { return; }
+    if (!state.live) { state.live = newLiveState(); }
+    var live = state.live;
+    switch (ev.type) {
+      case 'step_started':
+        live.step = ev.step || live.step;
+        live.status = '';
+        refreshLiveDom();
+        return;
+      case 'compaction':
+        live.status = 'compacting';
+        refreshLiveDom();
+        return;
+      case 'text_delta':
+        live.content += asText(ev.delta);
+        refreshLiveDom();
+        return;
+      case 'reasoning_delta':
+        live.reasoning += asText(ev.delta);
+        refreshLiveDom();
+        return;
+      case 'tool_call_started':
+        if (live.status === 'compacting') { live.status = ''; }
+        ensureLiveTool(ev);
+        refreshLiveDom();
+        return;
+      case 'tool_call_delta':
+        var td = ensureLiveTool(ev);
+        if (td) { td.arguments += asText(ev.delta); }
+        refreshLiveDom();
+        return;
+      case 'tool_call_completed':
+        var tc = ensureLiveTool(ev);
+        if (tc) { tc.arguments = asText(ev.arguments); }
+        refreshLiveDom();
+        return;
+      case 'tool_result':
+        var tr = ensureLiveTool(ev);
+        if (tr) { tr.content = asText(ev.content); tr.is_error = !!ev.is_error; tr.hasResult = true; }
+        refreshLiveDom();
+        return;
+      default:
+        refreshLiveDom();
+    }
+  }
+
+  function liveStatusText(live) {
+    if (!live) { return ''; }
+    if (live.status === 'compacting') { return t('stream.compacting'); }
+    if (live.step > 0) { return t('stream.step', { step: formatNumber(live.step) }); }
+    return '';
+  }
+
+  function liveToolLine(tool) {
+    var name = tool.name ? tool.name : t('tool.unnamed');
+    var stateText = t('stream.tool_running');
+    if (tool.hasResult) { stateText = tool.is_error ? t('stream.tool_error') : t('stream.tool_done'); }
+    var line = '→ ' + name;
+    if (tool.arguments) { line += ' ' + summarizeArgs(tool.arguments); }
+    return line + ' · ' + stateText;
+  }
+
+  function updateLiveDom() {
+    if (!liveDom || !state.live) { return; }
+    var live = state.live;
+    var statusText = liveStatusText(live);
+    liveDom.status.textContent = statusText;
+    liveDom.status.hidden = statusText === '';
+    var hasReasoning = live.reasoning !== '';
+    liveDom.reasoning.hidden = !hasReasoning;
+    liveDom.summary.textContent = hasReasoning ? t('reasoning.summary', { preview: singleLineReasoning(live.reasoning) }) : '';
+    liveDom.reasoningText.textContent = live.reasoning;
+    liveDom.content.textContent = live.content;
+    liveDom.content.hidden = live.content === '';
+    liveDom.tools.textContent = '';
+    for (var i = 0; i < live.tools.length; i++) {
+      var tool = live.tools[i];
+      var row = document.createElement('div');
+      var stateName = tool.hasResult ? (tool.is_error ? 'error' : 'done') : 'running';
+      row.className = 'live-tool ' + stateName;
+      row.setAttribute('data-tool-state', stateName);
+      if (tool.call_id) { row.setAttribute('data-call-id', tool.call_id); }
+      row.textContent = liveToolLine(tool);
+      liveDom.tools.appendChild(row);
+    }
+  }
+
+  function buildLiveDom() {
+    var wrap = document.createElement('article');
+    wrap.className = 'msg role-assistant streaming';
+    wrap.setAttribute('data-streaming', 'true');
+    var label = document.createElement('div');
+    label.className = 'msg-role';
+    label.textContent = roleLabel('assistant');
+    wrap.appendChild(label);
+    var status = document.createElement('div');
+    status.className = 'stream-status';
+    wrap.appendChild(status);
+    var details = document.createElement('details');
+    details.className = 'reasoning live-reasoning';
+    var summary = document.createElement('summary');
+    details.appendChild(summary);
+    var rbody = document.createElement('div');
+    rbody.className = 'reasoning-body';
+    var rpre = document.createElement('pre');
+    rpre.className = 'reasoning-text';
+    rbody.appendChild(rpre);
+    details.appendChild(rbody);
+    wrap.appendChild(details);
+    var content = document.createElement('div');
+    content.className = 'msg-content live-content';
+    wrap.appendChild(content);
+    var tools = document.createElement('div');
+    tools.className = 'live-tools';
+    wrap.appendChild(tools);
+    liveDom = { node: wrap, status: status, reasoning: details, summary: summary, reasoningText: rpre, content: content, tools: tools };
+    updateLiveDom();
+    return wrap;
+  }
+
+  function refreshLiveDom() {
+    if (!els.messages || !state.live) { return; }
+    if (!liveDom) { renderMessages(); return; }
+    updateLiveDom();
+    els.messages.scrollTop = els.messages.scrollHeight;
+  }
+
+  // dispatchSSEBlock parses one blank-line-terminated SSE block. It returns
+  // {done: response} for the terminal done event and throws on error events.
+  function dispatchSSEBlock(block, onEvent) {
+    var lines = String(block).split('\n');
+    var eventName = 'message';
+    var data = [];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (line === '' || line.charAt(0) === ':') { continue; }
+      var colon = line.indexOf(':');
+      var field = colon >= 0 ? line.slice(0, colon) : line;
+      var value = colon >= 0 ? line.slice(colon + 1) : '';
+      if (value.charAt(0) === ' ') { value = value.slice(1); }
+      if (field === 'event') { eventName = value; }
+      else if (field === 'data') { data.push(value); }
+    }
+    if (data.length === 0) { return null; }
+    var payload;
+    try { payload = JSON.parse(data.join('\n')); }
+    catch (err) {
+      var pe = new Error(t('stream.disconnected'));
+      pe.code = 'STREAM_BAD_EVENT';
+      throw pe;
+    }
+    if (!payload || typeof payload !== 'object') { payload = { type: eventName }; }
+    var type = payload.type ? payload.type : eventName;
+    payload.type = type;
+    if (type === 'done') {
+      if (payload.response) { return { done: payload.response }; }
+      var de = new Error(t('stream.disconnected'));
+      de.code = 'STREAM_INCOMPLETE';
+      throw de;
+    }
+    if (type === 'error') {
+      var info = payload.error || {};
+      var ee = new Error(info.message ? String(info.message) : t('error.unknown'));
+      ee.code = info.code ? String(info.code) : 'STREAM_ERROR';
+      throw ee;
+    }
+    if (onEvent) { onEvent(payload); }
+    return null;
+  }
+
+  function consumeEventStream(response, onEvent) {
+    return new Promise(function (resolve, reject) {
+      var finished = false;
+      function fail(err) { if (!finished) { finished = true; reject(err); } }
+      function doneWith(resp) { if (!finished) { finished = true; resolve(resp); } }
+      function feed(buffer) {
+        var idx;
+        while ((idx = buffer.indexOf('\n\n')) >= 0) {
+          var block = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          try {
+            var result = dispatchSSEBlock(block, onEvent);
+            if (result && result.done) { doneWith(result.done); return { buffer: buffer, stopped: true }; }
+          } catch (err) {
+            fail(err);
+            return { buffer: buffer, stopped: true };
+          }
+        }
+        return { buffer: buffer, stopped: false };
+      }
+      if (response && response.body && typeof response.body.getReader === 'function') {
+        var reader = response.body.getReader();
+        var decoder = new TextDecoder();
+        var buffer = '';
+        function pump() {
+          if (finished) { return; }
+          reader.read().then(function (part) {
+            if (finished) { return; }
+            if (part.done) {
+              buffer = buffer.replace(/\r\n/g, '\n');
+              if (buffer.trim() !== '') {
+                try {
+                  var tail = dispatchSSEBlock(buffer, onEvent);
+                  if (tail && tail.done) { doneWith(tail.done); return; }
+                } catch (err) { fail(err); return; }
+              }
+              var ie = new Error(t('stream.disconnected'));
+              ie.code = 'STREAM_INCOMPLETE';
+              fail(ie);
+              return;
+            }
+            var chunk = typeof part.value === 'string' ? part.value : decoder.decode(part.value, { stream: true });
+            buffer += chunk;
+            buffer = buffer.replace(/\r\n/g, '\n');
+            var res = feed(buffer);
+            buffer = res.buffer;
+            if (res.stopped) {
+              if (typeof reader.cancel === 'function') { try { reader.cancel(); } catch (err) {} }
+              return;
+            }
+            pump();
+          }).catch(fail);
+        }
+        pump();
+      } else {
+        response.text().then(function (text) {
+          feed(String(text).replace(/\r\n/g, '\n'));
+          if (!finished) {
+            var ie = new Error(t('stream.disconnected'));
+            ie.code = 'STREAM_INCOMPLETE';
+            fail(ie);
+          }
+        }).catch(fail);
+      }
+    });
+  }
+
+  function sendStreamingTurn(sessionId, text) {
+    state.live = newLiveState();
+    liveDom = null;
+    if (state.currentId === sessionId) { renderMessages(); }
+    if (typeof AbortController !== 'undefined') {
+      state.streamAbort = new AbortController();
+    } else {
+      state.streamAbort = null;
+    }
+    var opts = {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Accept': 'text/event-stream', 'Content-Type': 'application/json', 'X-Mote-Web': '1' },
+      body: JSON.stringify({ text: text })
+    };
+    if (state.streamAbort) { opts.signal = state.streamAbort.signal; }
+    var url = '/api/ui/sessions/' + encodeURIComponent(sessionId) + '/messages/stream';
+    return fetch(url, opts).then(function (res) {
+      if (!res.ok) {
+        return res.text().then(function (text) {
+          var data = null;
+          if (text) { try { data = JSON.parse(text); } catch (err) { data = null; } }
+          var info = data && data.error ? data.error : null;
+          var err = new Error(info && info.message ? info.message : t('error.http', { status: res.status }));
+          err.code = info && info.code ? info.code : ('HTTP_' + res.status);
+          err.status = res.status;
+          if (err.code === 'HOST_LOCKED') { showLockScreen(); }
+          throw err;
+        });
+      }
+      return consumeEventStream(res, function (ev) { applyStreamEvent(ev); });
+    }).then(function (resp) {
+      state.live = null;
+      liveDom = null;
+      state.streamAbort = null;
+      return { entries: resp && Array.isArray(resp.entries) ? resp.entries : [] };
+    }, function (err) {
+      state.live = null;
+      liveDom = null;
+      state.streamAbort = null;
+      throw err;
+    });
+  }
+
   function handleSend() {
     if (state.approval) { return; }
     if (state.sending) { return handleSteer(); }
@@ -1467,6 +1800,7 @@
     }
     return chain.then(function () {
       if (state.locked) { return null; }
+      if (streamingEnabled()) { return sendStreamingTurn(sessionId, text); }
       return api('POST', '/api/ui/sessions/' + encodeURIComponent(sessionId) + '/messages', { text: text });
     }).then(function (data) {
       if (state.locked || data === null) { return undefined; }
@@ -1476,12 +1810,19 @@
       return loadSessions();
     }).catch(function (err) {
       if (state.locked || (err && err.code === 'HOST_LOCKED')) { return; }
+      state.live = null;
+      liveDom = null;
+      if (err && err.name === 'AbortError') {
+        showAlert(els.chatError, 'stream.cancelled');
+        if (state.currentId) { renderMessages(); }
+        return;
+      }
       if (els.input && els.input.value === '') {
         els.input.value = text;
         autoGrow();
       }
       showAlert(els.chatError, 'messages.send_failed', { message: formatError(err) });
-      if (createdHere) { renderMessages(); }
+      if (state.currentId) { renderMessages(); }
     }).then(function () {
       setSending(false);
       if (els.input && !state.locked) { els.input.focus(); }
@@ -1515,6 +1856,12 @@
     state.exporting = false;
     state.passwordSaving = false;
     state.locking = false;
+    if (state.streamAbort) {
+      try { state.streamAbort.abort(); } catch (err) {}
+      state.streamAbort = null;
+    }
+    state.live = null;
+    liveDom = null;
     setSending(false);
     clearSensitiveUi();
     if (els.sessionList) { els.sessionList.textContent = ''; }

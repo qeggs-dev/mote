@@ -13,6 +13,13 @@ import (
 	"github.com/qeggs-dev/mote/internal/wire"
 )
 
+// streamResult carries one provider/agent event from the active chat goroutine
+// to the TUI event loop for incremental rendering.
+type streamResult struct {
+	seq   int
+	event wire.StreamEvent
+}
+
 type chatResult struct {
 	seq      int
 	current  string
@@ -68,6 +75,7 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 
 	keys := newKeySource(inFile, defaultEscTimeout)
 	results := make(chan chatResult, 4)
+	streamResults := make(chan streamResult, 64)
 	pollResults := make(chan approvalPollResult, 2)
 	decisionResults := make(chan approvalDecisionResult, 2)
 	ticker := time.NewTicker(spinnerInterval)
@@ -106,11 +114,15 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 			case effectHistory:
 				u.runHistory(r)
 			case effectChat:
-				u.startChat(ctx, r, eff.text, results)
+				u.startChat(ctx, r, eff.text, results, streamResults)
 			case effectApproval:
 				u.startApprovalDecision(ctx, r, eff, decisionResults)
 			}
 			dirty = true
+		case se := <-streamResults:
+			if u.applyStreamEvent(se.seq, se.event) {
+				dirty = true
+			}
 		case res := <-results:
 			if u.finishChat(res) {
 				if res.current != "" {
@@ -175,7 +187,7 @@ func (u *vimUI) runCommand(r *repl, line string) (quit bool) {
 
 // startChat launches one Agent turn in the background while the loop keeps
 // rendering the spinner and listening for Esc / Ctrl+C to cancel it.
-func (u *vimUI) startChat(base context.Context, r *repl, text string, results chan<- chatResult) {
+func (u *vimUI) startChat(base context.Context, r *repl, text string, results chan<- chatResult, stream chan<- streamResult) {
 	// Create the session before launching the turn so the approval poller knows
 	// which session URL to query while SendMessage is blocked.
 	if id, err := r.makeSessionIfNeeded(text); err != nil {
@@ -192,6 +204,7 @@ func (u *vimUI) startChat(base context.Context, r *repl, text string, results ch
 	u.approvalResolved = map[string]bool{}
 	u.clearApprovalState()
 
+	u.live = liveState{}
 	u.nextSeq++
 	seq := u.nextSeq
 	ctx, cancel := context.WithCancel(base)
@@ -207,7 +220,18 @@ func (u *vimUI) startChat(base context.Context, r *repl, text string, results ch
 	go func() {
 		var buf bytes.Buffer
 		rc.out, rc.errOut = &buf, &buf
-		res, err := rc.sendTurn(text)
+		var res wire.SendMessageResponse
+		var err error
+		if rc.streaming {
+			res, err = rc.sendTurnStreaming(text, func(ev wire.StreamEvent) {
+				select {
+				case stream <- streamResult{seq: seq, event: ev}:
+				case <-ctx.Done():
+				}
+			})
+		} else {
+			res, err = rc.sendTurn(text)
+		}
 		var turn *wire.SendMessageResponse
 		if err == nil {
 			turn = &res

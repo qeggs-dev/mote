@@ -22,6 +22,9 @@ type messagesRequest struct {
 	Messages  []wireMessage   `json:"messages"`
 	Tools     []wireTool      `json:"tools,omitempty"`
 	Thinking  *thinkingConfig `json:"thinking,omitempty"`
+	// Stream asks the Messages API for an SSE event stream. It is omitted for
+	// non-streaming requests so the existing request body is unchanged.
+	Stream bool `json:"stream,omitempty"`
 }
 
 type wireMessage struct {

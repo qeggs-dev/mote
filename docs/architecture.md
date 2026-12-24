@@ -49,10 +49,10 @@ Starter (mote [flags])
 
 ## Agent 回路（Host 内）
 
-Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
+Host 收到 `POST /api/v1/sessions/{id}/messages`（旧同步端点）或 `POST /api/v1/sessions/{id}/messages/stream`（SSE 流式端点）后，共用 `runTurn`：
 
 1. 从 SQLite `settings` 读取 `llm.base_url`、`llm.model`、`llm.api_key`；缺失或为空时返回 `CONFIG_REQUIRED`。
-2. 先注册本回合的 `activeTurn` 与审批 gate 并把 gate 放进回合 ctx，然后按配置用 `internal/llm/{openai,anthropic,gemini}` 创建 Provider（非流式），注册 **18 个工具**：13 个普通工具（四个文件工具 + `shell` + `read_shell_log` + `glob` + `grep` + `memory_write` + `memory_search` + `memory_read` + `memory_list` + `subagent`）加 5 个任务控制工具（`async_run` / `wait_task` / `task_status` / `task_list` / `cancel_task`），并把 Host TaskPool 传给 `agent.Options.TaskPool`；读取当前模型的 per-model profile（`context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning`，默认 128000 / 上限 75% / 100 / false，未显式配置的 limit/threshold 可回退 `MOTE_CONTEXT_LIMIT_TOKENS` / `MOTE_COMPACT_AFTER_TOKENS`），再构造 `internal/agent.Agent`。同一次 `buildAgent` 也从 Host 启动时注册的 `contextRegistry` 构造一个共享的 `contextinject.Pipeline`（`agent.Options.ContextInjector`），交给父 Agent 和子代理使用；`contextPipeline` 绑定可注入时钟、动态沙盒环境、Host token/API key 脱敏与诊断观察钩子。
+2. 先注册本回合的 `activeTurn` 与审批 gate 并把 gate 放进回合 ctx，然后按配置用 `internal/llm/{openai,anthropic,gemini}` 创建 Provider（模型 `streaming` 默认 true 时使用 SSE 流式实现，false 或旧 `/messages` 端点强制非流式），注册 **18 个工具**：13 个普通工具（四个文件工具 + `shell` + `read_shell_log` + `glob` + `grep` + `memory_write` + `memory_search` + `memory_read` + `memory_list` + `subagent`）加 5 个任务控制工具（`async_run` / `wait_task` / `task_status` / `task_list` / `cancel_task`），并把 Host TaskPool 传给 `agent.Options.TaskPool`；读取当前模型的 per-model profile（`context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning` / `streaming`，默认 128000 / 上限 75% / 100 / false / true，未显式配置的 limit/threshold 可回退 `MOTE_CONTEXT_LIMIT_TOKENS` / `MOTE_COMPACT_AFTER_TOKENS`），再构造 `internal/agent.Agent`。同一次 `buildAgent` 也从 Host 启动时注册的 `contextRegistry` 构造一个共享的 `contextinject.Pipeline`（`agent.Options.ContextInjector`），交给父 Agent 和子代理使用；`contextPipeline` 绑定可注入时钟、动态沙盒环境、Host token/API key 脱敏与诊断观察钩子。
 3. Agent 向 append-only `session_log` 追加 `user/message`，用 `ListModelMessagesWithReasoning` 加载可见投影（默认请求构造时仍按 `SendReasoning` 脱敏）。每次主 Provider 调用前检查上下文预算：达到阈值时先对旧前缀做无工具摘要，再将摘要作为 **User** 消息向主模型真实请求 `Got It` 确认，系统填入 User `Continue the task.`，并保存为含安全保留尾段的 Compaction 边界，然后继续工具循环。
 4. 响应追加为 `assistant/message`（含 `content`、`reasoning`、`tool_calls`、`finish_reason`、`usage` 与该次 Provider 调用耗时 `duration_ms`；`usage.cache_hit_tokens` 记录缓存命中 token）。有工具调用时，为每个 call 追加 `tool/call`，执行（文件/搜索/日志/记忆工具、`shell` 或 `subagent`）后追加 `tool/result`，再把工具结果加入可见历史进入下一轮；未知工具、非法参数或工具错误会写回 `error: ...` 并标为 `is_error`。
 5. 模型给出没有工具调用的回答后，返回最终文本、步数、工具调用次数、压缩次数、usage 与完整消息列表；其中 `messages` 是默认 reasoning-free 的模型可见投影（从最新压缩边界开始），`entries` 是完整 append-only 日志。`usage` 包括摘要与 ack 确认调用；`steps` 只计主任务 assistant 步数。
@@ -61,7 +61,9 @@ Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
 
 思维链始终存在 `assistant/message` 的日志数据里；默认不进入下一轮 Provider 请求。某模型的 `send_reasoning=true` 时才按协议回传（OpenAI `reasoning_content`；Anthropic 普通 assistant text block；Gemini `thought` part，见 [llm.md](llm.md)）。完整事件类型、审计查询和迁移细节见 [session-log.md](session-log.md)；压缩边界字段、握手、安全 tail、估算和失败语义见 [context-compaction.md](context-compaction.md)。
 
-循环最多 16 步（Host 的 `defaultMaxSteps`）；`internal/agent` 自身默认 8 步。所有 Provider 调用与工具执行都传递 `context`，客户端断开时会取消。`defaultSystemPrompt` 现在只保留角色/工作方式；工具规则改由 `tool-guidance` 注入，自定义 `system_prompt` 原样使用、不再被追加 description 规则。
+循环最多 16 步（Host 的 `defaultMaxSteps`）；`internal/agent` 自身默认 8 步。所有 Provider 调用与工具执行都传递 `context`，客户端断开时会取消。
+
+**流式输出（阶段 14，默认开启）**：`internal/llm` 新增可选 `StreamingProvider.ChatStream` 与 `StreamEvent`（reasoning/text/tool 参数增量），OpenAI 兼容（`stream:true` + `stream_options.include_usage`，400 时无该字段重试；忽略 stream 的 JSON 响应也能降级）、Anthropic Messages（thinking/text/input_json_delta 与 message_start/message_delta usage）与 Gemini（`streamGenerateContent?alt=sse`，thought part → Reasoning、functionCall → ToolCalls、usageMetadata）全部实现；共享 SSE 读取器在 `internal/sse`。`agent.Options.Streaming`/`OnEvent` 与 `SendStream` 在原有工具循环上增发 `step_started/step_completed/reasoning_delta/text_delta/tool_call_started/tool_call_delta/tool_call_completed/tool_result/compaction` 事件；最终 `Response`/`Result`/日志与非流式一致，压缩摘要与 Got It ack 在 streaming 开启时也走 `ChatStream` 但静默（不向用户发摘要/内部推理 delta）。子代理继承设置但不向父流转发文本。Host 的 `POST /api/v1/sessions/{id}/messages/stream` 以 SSE 发 `wire.StreamEvent` 并以 `done`（完整 `wire.SendMessageResponse`）或 `error` 结束，与旧端点共用 `runTurn`（turnMu、activeTurn/gate、steer、审批、压缩、任务池、entries 收集）；旧端点永远同步 JSON 且强制非流式。WebUI 经同源代理 `/api/ui/sessions/{id}/messages/stream`（cookie、`X-Mote-Web:1`、同源校验、脱敏、断开取消）用 fetch ReadableStream 增量更新临时气泡并在 done 后按 entries 收敛；CLI TUI 以 live 区块显示增量、done 后清 live 再走原 markdown/折叠工具渲染，ANSI 行模式输出无 ESC 的增量文本。设置 `streaming` 与上下文设置同存 `llm.model_context_profiles`（per-model，默认 true，省略保留原值），WebUI 设置页有复选框与 12 语言文案，CLI 支持 `/config set streaming true|false`。详见 [streaming.md](streaming.md)。`defaultSystemPrompt` 现在只保留角色/工作方式；工具规则改由 `tool-guidance` 注入，自定义 `system_prompt` 原样使用、不再被追加 description 规则。
 
 **统一任务池**（`internal/tasks`）：所有非控制工具调用都提交为任务（普通调用由 Agent 隐式等待并返回原 result/err，`async_run` 立即返回 task id、`wait_task` 取结果）。任务只在 Host 内存存活；有界并发（默认 8）/队列（64）/保留（256 条），取消/关机取消全部任务；后台任务保留创建时的 approval gate（原回合结束即 gate close，审批失败不绕过）。五个控制工具内联执行，`async_run` 拒绝把它们当 target。细节见 [tasks.md](tasks.md)。 每个工具调用必须带必填的 `description` 操作描述（非空、单行、最多 500 字符；英文参数说明，校验由 `internal/tool.RequireDescription` 统一提供）。Agent 会把有效描述以 `Purpose: <description>` 行放进工具结果（成功和工具错误都带），再进入会话日志与下一轮模型历史；UI 的折叠摘要直接展示该描述。详见 [tools.md](tools.md)。
 
@@ -91,7 +93,7 @@ WebUI 在输入区下方用 `entries` 聚合显示当前会话的轮/步、平�
 
 ### 配置与存储
 
-- `settings` 表（key/value）：`llm.base_url`、`llm.model`、`llm.api_key`、`llm.protocol`、`llm.reasoning_effort`、`system.prompt`、`llm.model_context_profiles`（per-model JSON：limit/threshold/keep_recent/send_reasoning）、`workspace.sandbox`（持久化的沙盒同意结果 JSON：`{mode:"workspace",root}` 或 `{mode:"none"}`）。任务池是纯内存的，不写表。API Key 不回显（`GET /api/v1/config` 只返回 `api_key_set`）；不设 Host 密码时数据库按设计明文保存，设置密码并锁定/正常退出后整个数据库文件用 AES-256-GCM 加密，见 [security.md](security.md)。Host 可按 `openai` / `anthropic` / `gemini` 协议构造 Provider，思考强度由 Provider 映射；`send_reasoning` 的协议行为见 [llm.md](llm.md)。
+- `settings` 表（key/value）：`llm.base_url`、`llm.model`、`llm.api_key`、`llm.protocol`、`llm.reasoning_effort`、`system.prompt`、`llm.model_context_profiles`（per-model JSON：limit/threshold/keep_recent/send_reasoning/streaming）、`workspace.sandbox`（持久化的沙盒同意结果 JSON：`{mode:"workspace",root}` 或 `{mode:"none"}`）。任务池是纯内存的，不写表。API Key 不回显（`GET /api/v1/config` 只返回 `api_key_set`）；不设 Host 密码时数据库按设计明文保存，设置密码并锁定/正常退出后整个数据库文件用 AES-256-GCM 加密，见 [security.md](security.md)。Host 可按 `openai` / `anthropic` / `gemini` 协议构造 Provider，思考强度由 Provider 映射；`send_reasoning` 的协议行为见 [llm.md](llm.md)。
 - `sessions` 与 append-only `session_log` 保存全部会话历史；schema v3 引入 session_log，schema v4 增加 `shell_logs`（完整 stdout/stderr）与 `memories`（跨 session 记忆），与前者共用 `mote.db`/连接/事务。日志事件、模型可见投影与审计查询见 [session-log.md](session-log.md)，schema 见 [database.md](database.md)，记忆见 [memory.md](memory.md)。
 - 配置 API：`GET /api/v1/config`、`PUT /api/v1/config`。
 
@@ -134,10 +136,11 @@ internal/failure/    错误码与 JSON 错误信封
 internal/auth/       临时令牌生成、常数时间比较、Bearer 解析
 internal/childenv/   子进程环境净化
 internal/wire/       JSON 协议文档类型
-internal/llm/         Provider 无关的消息/工具/请求类型（含 reasoning 响应字段）
+internal/llm/         Provider 无关的消息/工具/请求/流事件类型、Provider 与可选 StreamingProvider 接口、ChatStream 回退
+internal/sse/         共享 SSE 读取器（任意分块、CRLF、注释、多行 data）
 internal/sessionlog/  会话日志事件结构、类型校验与 model-visible 投影
 internal/contextinject/ 请求级上下文注入：Provider/Registry/Pipeline、内置 kinds、预算与脱敏
-internal/llm/openai/  OpenAI 兼容 /chat/completions Provider
+internal/llm/openai/  OpenAI 兼容 /chat/completions Provider（非流式 Chat + SSE ChatStream、stream_options 重试与 JSON 降级）
 internal/tool/        Tool 与 Registry 接口
 internal/approval/     每回合审批 gate、请求/决定、context Approver
 internal/workspace/    Workspace 规范化、包含判定（Windows 大小写）、symlink 感知的路径解析与沙盒模式/Accessor
@@ -148,7 +151,7 @@ internal/tools/memory/ memory_write/search/read/list 有限记忆工具（参数
 internal/tools/subagent/ subagent 委派工具（schema、校验、回调）
 internal/tasks/        Host 级有界任务池（Submit/Wait/Cancel/Shutdown，内存任务表）
 internal/tools/taskpool/  async_run / wait_task / task_status / task_list / cancel_task 控制工具
-internal/agent/      带工具调用的 Agent 循环、上下文预算/自动压缩、ContextInjector 接入与注册表
+internal/agent/      带工具调用的 Agent 循环、上下文预算/自动压缩、ContextInjector 接入、流式事件（Options.Streaming/OnEvent、SendStream）与注册表
 internal/mcp/        MCP stdio 客户端（库，尚未接入 Host）
 ```
 

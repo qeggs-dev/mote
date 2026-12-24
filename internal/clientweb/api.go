@@ -27,6 +27,7 @@ import (
 //	POST /api/ui/sessions                     -> {"session":store.Session} (201)
 //	GET  /api/ui/sessions/{id}/messages       -> wire.MessageListResponse
 //	POST /api/ui/sessions/{id}/messages       -> wire.SendMessageResponse
+//	POST /api/ui/sessions/{id}/messages/stream -> text/event-stream (wire.StreamEvent)
 //	POST /api/ui/sessions/{id}/steer          -> wire.SteerResponse (202)
 //	GET  /api/ui/sessions/{id}/approval       -> wire.ApprovalResponse
 //	POST /api/ui/sessions/{id}/approval       -> wire.ApprovalDecisionResponse
@@ -81,6 +82,7 @@ type updateConfigAPIRequest struct {
 	CompactAfterTokens *int    `json:"compact_after_tokens"`
 	KeepRecentMessages *int    `json:"keep_recent_messages"`
 	SendReasoning      *bool   `json:"send_reasoning"`
+	Streaming          *bool   `json:"streaming"`
 }
 
 type sendMessageAPIRequest struct {
@@ -163,6 +165,16 @@ func (h *webHandler) serveAPI(w http.ResponseWriter, r *http.Request) {
 					methodNotAllowedAPI(w, "GET, POST")
 				}
 				return
+			case "messages/stream":
+				if r.Method != http.MethodPost {
+					methodNotAllowedAPI(w, "POST")
+					return
+				}
+				if !h.requireSameOriginWrite(w, r) {
+					return
+				}
+				h.handleSendMessageStream(w, r, id)
+				return
 			case "steer":
 				if r.Method != http.MethodPost {
 					methodNotAllowedAPI(w, "POST")
@@ -207,7 +219,11 @@ func sessionResource(escaped string) (string, string, bool) {
 		return "", "", false
 	}
 	idPart, tail, hasTail := strings.Cut(rest, "/")
-	if idPart == "" || !hasTail || tail == "" || strings.Contains(tail, "/") {
+	if idPart == "" || !hasTail || tail == "" {
+		return "", "", false
+	}
+	// The streaming action is the only two-segment action.
+	if strings.Contains(tail, "/") && tail != "messages/stream" {
 		return "", "", false
 	}
 	id, err := url.PathUnescape(idPart)
@@ -363,6 +379,7 @@ func (h *webHandler) handleUpdateConfig(w http.ResponseWriter, r *http.Request) 
 		CompactAfterTokens: in.CompactAfterTokens,
 		KeepRecentMessages: in.KeepRecentMessages,
 		SendReasoning:      in.SendReasoning,
+		Streaming:          in.Streaming,
 	})
 	if err != nil {
 		h.writeHostError(w, err)

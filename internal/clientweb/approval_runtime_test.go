@@ -81,7 +81,7 @@ func TestApprovalRuntimeDOM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("node approval harness failed: %v\n%s", err, out)
 	}
-	for _, want := range []string{"testApprovalCardApproveReject ok", "testApprovalStaleConflictAndRetryableError ok", `"scenarios":8`} {
+	for _, want := range []string{"testApprovalCardApproveReject ok", "testApprovalStaleConflictAndRetryableError ok", "testStreamingWithApprovalCoexist ok", `"scenarios":12`} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("approval DOM harness output missing %q:\n%s", want, out)
 		}

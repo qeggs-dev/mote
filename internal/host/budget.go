@@ -17,6 +17,7 @@ type contextBudget struct {
 	CompactAfterTokens int
 	KeepRecentMessages int
 	SendReasoning      bool
+	Streaming          bool
 }
 
 // contextBudgetFromEnv reads optional positive-integer overrides. Empty or

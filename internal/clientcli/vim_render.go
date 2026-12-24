@@ -323,6 +323,9 @@ func (u *vimUI) renderFrame() string {
 		}
 	} else {
 		logLines := u.log.renderLines(inner)
+		if u.live.active {
+			logLines = append(logLines, u.renderLiveLines(inner)...)
+		}
 		total := len(logLines)
 		maxS := total - lay.logRows
 		if maxS < 0 {

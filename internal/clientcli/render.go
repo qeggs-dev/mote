@@ -189,3 +189,47 @@ func printMessage(w io.Writer, m llm.Message, names map[string]string) {
 		fmt.Fprintf(w, "[%s] %s\n", m.Role, m.Content)
 	}
 }
+
+// renderTurnStreamed finishes a turn whose visible assistant text was already
+// written incrementally by the streaming printer. It prints only the parts not
+// streamed (tool calls, tool results and the summary) so the assistant content
+// is not duplicated. When wroteText is false (e.g. the provider is Chat-only
+// and the stream carried no deltas) it falls back to the normal renderer.
+func (r *repl) renderTurnStreamed(res wire.SendMessageResponse, wroteText bool) {
+	if !wroteText {
+		r.renderTurn(res)
+		return
+	}
+	start := -1
+	for i := len(res.Messages) - 1; i >= 0; i-- {
+		if res.Messages[i].Role == llm.RoleUser {
+			start = i
+			break
+		}
+	}
+	names := make(map[string]string)
+	if start >= 0 {
+		for _, m := range res.Messages[start+1:] {
+			switch m.Role {
+			case llm.RoleAssistant:
+				for _, tc := range m.ToolCalls {
+					if tc.ID != "" {
+						names[tc.ID] = tc.Name
+					}
+					fmt.Fprintln(r.out, formatToolCall(tc))
+				}
+			case llm.RoleTool:
+				fmt.Fprintln(r.out, formatToolResult(m, names))
+			case llm.RoleUser:
+				// Already displayed by the streamed text deltas.
+			default:
+				if m.Content != "" {
+					fmt.Fprintf(r.out, "[%s] %s\n", m.Role, m.Content)
+				}
+			}
+		}
+	}
+	if res.ToolCalls > 0 {
+		fmt.Fprintf(r.out, "[%d tool call(s), %d step(s), %d tokens]\n", res.ToolCalls, res.Steps, res.Usage.TotalTokens)
+	}
+}

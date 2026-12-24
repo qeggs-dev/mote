@@ -80,3 +80,44 @@ type Provider interface {
 
 // HasToolCalls reports whether the message requests one or more tools.
 func (m Message) HasToolCalls() bool { return len(m.ToolCalls) > 0 }
+
+// StreamEventType identifies one incremental event from a provider stream.
+type StreamEventType string
+
+const (
+	// StreamReasoningDelta carries a fragment of the model's reasoning/thinking text.
+	StreamReasoningDelta StreamEventType = "reasoning_delta"
+	// StreamTextDelta carries a fragment of the assistant's visible text.
+	StreamTextDelta StreamEventType = "text_delta"
+	// StreamToolCallDelta announces a tool call or appends argument text to it.
+	// Index identifies the call within the response; ID and Name are populated
+	// when the provider supplies them. Delta holds an argument fragment.
+	StreamToolCallDelta StreamEventType = "tool_call_delta"
+)
+
+// StreamEvent is one incremental streaming chat-completion event.
+type StreamEvent struct {
+	Type  StreamEventType `json:"type"`
+	Index int             `json:"index,omitempty"`
+	ID    string          `json:"id,omitempty"`
+	Name  string          `json:"name,omitempty"`
+	Delta string          `json:"delta,omitempty"`
+}
+
+// StreamingProvider is an optional extension of Provider. ChatStream behaves
+// like Chat but reports incremental reasoning, text and tool-call deltas through
+// emit before returning the same complete Response. Implementations must stop
+// promptly when ctx is cancelled or when emit returns an error.
+type StreamingProvider interface {
+	ChatStream(ctx context.Context, req Request, emit func(StreamEvent) error) (Response, error)
+}
+
+// ChatStream calls the provider's streaming API when it implements
+// StreamingProvider and transparently falls back to the non-streaming Chat
+// method for Chat-only providers. emit may be nil.
+func ChatStream(ctx context.Context, p Provider, req Request, emit func(StreamEvent) error) (Response, error) {
+	if sp, ok := p.(StreamingProvider); ok {
+		return sp.ChatStream(ctx, req, emit)
+	}
+	return p.Chat(ctx, req)
+}
