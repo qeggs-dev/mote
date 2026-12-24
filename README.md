@@ -12,7 +12,7 @@ mote 用 Go 编写：同一个二进制按 `--role` 参数加载 Starter、Host�
 - **Agent 核心**：OpenAI 兼容 `/chat/completions` Provider、受限的工具调用循环、会话持久化；配置（base URL、模型、API Key）存储在 SQLite 中。
 - **APPEND_ONLY Session Log**：schema v3 把每一轮的事件追加到 `session_log`（思维链、assistant 内容、tool/call、tool/result）；模型上下文只加载 model-visible 投影（不含思维链），其余按需查数据库。
 - **文件工具**：`list_dir`、`read_file`、`write_file`、`edit_file`，限定在 Host 的工作目录内，原子写回；每次调用必须带 `description` 操作描述，工具结果带 `Purpose:` 行。
-- CLI Client：启动时摘要模型配置状态；`/config`、`/sessions`、`/new`、`/use`、`/history`、普通文本对话；每轮展示工具调用与结果摘要。
+- CLI Client：默认在交互 TTY 上提供对话优先的全屏多行输入框（Enter 发送、Ctrl+J / Shift+Enter 换行、`/` 开头执行斜杠命令、Tab 补全与候选、`?` 快捷键面板、Thinking spinner 与中断）；Esc 进入 NORMAL 模态（类 Vim 键位：h/j/k/l、dd、yy/p、u…）；启动时摘要模型配置；`/config`、`/sessions`、`/new`、`/use`、`/history`、`/status`、`/version` 等命令与旧版一致；每轮展示工具调用与结果摘要；`--cli-vim=false` 或非 TTY 回退原有逐行界面。
 - WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史）、LLM 配置表单；工具调用与结果合并折叠、思维链折叠，折叠摘要显示模型填写的操作描述，卡片更单调且为直角；亮白/暗色主题沿用 DSH 的语义配色、细边框与系统字体栈；输入区下方有 DSH 风格会话统计栏（轮/步、平均 tok/s、输入与缓存命中率、总计、最近上下文 token）；界面 i18n 支持 12 种常见语言（顶栏切换、自动检测、记住选择）；设置中心管理协议（OpenAI 兼容 / Anthropic / Gemini）、API Key、思考强度、自定义系统提示词、亮暗/跟随系统主题、密码与锁定；支持发送中插话、Session Log 导出；设置密码后可锁定 Host 并整个文件加密数据库（未设密码不加密）；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。
 - MCP stdio 客户端库（JSON-RPC 2.0、initialize、tools/list、tools/call）已实现；尚未接入 Host。
 - 纯 Go 依赖（含 SQLite），`CGO_ENABLED=0` 可静态构建。
@@ -31,14 +31,20 @@ go build -o mote ./cmd/mote
 ## 快速开始
 
 ```sh
-# 默认在当前目录创建 mote.db，启动 Host 与 CLI Client
+# 默认在当前目录创建 mote.db，启动 Host 与交互式 CLI Client（TTY）
 ./mote
 
+# TTY 默认是对话优先的输入框 ❯：Enter 发送，/ 开头是斜杠命令，Tab 补全。
+# Ctrl+J 换行（Shift+Enter 视终端支持，或 \ + Enter）；Esc 进入 NORMAL 模态；? 看键位。
+
 # 配置一个 OpenAI 兼容端点（API Key 只写入 SQLite，不进入输出）
-mote> /config set https://api.openai.com/v1 <model> <api-key>
+/config set https://api.openai.com/v1 <model> <api-key>
 
 # 直接输入自然语言；Agent 可调用文件工具修改当前工作目录中的文件
-mote> Read hello.txt and replace world with mote
+Read hello.txt and replace world with mote
+
+# 想用原来的逐行界面（mote> 提示符）
+./mote --cli-vim=false
 
 # 同一 cwd 下的另一个数据库，两个实例可并行
 ./mote --db scratch.db
@@ -53,12 +59,36 @@ mote> Read hello.txt and replace world with mote
 ./mote --client none
 ```
 
-CLI 命令：`/config`、`/sessions`、`/new`、`/use`、`/history`、`/status`、`/version`、`/help`、`/quit`。
+CLI 命令：`/config`、`/sessions`、`/new`、`/use`、`/history`、`/status`、`/version`、`/help`、`/quit`（`/exit` 别名）。管道与重定向自动使用逐行模式。
+
+### CLI 快捷键
+
+TTY 默认输入框（对话优先）；完整键位、边界与终端差异见 [docs/cli.md](docs/cli.md)。
+
+| 输入框 | 作用 |
+| --- | --- |
+| `Enter` | 发送；以 `/` 开头的输入改为执行斜杠命令 |
+| `Ctrl+J` / `Shift+Enter` / `\` + `Enter` | 输入多行（Ctrl+J 与 `\`+Enter 所有终端可用） |
+| `Tab` | 补全 `/` 命令，重复 Tab 轮换候选 |
+| `↑`/`↓`, `Ctrl+P`/`Ctrl+N` | 多行光标移动；首/末行翻历史 |
+| `Ctrl+A`/`E`, `Ctrl+K`/`U`/`W`, `Ctrl+Y` | 行首尾、删除、粘贴删除内容 |
+| `Esc` / `Ctrl+C` / `Ctrl+D` | 进入 NORMAL / 清空或中断、再按退出 / 删除字符、空输入两次退出 |
+| `?` · `PageUp`/`PageDown` | 空输入时开关快捷键面板 · 滚动记录 |
+
+| NORMAL 模态（Esc 进入，`i`/`a` 返回） | 作用 |
+| --- | --- |
+| `i a I A o O` | 进入 INSERT（光标前/后、行首/行尾、下/上开行） |
+| `h j k l`, `0 ^ $`, `w b e`, `gg G` | 移动：行内、行首尾、词、首末行 |
+| `x X D dd dw d$ d0`, `C S cc s`, `r{char}`, `J` | 删除 / 修改 / 替换 / 合并行 |
+| `yy`, `p`/`P`, `u`, `/` | 复制行、粘贴、撤销、进入 INSERT 并插入 `/` |
+
+> 管道/重定向/测试自动保持逐行界面；`--cli-vim=false` 可强制回退；直接 `--role client-cli` 时等价开关是 `MOTE_CLI_VIM=0`。
 
 ## 文档索引
 
 - [架构](docs/architecture.md)：角色、进程树、Agent 回路、文件工具与 MCP 客户端。
 - [HTTP 协议](docs/protocol.md)：`/version`、配置、会话、对话与鉴权。
+- [CLI 交互式输入与 NORMAL 模态键位](docs/cli.md)：对话优先的全屏输入框、斜杠命令补全、多行编辑、NORMAL 模态与 `--cli-vim`。
 - [WebUI 客户端与浏览器 API](docs/webui.md)：cookie 登录、同源写校验、界面行为与快捷键。
 - [数据库](docs/database.md)：schema v3、迁移、独占与元数据。
 - [会话日志](docs/session-log.md)：APPEND_ONLY `session_log`、事件类型、model-visible 投影与审计查询。

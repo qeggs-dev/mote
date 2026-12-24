@@ -29,10 +29,33 @@ func TestVersionAndHelp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"--role", "--db", "--client", "starter"} {
+	for _, want := range []string{"--role", "--db", "--client", "starter", "--cli-vim", "Shift+Enter", "Ctrl+J", "NORMAL modal", "docs/cli.md"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help missing %q: %s", want, out)
 		}
+	}
+}
+
+func TestCLIVimFlagAndEnv(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"", true}, {"1", true}, {"true", true}, {"on", true},
+		{"0", false}, {"false", false}, {"OFF", false}, {"classic", false},
+	}
+	for _, tc := range cases {
+		if got := cliVimFromEnv(tc.raw); got != tc.want {
+			t.Errorf("cliVimFromEnv(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+	// --cli-vim=false must be accepted; the client role then fails only on
+	// missing host environment, not as an unknown flag.
+	t.Setenv("MOTE_HOST_URL", "")
+	t.Setenv("MOTE_HOST_TOKEN", "")
+	_, _, err := runApp(t, "--role", "client-cli", "--cli-vim=false")
+	if failure.CodeOf(err) != failure.EnvMissing {
+		t.Fatalf("--role client-cli --cli-vim=false: code=%s err=%v", failure.CodeOf(err), err)
 	}
 }
 

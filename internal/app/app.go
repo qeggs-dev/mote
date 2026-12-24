@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/qeggs-dev/mote/internal/clientcli"
 	"github.com/qeggs-dev/mote/internal/clientweb"
@@ -33,12 +34,44 @@ Flags:
   --db PATH       SQLite database file (default "mote.db", relative to cwd)
   --client LIST   Clients to start: cli, web, cli,web, or none (default "cli")
   --role ROLE     Module to load: starter (default), host, client-cli, client-web
+  --cli-vim BOOL  conversational prompt with normal/insert modal editing on TTYs
+                  (default true); --cli-vim=false keeps the classic line mode.
+                  Pipes and tests always use line mode.
   --version       Print application and protocol versions
   -h, --help      Show this help
+
+Interactive prompt (TTY, default):
+  Type and press Enter to send. A line starting with / runs a slash command
+  instead (/help lists commands; Tab completes, Tab again cycles matches).
+  Shift+Enter / Ctrl+J / \ then Enter   insert a newline (Shift+Enter works
+                                       where the terminal reports it; Ctrl+J
+                                       and backslash+Enter work everywhere)
+  Up/Down, Ctrl+P/Ctrl+N               move in multiline input, then history
+  PgUp/PgDn                            scroll the conversation
+  Esc                                  enter NORMAL modal editing, or interrupt a reply
+  Ctrl+C                               clear input (Up recalls), again exits;
+                                       interrupts a running reply
+  Ctrl+D                               delete char at cursor; twice on empty exits
+  Ctrl+A/E, Ctrl+K/U/W, Ctrl+Y         line start/end, kill, paste killed text
+  Tab                                  complete / slash commands; ? (empty) shortcuts
+  NORMAL modal: i a I A o O insert · h j k l move · 0 ^ $ w b e · gg/G
+              x X D dd yy p P C S cc s r{char} u undo · Enter sends · / command
+  Full keymap and details: docs/cli.md
 
 Starter preflights the database, generates a temporary Host token, starts Host
 and passes its loopback URL and token to Clients through environment variables.
 `
+
+// cliVimFromEnv interprets the MOTE_CLI_VIM value Starter passes to the CLI
+// child. Empty/unset means the new interactive prompt; 0/false/off/classic
+// keeps the classic line interface.
+func cliVimFromEnv(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false", "off", "no", "classic":
+		return false
+	}
+	return true
+}
 
 func defaultStreams(s Streams) Streams {
 	if s.Stdin == nil {
@@ -62,6 +95,7 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 	dbPath := fs.String("db", "mote.db", "SQLite database file")
 	clientList := fs.String("client", "cli", "clients to launch")
 	showVersion := fs.Bool("version", false, "print version")
+	cliVim := fs.Bool("cli-vim", true, "interactive conversational prompt with normal/insert modal editing (false = classic line mode)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(streams.Stdout, usageText)
@@ -84,12 +118,13 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 			return err
 		}
 		return starter.Run(ctx, starter.Options{
-			DBPath:  *dbPath,
-			Clients: clients,
-			Stdin:   streams.Stdin,
-			Stdout:  streams.Stdout,
-			Stderr:  streams.Stderr,
-			Env:     os.Environ(),
+			DBPath:        *dbPath,
+			Clients:       clients,
+			Stdin:         streams.Stdin,
+			Stdout:        streams.Stdout,
+			Stderr:        streams.Stderr,
+			Env:           os.Environ(),
+			DisableCLIVim: !*cliVim,
 		})
 	case "host":
 		return host.Run(ctx, host.Options{
@@ -105,6 +140,7 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 			In:      streams.Stdin,
 			Out:     streams.Stdout,
 			Err:     streams.Stderr,
+			Classic: !*cliVim || !cliVimFromEnv(os.Getenv("MOTE_CLI_VIM")),
 		})
 	case "client-web":
 		return clientweb.Run(ctx, clientweb.Options{

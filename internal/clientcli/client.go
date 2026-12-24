@@ -3,6 +3,7 @@ package clientcli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -22,6 +23,12 @@ type Options struct {
 	In      io.Reader
 	Out     io.Writer
 	Err     io.Writer
+
+	// Classic disables the interactive conversational prompt (with its
+	// NORMAL modal editing) and keeps the original line-oriented interface.
+	// Streams that are not interactive TTYs always use line mode regardless
+	// of this flag.
+	Classic bool
 }
 
 type repl struct {
@@ -33,7 +40,9 @@ type repl struct {
 }
 
 // Run connects to a Host, prints its status and reads commands or chat input
-// from In until /quit, /exit or EOF.
+// from In until /quit, /exit or EOF. On interactive terminals the default
+// interface is the full-screen conversational prompt with NORMAL modal
+// editing (unless Classic is set); pipes and tests keep the classic line loop.
 func Run(ctx context.Context, opts Options) error {
 	if opts.In == nil {
 		opts.In = os.Stdin
@@ -65,8 +74,21 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(opts.Out, "mote %s connected to host %s (protocol %s, schema %d, pid %d)\n", version.App, v.Version, v.Protocol, st.SchemaVersion, st.PID)
-	fmt.Fprintln(opts.Out, "Type /help for commands, or type a message to start chatting.")
+
+	useVim := !opts.Classic && isInteractiveTTY(opts.In, opts.Out)
+	startupOut := opts.Out
+	var startup bytes.Buffer
+	if useVim {
+		startupOut = &startup
+	}
+	flushStartup := func() {
+		if useVim {
+			_, _ = opts.Out.Write(startup.Bytes())
+		}
+	}
+
+	fmt.Fprintf(startupOut, "mote %s connected to host %s (protocol %s, schema %d, pid %d)\n", version.App, v.Version, v.Protocol, st.SchemaVersion, st.PID)
+	fmt.Fprintln(startupOut, "Type /help for commands, or type a message to start chatting.")
 
 	// Show whether the endpoint is ready without ever printing the API key.
 	// Only a lost Host aborts startup here; other config errors are warnings so
@@ -74,16 +96,38 @@ func Run(ctx context.Context, opts Options) error {
 	cfg, cfgErr := api.GetConfig(ctx)
 	switch {
 	case cfgErr == nil:
-		printConfigSummary(opts.Out, cfg)
+		printConfigSummary(startupOut, cfg)
 	case ctx.Err() != nil:
+		flushStartup()
 		return nil
 	case failure.CodeOf(cfgErr) == failure.HostUnreachable:
+		flushStartup()
 		return cfgErr
 	default:
-		fmt.Fprintf(opts.Err, "warning: could not read LLM config: %v\n", cfgErr)
+		warning := fmt.Sprintf("warning: could not read LLM config: %v\n", cfgErr)
+		fmt.Fprint(opts.Err, warning)
+		if useVim {
+			fmt.Fprint(&startup, warning)
+		}
 	}
 
 	r := &repl{ctx: ctx, api: api, out: opts.Out, errOut: opts.Err}
+	if useVim {
+		handled, vimErr := runVimSession(ctx, r, opts, startup.String())
+		if handled {
+			return vimErr
+		}
+		// Terminal setup failed before the UI drew anything: behave exactly
+		// like the classic client.
+		flushStartup()
+	}
+	return runLineSession(ctx, r, opts)
+}
+
+// runLineSession is the original line-oriented interface: one line is either a
+// slash command or a chat message. It is also the automatic fallback for
+// non-TTY streams and for --cli-vim=false.
+func runLineSession(ctx context.Context, r *repl, opts Options) error {
 	interactive := isTerminal(opts.In)
 	lines := make(chan string)
 	scanErr := make(chan error, 1)

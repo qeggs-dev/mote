@@ -25,6 +25,16 @@ const helpText = `Commands:
 Any other non-empty text is sent to the Agent; the selected session is created
 automatically on the first message. File tools can read, write and edit files
 inside the Host working directory.
+
+Interactive prompt (TTY, --cli-vim=true):
+  Type and press Enter to send. A line starting with / runs a command instead;
+  Tab completes / commands (repeat Tab cycles). Shift+Enter, Ctrl+J, or a trailing
+  \ then Enter inserts a newline. Up/Down move in multiline input, then history.
+  Esc enters NORMAL modal editing or interrupts a reply; Ctrl+C clears input (again exits);
+  Ctrl+D deletes the char after the cursor (twice on empty exits); ? on empty
+  input shows the shortcut panel. Full keymap: docs/cli.md.
+NORMAL mode: i a I A o O insert; h j k l move; 0 ^ $ w b e; gg G; x X D dd;
+  yy p P; C S cc s; r{char}; J; u undo; / inserts / in INSERT; Enter sends.
 `
 
 const configUsage = "usage: /config [show] | /config set URL MODEL [KEY] | /config set FIELD VALUE"

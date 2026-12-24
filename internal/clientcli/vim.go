@@ -1,0 +1,637 @@
+package clientcli
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// editMode is the prompt editing mode. INSERT is the default conversational
+// "just type" state; NORMAL adds modal motions on the same text.
+type editMode int
+
+const (
+	modeInsert editMode = iota
+	modeNormal
+)
+
+func (m editMode) badge() string {
+	if m == modeNormal {
+		return "NORMAL · 模态"
+	}
+	return "INSERT · 输入"
+}
+
+type cliEffectKind int
+
+const (
+	effectNone cliEffectKind = iota
+	effectCommand
+	effectChat
+	effectExit
+)
+
+type cliEffect struct {
+	kind cliEffectKind
+	text string
+}
+
+const (
+	ctrlCExitWindow   = 2 * time.Second
+	ctrlDExitWindow   = 800 * time.Millisecond
+	maxHistory        = 500
+	maxUndo           = 200
+	spinnerInterval   = 120 * time.Millisecond
+	busyHint          = "Esc / Ctrl+C 中断"
+	scrollOnNewOutput = 0
+)
+
+// vimUI is the pure-ish interactive prompt state machine. It never touches the
+// network or a terminal directly: handleKey returns small effects that the
+// event loop executes, and renderFrame turns the state into an ANSI frame.
+type vimUI struct {
+	width, height int
+	mode          editMode
+	buf           editBuffer
+	goalX         int // desired column for repeated Up/Down, -1 = derive
+
+	log    *logView
+	scroll int
+
+	hist         []string
+	histIdx      int // -1 while editing the live draft
+	histDraft    string
+	clearedDraft string
+
+	killRing string
+	yankLine string
+	hasYank  bool
+	pending  string
+	undo     []editBuffer
+
+	completeCycle []slashCommand
+	completeIdx   int
+	hasComplete   bool
+
+	stash     editBuffer
+	hasStash  bool
+	stashMode editMode
+
+	busy         bool
+	activeSeq    int
+	nextSeq      int
+	cancelActive context.CancelFunc
+	spin         int
+	started      time.Time
+	pendingText  string
+
+	flash     string
+	showHelp  bool
+	lastCtrlC time.Time
+	lastCtrlD time.Time
+	now       func() time.Time
+}
+
+func newVimUI(width, height int, log *logView) *vimUI {
+	if width <= 0 {
+		width = 80
+	}
+	if height <= 0 {
+		height = 24
+	}
+	if log == nil {
+		log = &logView{}
+	}
+	return &vimUI{
+		width:   width,
+		height:  height,
+		mode:    modeInsert,
+		goalX:   -1,
+		log:     log,
+		histIdx: -1,
+		now:     time.Now,
+	}
+}
+
+func (u *vimUI) contentWidth() int {
+	w := u.width - 2
+	if w < 1 {
+		w = 1
+	}
+	return w
+}
+
+// handleKey is the single entry point for decoded key events.
+func (u *vimUI) handleKey(ev keyEvent) cliEffect {
+	if u.showHelp {
+		u.showHelp = false
+		return cliEffect{}
+	}
+	if u.busy {
+		u.handleBusyKey(ev)
+		return cliEffect{}
+	}
+
+	isCtrl := ev.kind == keyCtrl
+	if !(isCtrl && ev.r == 'c') {
+		u.lastCtrlC = time.Time{}
+	}
+	if !(isCtrl && ev.r == 'd') {
+		u.lastCtrlD = time.Time{}
+	}
+	if isCtrl && ev.r == 'c' {
+		return u.pressCtrlC()
+	}
+	if isCtrl && ev.r == 'd' {
+		return u.pressCtrlD()
+	}
+	if ev.kind != keyTab {
+		u.resetCompletion()
+	}
+	u.flash = ""
+
+	switch {
+	case ev.kind == keyPageUp:
+		u.scrollBy(u.pageStep())
+		return cliEffect{}
+	case ev.kind == keyPageDown:
+		u.scrollBy(-u.pageStep())
+		return cliEffect{}
+	case ev.kind == keyCtrl && ev.r == 'l':
+		return cliEffect{}
+	case ev.kind == keyRune && ev.r == '?' && len(u.buf.text) == 0:
+		u.showHelp = true
+		return cliEffect{}
+	}
+	if ev.kind == keyPaste {
+		u.insertPaste(ev.text)
+		return cliEffect{}
+	}
+	if u.mode == modeNormal {
+		return u.handleNormalKey(ev)
+	}
+	return u.handleInsertKey(ev)
+}
+
+func (u *vimUI) handleBusyKey(ev keyEvent) {
+	switch {
+	case ev.kind == keyEsc:
+		u.interrupt()
+	case ev.kind == keyCtrl && ev.r == 'c':
+		u.interrupt()
+	case ev.kind == keyCtrl && ev.r == 'l':
+		// The loop redraws every frame anyway.
+	case ev.kind == keyPageUp:
+		u.scrollBy(u.pageStep())
+	case ev.kind == keyPageDown:
+		u.scrollBy(-u.pageStep())
+	}
+}
+
+// interrupt cancels the in-flight chat request. The stale result is ignored
+// once activeSeq is cleared.
+func (u *vimUI) interrupt() {
+	if u.cancelActive != nil {
+		u.cancelActive()
+	}
+	u.busy = false
+	u.cancelActive = nil
+	u.activeSeq = 0
+	u.spin = 0
+	u.pendingText = ""
+	u.log.append("✻ 已中断回复 · 可继续输入，或 /history 查看已保存内容", logMeta)
+	u.scroll = 0
+	u.flash = "已中断回复"
+}
+
+func (u *vimUI) pressCtrlC() cliEffect {
+	now := u.now()
+	if !u.lastCtrlC.IsZero() && now.Sub(u.lastCtrlC) <= ctrlCExitWindow {
+		return cliEffect{kind: effectExit}
+	}
+	u.lastCtrlC = now
+	u.resetCompletion()
+	u.pending = ""
+	u.goalX = -1
+	if u.buf.String() != "" {
+		u.clearedDraft = u.buf.String()
+		u.buf = editBuffer{}
+		u.histIdx = -1
+		u.histDraft = ""
+		u.flash = "已清空输入 · 再按 Ctrl+C 退出（Up 可找回草稿）"
+		return cliEffect{}
+	}
+	u.flash = "再按一次 Ctrl+C 退出 · Ctrl+D 也可退出"
+	return cliEffect{}
+}
+
+func (u *vimUI) pressCtrlD() cliEffect {
+	if len(u.buf.text) > 0 {
+		u.lastCtrlD = time.Time{}
+		if u.buf.deleteForward() {
+			u.goalX = -1
+		}
+		return cliEffect{}
+	}
+	now := u.now()
+	if !u.lastCtrlD.IsZero() && now.Sub(u.lastCtrlD) <= ctrlDExitWindow {
+		return cliEffect{kind: effectExit}
+	}
+	u.lastCtrlD = now
+	u.flash = "再按一次 Ctrl+D 退出"
+	return cliEffect{}
+}
+
+func (u *vimUI) handleInsertKey(ev keyEvent) cliEffect {
+	switch ev.kind {
+	case keyRune:
+		u.buf.insertRune(ev.r)
+		u.goalX = -1
+	case keyEnter:
+		if u.backslashNewline() {
+			return cliEffect{}
+		}
+		return u.submit()
+	case keyNewline:
+		u.buf.insertRune('\n')
+		u.goalX = -1
+	case keyBackspace:
+		u.buf.backspace()
+		u.goalX = -1
+	case keyDelete:
+		u.buf.deleteForward()
+		u.goalX = -1
+	case keyTab:
+		u.completeSlash()
+	case keyLeft:
+		u.buf.moveLeft()
+		u.goalX = -1
+	case keyRight:
+		u.buf.moveRight()
+		u.goalX = -1
+	case keyUp:
+		u.moveVertical(-1)
+	case keyDown:
+		u.moveVertical(1)
+	case keyHome:
+		u.buf.home()
+		u.goalX = -1
+	case keyEnd:
+		u.buf.end()
+		u.goalX = -1
+	case keyCtrlLeft:
+		u.buf.pos = prevWord(u.buf.text, u.buf.pos)
+		u.goalX = -1
+	case keyCtrlRight:
+		u.buf.pos = nextWord(u.buf.text, u.buf.pos)
+		u.goalX = -1
+	case keyCtrlBackspace:
+		u.killWordBack()
+	case keyAlt:
+		switch ev.r {
+		case 'b':
+			u.buf.pos = prevWord(u.buf.text, u.buf.pos)
+			u.goalX = -1
+		case 'f':
+			u.buf.pos = nextWord(u.buf.text, u.buf.pos)
+			u.goalX = -1
+		case 'd':
+			u.killWordForward()
+		}
+	case keyEsc:
+		u.leaveInsertForNormal()
+	case keyCtrl:
+		switch ev.r {
+		case 'a':
+			u.buf.home()
+			u.goalX = -1
+		case 'e':
+			u.buf.end()
+			u.goalX = -1
+		case 'k':
+			u.killToLineEnd()
+		case 'u':
+			u.killToLineStart()
+		case 'w':
+			u.killWordBack()
+		case 'y':
+			u.yankKill()
+		case 'p':
+			u.historyPrev()
+		case 'n':
+			u.historyNext()
+		case 's':
+			u.stashOrRestore()
+		}
+	}
+	return cliEffect{}
+}
+
+// backslashNewline implements the common "\ then Enter" newline. The
+// backslash immediately before the cursor is replaced by a line break.
+func (u *vimUI) backslashNewline() bool {
+	if u.buf.pos == 0 || u.buf.text[u.buf.pos-1] != '\\' {
+		return false
+	}
+	u.buf.pos--
+	u.buf.deleteForward()
+	u.buf.insertRune('\n')
+	u.goalX = -1
+	return true
+}
+
+// insertPaste adds bracketed-paste contents to the prompt without treating
+// newlines as Enter. Control bytes are dropped; CRLF and CR become LF.
+func (u *vimUI) insertPaste(text string) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	var b strings.Builder
+	for _, r := range text {
+		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f) {
+			b.WriteRune(r)
+		}
+	}
+	u.buf.insertText(b.String())
+	u.goalX = -1
+	u.pending = ""
+	u.flash = ""
+}
+
+func (u *vimUI) leaveInsertForNormal() {
+	u.mode = modeNormal
+	u.pending = ""
+	u.goalX = -1
+	if u.buf.pos > 0 && u.buf.text[u.buf.pos-1] != '\n' {
+		u.buf.pos--
+	}
+	u.flash = ""
+}
+
+func (u *vimUI) moveVertical(dir int) {
+	rows := promptRows(&u.buf, u.contentWidth())
+	idx := rowIndexForPos(rows, u.buf.pos)
+	if _, ng, moved := moveVisual(&u.buf, rows, idx, dir, u.goalX); moved {
+		u.goalX = ng
+		return
+	}
+	if dir < 0 {
+		u.historyPrev()
+	} else {
+		u.historyNext()
+	}
+}
+
+func (u *vimUI) killToLineEnd() {
+	k := u.buf.deleteToLineEnd()
+	if k != "" {
+		u.killRing = k
+		u.goalX = -1
+	}
+}
+
+func (u *vimUI) killToLineStart() {
+	k := u.buf.deleteToLineStart()
+	if k != "" {
+		u.killRing = k
+		u.goalX = -1
+	}
+}
+
+func (u *vimUI) killWordBack() {
+	k := u.buf.deleteWordBack()
+	if k != "" {
+		u.killRing = k
+		u.goalX = -1
+	}
+}
+
+func (u *vimUI) killWordForward() {
+	k := u.buf.deleteWordForward()
+	if k != "" {
+		u.killRing = k
+		u.goalX = -1
+	}
+}
+
+func (u *vimUI) yankKill() {
+	if u.killRing == "" {
+		u.flash = "没有可粘贴的删除内容（Ctrl+K/U/W 会存入）"
+		return
+	}
+	u.buf.insertText(u.killRing)
+	u.goalX = -1
+}
+
+func (u *vimUI) stashOrRestore() {
+	if len(u.buf.text) > 0 {
+		u.stash = u.buf.clone()
+		u.stashMode = u.mode
+		u.hasStash = true
+		u.buf = editBuffer{}
+		u.goalX = -1
+		u.histIdx = -1
+		u.histDraft = ""
+		u.flash = "已暂存输入 · 空输入时再按 Ctrl+S 恢复"
+		return
+	}
+	if u.hasStash {
+		u.buf = u.stash.clone()
+		u.mode = u.stashMode
+		u.hasStash = false
+		u.goalX = -1
+		u.flash = "已恢复暂存的输入"
+		return
+	}
+	u.flash = "没有暂存的输入 · 有文字时按 Ctrl+S 可暂存"
+}
+
+// submit routes a submitted prompt: a leading "/" is a slash command, anything
+// else is conversation text sent to the Agent. In INSERT mode Enter submits;
+// newlines are inserted by Ctrl+J, Shift+Enter, or a trailing backslash+Enter.
+func (u *vimUI) submit() cliEffect {
+	text := strings.TrimSpace(u.buf.String())
+	if text == "" {
+		u.flash = "输入为空 · 输入消息，或 /help 查看命令"
+		return cliEffect{}
+	}
+	if text == "/" {
+		u.flash = "继续输入命令名（Tab 补全），或按 ? 查看快捷键"
+		return cliEffect{}
+	}
+	u.pushHistory(text)
+	u.histIdx = -1
+	u.histDraft = ""
+	u.clearedDraft = ""
+	u.log.appendUser(text)
+	u.buf = editBuffer{}
+	u.goalX = -1
+	u.pending = ""
+	u.mode = modeInsert
+	u.resetCompletion()
+	u.lastCtrlC = time.Time{}
+	u.lastCtrlD = time.Time{}
+	u.scroll = 0
+	u.flash = ""
+	if strings.HasPrefix(text, "/") {
+		return cliEffect{kind: effectCommand, text: text}
+	}
+	u.pendingText = text
+	return cliEffect{kind: effectChat, text: text}
+}
+
+func (u *vimUI) pushHistory(text string) {
+	if text == "" {
+		return
+	}
+	if len(u.hist) == 0 || u.hist[len(u.hist)-1] != text {
+		u.hist = append(u.hist, text)
+	}
+	if len(u.hist) > maxHistory {
+		u.hist = append([]string(nil), u.hist[len(u.hist)-maxHistory:]...)
+	}
+}
+
+func (u *vimUI) loadBuffer(text string) {
+	u.buf = editBufferFromString(text)
+	u.goalX = -1
+	u.pending = ""
+	u.scroll = 0
+	u.resetCompletion()
+}
+
+func (u *vimUI) historyPrev() {
+	if u.histIdx == -1 && u.buf.String() == "" && u.clearedDraft != "" {
+		text := u.clearedDraft
+		u.clearedDraft = ""
+		u.loadBuffer(text)
+		u.flash = "已找回清空的草稿"
+		return
+	}
+	if len(u.hist) == 0 {
+		u.flash = "没有历史记录"
+		return
+	}
+	if u.histIdx == -1 {
+		u.histDraft = u.buf.String()
+		u.histIdx = len(u.hist) - 1
+	} else if u.histIdx > 0 {
+		u.histIdx--
+	} else {
+		u.flash = "已在最早的历史记录"
+		return
+	}
+	u.loadBuffer(u.hist[u.histIdx])
+}
+
+func (u *vimUI) historyNext() {
+	if u.histIdx == -1 {
+		return
+	}
+	if u.histIdx < len(u.hist)-1 {
+		u.histIdx++
+		u.loadBuffer(u.hist[u.histIdx])
+		return
+	}
+	u.histIdx = -1
+	draft := u.histDraft
+	u.histDraft = ""
+	u.loadBuffer(draft)
+}
+
+func (u *vimUI) resetCompletion() {
+	u.completeCycle = nil
+	u.completeIdx = 0
+	u.hasComplete = false
+}
+
+func (u *vimUI) completeSlash() {
+	matches := slashMatches(u.buf.String())
+	if len(matches) == 0 {
+		u.flash = "Tab 仅用于补全 / 命令"
+		return
+	}
+	text := u.buf.String()
+	if u.hasComplete && u.completeIdx < len(u.completeCycle) &&
+		text == u.completeCycle[u.completeIdx].name {
+		u.completeIdx = (u.completeIdx + 1) % len(u.completeCycle)
+	} else {
+		u.completeCycle = matches
+		u.completeIdx = 0
+		u.hasComplete = true
+	}
+	chosen := u.completeCycle[u.completeIdx]
+	u.buf = editBufferFromString(chosen.name)
+	u.goalX = -1
+	u.flash = fmt.Sprintf("Tab 补全 %s（%d/%d）", chosen.name, u.completeIdx+1, len(u.completeCycle))
+}
+
+func (u *vimUI) scrollBy(delta int) {
+	if delta == 0 {
+		return
+	}
+	u.scroll += delta
+	if u.scroll < 0 {
+		u.scroll = 0
+	}
+	if m := u.maxScroll(); u.scroll > m {
+		u.scroll = m
+	}
+}
+
+func (u *vimUI) pageStep() int {
+	n := u.layout().logRows - 1
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+func (u *vimUI) maxScroll() int {
+	total := len(u.log.renderLines(innerWidth(u.width)))
+	h := u.layout().logRows
+	if total <= h {
+		return 0
+	}
+	return total - h
+}
+
+// finishChat applies an async chat result if it still belongs to the active
+// request. It reports whether the result was applied.
+func (u *vimUI) finishChat(res chatResult) bool {
+	if !u.busy || res.seq != u.activeSeq {
+		return false
+	}
+	u.busy = false
+	u.cancelActive = nil
+	u.activeSeq = 0
+	u.spin = 0
+	if res.output != "" {
+		u.log.appendOutput(res.output)
+	}
+	if res.err != nil {
+		if res.canceled {
+			u.log.append("✻ 已中断回复", logMeta)
+		} else {
+			u.log.append("error: "+res.err.Error(), logError)
+			if u.buf.String() == "" && u.pendingText != "" {
+				u.buf = editBufferFromString(u.pendingText)
+				u.goalX = -1
+			}
+		}
+	}
+	u.pendingText = ""
+	u.scroll = 0
+	return true
+}
+
+func (u *vimUI) elapsed() time.Duration {
+	if !u.busy || u.started.IsZero() {
+		return 0
+	}
+	d := u.now().Sub(u.started)
+	if d < 0 {
+		d = 0
+	}
+	return d
+}

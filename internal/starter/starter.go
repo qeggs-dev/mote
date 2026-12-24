@@ -71,6 +71,10 @@ type Options struct {
 	Env             []string
 	StartupTimeout  time.Duration
 	ShutdownTimeout time.Duration
+
+	// DisableCLIVim is passed to the CLI child as MOTE_CLI_VIM=0 so it
+	// keeps the classic line interface instead of the interactive prompt.
+	DisableCLIVim bool
 }
 
 func (o *Options) withDefaults() error {
@@ -147,10 +151,7 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	clientEnv := childenv.Sanitized(opts.Env, map[string]string{
-		"MOTE_HOST_URL":   hp.url,
-		"MOTE_HOST_TOKEN": token,
-	})
+	clientEnv := clientEnvironment(opts.Env, hp.url, token, opts.DisableCLIVim)
 	procs := make([]*clientProcess, 0, len(opts.Clients))
 	events := make(chan clientResult, len(opts.Clients))
 	for _, kind := range opts.Clients {
@@ -210,6 +211,21 @@ func Run(ctx context.Context, opts Options) error {
 		return firstClientErr
 	}
 	return shutdownHost(hp, token, opts.ShutdownTimeout)
+}
+
+// clientEnvironment is the environment handed to every selected Client. The
+// CLI child learns whether to use the interactive prompt from MOTE_CLI_VIM
+// (set by the --cli-vim flag); the token never appears in argv.
+func clientEnvironment(base []string, hostURL, token string, disableCLIVim bool) []string {
+	cliVim := "1"
+	if disableCLIVim {
+		cliVim = "0"
+	}
+	return childenv.Sanitized(base, map[string]string{
+		"MOTE_HOST_URL":   hostURL,
+		"MOTE_HOST_TOKEN": token,
+		"MOTE_CLI_VIM":    cliVim,
+	})
 }
 
 func clientFailure(kind Client, err error) error {

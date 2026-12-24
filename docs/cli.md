@@ -1,0 +1,187 @@
+# CLI 交互式输入与 NORMAL 模态键位
+
+mote 的 CLI Client 在**真正交互的 TTY**（stdin 与 stdout 都是控制台）上默认启用
+对话优先的全屏多行输入框，并保留一套类 Vim 的 NORMAL 模态编辑扩展键
+（不是完整 Vim）；在管道、重定向、测试
+或显式 --cli-vim=false 时回退到经典逐行界面 (mote> )，行为与旧版一致。
+
+交互布局与键位沿用主流终端代理 CLI 的常见约定（Enter 提交、Ctrl+J 换行、
+/ 命令、Esc 中断等）；mote 的界面与任何第三方产品无关，也不是其官方组件。
+
+## 启动与回退
+
+```sh
+./mote                      # TTY 上默认进入交互式输入框
+./mote --cli-vim=false      # 强制使用原有逐行界面
+./mote --client web         # CLI 不在列表里时不会启动 CLI
+./mote | cat                # stdout 不是 TTY：自动逐行界面
+printf '/status\n/quit\n' | ./mote
+```
+
+- --cli-vim 是顶层 app flag，默认 true。--help 列出该参数与快捷摘要。
+- Starter 通过环境变量 MOTE_CLI_VIM=1/0 把它传给 --role client-cli 子进程
+  （不会把主机令牌放进 argv）。直接运行 --role client-cli 时可用
+  MOTE_CLI_VIM=0 ./mote --role client-cli 关闭；--cli-vim=false 也会禁用它。
+- 只有 stdin 与 stdout 都是终端句柄才进入全屏界面；否则无论 flag 如何都走逐行
+  模式。终端初始化（raw 模式 / Windows VT 模式）失败时打印 warning 并自动回退
+  逐行模式，不会把终端留在半截状态。
+- 全屏界面使用备用屏幕（alternate screen）。退出（/quit、/exit、EOF、上下文取消、
+  错误或 panic 路径）时由 defer 恢复：关闭 bracketed paste、恢复光标显示、离开
+  备用屏幕、恢复 Windows 控制台模式或 Linux termios。主屏内容保留。
+- 全屏会话的聊天记录只显示在备用屏幕中，退出后不会写入主屏滚动区；需要保留内容
+  请使用 /history 或 WebUI / Session Log 导出。
+
+## 界面
+
+```text
+ 对话 / 工具调用 / 错误 / 命令输出（可滚动，行宽自适应）
+ ...
+ ────────────────────────────────────────────────────────────────
+ ❯ 输入的消息第一行
+   第二行（多行输入在这里增长，超过上限时随光标滚动）
+ ────────────────────────────────────────────────────────────────
+ ● INSERT · 输入 › CHAT  Enter 发送 · Ctrl+J 换行 · ? for shortcuts      Ln 1/1
+```
+
+- 顶部是 transcript：启动摘要、用户输入回显（❯）、assistant 回答、工具调用
+  （→）与工具结果（←）、斜杠命令输出、错误（红色 error: ...）、中断提示。
+  transcript 会自动换行并可 PageUp/PageDown 滚动；滚回时状态行显示 "↥ 回溯 N 行"。
+- 输入框上方与下方各有一条 ─ 分隔线；首行前缀 ❯，续行两空格；输入框随内容增长，
+  最多 8 行，再长就随光标滚动（首行显示 ↥ 表示上有隐藏行）。
+- **模式标签**在底部状态行最左侧，始终可见：
+  - ● INSERT · 输入：默认输入状态，直接打字即可。
+  - ● NORMAL · 模态：按 Esc 进入的 NORMAL 模态编辑（类 Vim 键位，非完整 Vim）。
+  - 其后是路由标签：CHAT（普通对话）或 COMMAND（当前输入以 / 开头，提交时
+    执行斜杠命令）。两者共用同一个输入框，靠首字符 / 路由，不会互相冲突。
+  - 右侧显示光标所在逻辑行与列（Ln 当前行/总行数 · Col 列；宽度不足时省略 Col
+    或缩成 行:列）。输入框文本按终端宽度自动折行。
+- 输入 / 开头的命令名时，输入框上方出现候选列表（名称 + 说明），支持 Tab 补全。
+- 模型回复期间：状态行变成 braille spinner + "Thinking… 1.2s · Esc / Ctrl+C 中断"，
+  提示文字变为"等待回复中…"，光标隐藏；此时除 Esc、Ctrl+C、PageUp/PageDown、
+  Ctrl+L 外的按键被忽略。回复到达后显示结果，回到 INSERT 输入状态。
+- 空输入时按 ? 打开快捷键面板（覆盖 transcript 区，任意键关闭）。
+- 错误显示在 transcript 的 error 行（红色）。聊天请求失败且输入框仍为空时，
+  失败的那条输入会放回输入框便于重试；主动中断不会回填。
+
+## 默认输入（对话优先）键位
+
+| 按键 | 作用 |
+| --- | --- |
+| Enter | 提交输入：以 / 开头 = 执行斜杠命令；否则把普通文本发送给 Agent |
+| Shift+Enter | 在光标处换行（终端必须发送扩展按键序列，见下） |
+| Ctrl+J | 在光标处换行（所有终端可用） |
+| \ + Enter | 在光标前一个字符是 \ 时按 Enter：删掉该 \ 并在光标处换行（所有终端） |
+| Tab | 补全 / 斜杠命令；再次 Tab 在匹配项间轮换；无候选时提示 |
+| ↑ / ↓ | 在折行/多行输入中移动；已在首/末可视行时翻历史 |
+| Ctrl+P / Ctrl+N | 上一条 / 下一条历史（不先移动光标） |
+| ← / → | 移动光标（可跨行） |
+| Home / End, Ctrl+A / Ctrl+E | 当前逻辑行首 / 行尾 |
+| Backspace / Delete | 删除光标前 / 后的字符；行首/行尾时合并上下行 |
+| Ctrl+K | 删除光标到逻辑行尾；存入 kill ring |
+| Ctrl+U | 删除光标到逻辑行首；在行首再按一次删上一行（跨行连续清空） |
+| Ctrl+W | 删除到前一个空白（保留那个空白；忽略标点，整段路径一次删掉） |
+| Ctrl+Y | 粘贴最近一次 Ctrl+K/U/W 删除的内容 |
+| Ctrl+S | 有文字：暂存并清空输入；空输入：恢复上次暂存的文字与模式 |
+| Ctrl+← / Ctrl+→ | 按词左/右移动（终端发送带修饰键的 CSI 序列时；也可用 Alt+B/F） |
+| Alt+B / Alt+F / Alt+D | 按词后退/前进/删到词尾（仅终端发送 CSI-u 时；否则用 Ctrl+W / Ctrl+←→） |
+| Ctrl+Backspace | 删除前一个词（终端发送 CSI-u 时；普通终端用 Ctrl+W） |
+| PageUp / PageDown | 向上 / 向下滚动 transcript，不移动输入光标 |
+| Esc | 运行中：中断当前回复；空闲时：从 INSERT 进入 NORMAL 模态 |
+| Ctrl+C | 运行中：中断回复。空闲：有输入则清空（Up 可找回草稿）；空输入提示；2 秒内连续第二次退出。其他按键会重置计时 |
+| Ctrl+D | 有输入：删除光标后的字符（同 Delete）；空输入：800ms 内按两次退出 |
+| Ctrl+L | 请求重绘（界面本身在每次状态变化时都会重绘） |
+| ? | 输入为空时开关快捷键面板；有文字时在 INSERT 中就是普通 ? 字符 |
+| 粘贴 | 启用 bracketed paste（ESC[?2004h）；粘贴的换行不会触发提交，CRLF 归一为 LF，控制字符被丢弃 |
+
+### 换行与 Shift+Enter 的终端差异
+
+- Ctrl+J（字节 0x0a）与 \ + Enter 在任何终端都可用（通用的终端换行方式）。
+- Shift+Enter 依赖终端把 Shift+Enter 报成扩展序列。解析器支持：
+  - kitty keyboard protocol / CSI-u：ESC[13;2u（带 event type 的 13;2:1u 也可）；
+  - xterm modifyOtherKeys：ESC[27;2;13~；
+  - 支持 Option/Alt+Enter 换行的终端：CSI-u 的 13;3u 也按换行处理。
+- 不支持扩展键位的终端（例如旧版 Windows Terminal、gnome-terminal）按 Shift+Enter
+  仍可能被当作普通 Enter 提交；请用 Ctrl+J 或 \ + Enter。这是终端扩展键位支持的
+  常见差异。mote 不修改终端配置，不提供 /terminal-setup。
+- CSI-u 的 Ctrl+Enter（13;5u）与 modifyOtherKeys 的 Ctrl+Enter 按 Enter 处理（提交）。
+- 不启用 kitty 键盘协议协商；终端主动发来的上述序列会被正确解析。
+
+## 斜杠命令与补全
+
+- 所有原有命令继续工作：/status、/version、/config [show]、/config set ...、
+  /sessions、/new [title]、/use SESSION-ID、/history、/help、/quit、/exit。
+  /help 仍打印命令表和交互快捷键摘要；未知命令仍返回错误行。
+- 在同一个输入框里：提交前 TrimSpace，然后**首字符是 /** 就调用
+  repl.command（不会发给 Agent）；其他文本一律走 repl.chat（即使文本中间或换行后
+  出现 /status）。仅 "/" 不会提交，会提示继续输入命令名。
+- 输入 / 后出现候选（最多显示全部 10 个命令，终端较矮时用 "还有 N 个" 折叠）。
+  候选只在输入仍是一个 / 开头且不含空白/换行的命令名前缀时显示。
+- Tab：补全到第一个匹配；匹配多个时重复 Tab 在候选间轮换（从上次的候选集合轮换，
+  直到输入其他键）。补全后可按空格继续输入参数，例如 Tab 到 /config 后打
+  空格再输入 set URL MODEL [KEY]。补全不会自动提交。
+- 例：输入 /status 后 Enter → 执行命令；输入 hel/status 或 "/status 是什么意思"
+  后 Enter → 当普通对话发给 Agent（不是命令）。
+- 命令输出写入 transcript，错误写入红色 error 行；/quit /exit 退出并恢复终端。
+- 命令历史与对话共用一份内存历史（最多 500 条，连续相同只记一次）。提交过的
+  斜杠命令也可以按 Up 找回。
+
+## NORMAL 模态（类 Vim 键位）
+
+Esc 从 INSERT 进入 NORMAL（光标如常见模态编辑器那样在行内左移一格；空行或列 0 不动）。
+NORMAL 下 i/a/I/A/o/O 回到 INSERT：
+
+| NORMAL 键 | 作用 |
+| --- | --- |
+| i / a | 光标前 / 后插入（a 在行尾时停在行尾） |
+| I / A | 当前逻辑行首个非空白字符前 / 行尾插入 |
+| o / O | 当前行下方 / 上方新开一行并进入 INSERT |
+| h j k l, ← ↑ ↓ → | 左右不跨行（模态编辑语义）；上下按折行移动，到首/末行再按则翻历史 |
+| 0 ^ $ | 行首 / 首个非空白 / 行尾 |
+| w b e | 下一个词首 / 上一个词首 / 词尾（字母数字下划线为词，标点也按词类分组） |
+| gg / G | 全文开头 / 最后一行行首 |
+| x / X | 删除光标下字符 / 光标前字符（不删换行，行尾 x 无操作） |
+| D | 删除光标到行尾（存入 kill ring） |
+| C | 同 D 后进入 INSERT |
+| dd | 删除当前整行（行存到 yy 寄存器，可用 p/P 粘贴） |
+| dw, d$ , d0 | 删除一个词 / 到行尾 / 到行首（d 是待决 operator） |
+| yy | 复制当前逻辑行到行寄存器（跨行时可 p/P） |
+| p / P | 在当前行之后 / 之前粘贴行寄存器；空输入时直接粘贴该行 |
+| s / S / cc | 替换字符并插入 / 清空当前行并插入（cc 即 S） |
+| r{char} | 用下一个字符替换光标处字符（r 后按 Esc 取消） |
+| J | 把下一行合并到当前行（中间补一个空格，下一行行首空白去掉） |
+| u | 撤销：NORMAL 的每次修改、每次从 NORMAL 进入 INSERT 的会话各算一步（最多 200 步） |
+| 空格 / l | 右移一格（不跨行） |
+| / | 进入 INSERT 并在光标处插入 /（空输入时即打开斜杠命令补全） |
+| Enter | 提交（与 INSERT 一样按 / 路由） |
+| Ctrl+J / Shift+Enter | 在光标处插入换行并进入 INSERT（继续编辑多行草稿） |
+| Tab | 与 INSERT 相同：补全 / 命令 |
+| Esc | 清除未完成的 d/y/c/g/r 前缀；空闲时无其他动作 |
+
+未实现的类 Vim 功能（明确边界）：计数前缀（3j 等）、可视模式 v/V、f/F/t/T、% 括号匹配、
+文本对象（iw/aw 等）、.（重复）、redo（Ctrl+R）、搜索 / 与 Ctrl+R 历史搜索、
+宏、寄存器选择、缩进 << >>、命令 :q（请用 /quit 或 Ctrl+C 退出）。
+NORMAL 里 / 是"插入斜杠进入 INSERT"而不是搜索；Ctrl+C/D/? 等全局键与 INSERT 相同。
+撤销只保留文本与光标快照；不进入 INSERT 的 NORMAL 操作（如 yy）不产生 undo 步。
+
+## 经典逐行界面（回退）
+
+--cli-vim=false、非 TTY（管道、重定向、测试）或终端初始化失败时走原有路径：
+
+- TTY 上提示符是 mote> ，每行一条输入，不能多行编辑（Esc/Ctrl+C 由终端/系统处理）。
+- 以 / 开头走命令，其他走对话；单行 TrimSpace 后发送。输出格式、错误输出到 stderr、
+  配置/会话/历史/状态/版本等行为与旧版一致。
+- 非 TTY 模式与自动化/测试（stdio 管道）完全兼容，不会输出任何 ANSI 控制序列。
+
+## 已知边界与测试
+
+- 历史与撤销只在本次 Client 进程内有效，不跨进程持久化。清空草稿缓冲只保留最近
+  一次；按 Up 可找回（仅保留最近一次的简化实现）。
+- 终端尺寸每 120ms 轮询一次（只在变化时重绘）；不主动监听 SIGWINCH。窗口缩放后
+  自动重新折行。
+- 不支持鼠标、剪贴板图片、行内图片、语法高亮；不提供 /terminal-setup。
+- 不使用任何外部 TUI 库；仅用标准库和 go.mod 中已有的 golang.org/x/sys
+  （Windows 控制台模式、Linux termios/ioctl）。Windows 需要支持 VT 的控制台
+  （Windows 10+ / Windows Terminal）；Linux 为 termios 原始模式。
+- 单元测试不依赖真实 TTY 或网络：internal/clientcli 中的 key 解码/编辑缓冲/
+  状态机/路由/历史/Ctrl+C/中断/渲染/补全测试使用内存 reader/writer 与假时钟；
+  另有非 TTY 回退、终端检测、flag 与环境变量传递的测试。

@@ -10,7 +10,7 @@ go vet ./...
 go test ./... -count=1
 ```
 
-仅用标准库与纯 Go 依赖（`modernc.org/sqlite`）。可验证无 CGO 构建：
+仅用标准库与纯 Go 依赖（`modernc.org/sqlite`；交互终端的 raw 模式/窗口尺寸用已有的 `golang.org/x/sys`）。可验证无 CGO 构建：
 
 ```sh
 CGO_ENABLED=0 go build -o mote ./cmd/mote
@@ -32,7 +32,7 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 | `internal/app` | flag 解析与 `--role` 模块分发 |
 | `internal/starter` | 预检编排、令牌、环境净化、Host/Client 监督与关停 |
 | `internal/host` | Host 生命周期、就绪消息、HTTP API、配置/会话/对话路由、Agent 装配 |
-| `internal/clientcli` | CLI Client：启动配置摘要、命令解析/渲染、配置/会话/聊天/状态命令 |
+| `internal/clientcli` | CLI Client：启动配置摘要、命令解析/渲染、配置/会话/聊天/状态命令；TTY 上默认的对话优先全屏 prompt（键解码、多行编辑缓冲、NORMAL 模态状态机、ANSI 渲染、终端 raw/恢复） |
 | `internal/clientweb` | WebUI Client：回环服务、cookie/CSRF 校验、浏览器 API、内嵌 HTML/JS/CSS |
 | `internal/apiclient` | Host HTTP 客户端：握手、状态、配置、会话、对话、错误映射 |
 | `internal/store` | SQLite 独占打开、schema v1→v2→v3 迁移、append-only `session_log`/设置存取、model-visible 投影 |
@@ -65,6 +65,7 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 - `internal/e2e` 的 `TestMain` 在 Go 临时目录编译一次 `./cmd/mote`；现有测试含 CLI 全链路、预检失败、锁竞争、同 cwd 多数据库，`TestAgentEditsWorkspaceFileThroughCLI`（真实二进制 + CLI + 假 Provider → `edit_file` 改写文件，模型可见 4 条消息 + 5 行完整日志且 reasoning 不进入请求）和 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`（真实 Host 进程 + WebUI 浏览器 API + 假 Provider → 编辑文件，校验 entries、cache usage、duration_ms 与统计栏 DOM 数值）。
 - 可选真实浏览器冒烟：设置 `MOTE_EDGE_PATH`（以及可选的 `MOTE_WEBUI_SCREENSHOT`、`MOTE_EDGE_FORCE_DARK=1`）后只跑该测试；默认测试不依赖浏览器，未设置时该分支不执行。`internal/clientweb/theme_test.go` 校验 DSH 亮白/暗色 token 与旧暖色不得回归。
 - 阶段 8：`internal/llm/anthropic` / `internal/llm/gemini` 用 httptest 测多协议请求/响应/工具调用/thinking/usage cache；`internal/store/encrypt_test.go` 测加解密往返/错密码不改文件/重复加密；`internal/host` 测 config 新字段验证、密码锁定/解锁（含模拟重启与真正 `Run` 加密库启动）、Host 退出重加密、steer 队列/409、Session Log 导出；`internal/clientweb/settings_runtime_test.go` 的 Node mock DOM 覆盖设置保存、主题、锁定屏、插话与导出。
+- 阶段 9：`internal/clientcli` 的 `keys_test.go` / `buffer_test.go` / `vim_test.go` / `vim_render_test.go` / `paste_test.go` / `vim_integration_test.go` 覆盖 ANSI/CSI-u 键解码（含 Shift+Enter、Ctrl+J、bracketed paste）、多行编辑/词移动/折行、模式切换、`/` 命令 vs 对话路由、历史与草稿找回、Ctrl+C/D、思考中中断、斜杠补全、快捷键帮助、状态行渲染与窄终端、滚动、非 TTY 回退和 TTY 检测；`internal/app` 与 `internal/starter` 测 `--cli-vim` flag、MOTE_CLI_VIM 环境变量传递。设计细节见 `docs/cli.md`。
 - 测试里的错误码断言用 `failure.CodeOf`；不要匹配 message 文本。
 
 ## 加入新的角色模块

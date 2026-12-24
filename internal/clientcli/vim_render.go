@@ -1,0 +1,501 @@
+package clientcli
+
+import (
+	"fmt"
+	"strings"
+)
+
+const (
+	ansiReset   = "\x1b[0m"
+	ansiBold    = "\x1b[1m"
+	ansiDim     = "\x1b[2m"
+	ansiRed     = "\x1b[31m"
+	ansiCyan    = "\x1b[36m"
+	ansiYellow  = "\x1b[33m"
+	ansiMagenta = "\x1b[35m"
+)
+
+func ansi(code, s string) string {
+	if code == "" || s == "" {
+		return s
+	}
+	return code + s + ansiReset
+}
+
+func padRightDisplay(s string, width int) string {
+	d := displayWidth(s)
+	if d >= width {
+		return truncateDisplay(s, width)
+	}
+	return s + strings.Repeat(" ", width-d)
+}
+
+var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+func (u *vimUI) spinnerFrame() string {
+	if len(spinnerFrames) == 0 {
+		return "*"
+	}
+	if u.spin < 0 {
+		return spinnerFrames[0]
+	}
+	return spinnerFrames[u.spin%len(spinnerFrames)]
+}
+
+func formatElapsed(d interface{ Seconds() float64 }) string {
+	secs := d.Seconds()
+	if secs < 0 {
+		secs = 0
+	}
+	if secs < 10 {
+		return fmt.Sprintf("%.1fs", secs)
+	}
+	return fmt.Sprintf("%.0fs", secs)
+}
+
+func (u *vimUI) isCommandDraft() bool {
+	t := strings.TrimLeft(u.buf.String(), " \t\n")
+	return strings.HasPrefix(t, "/")
+}
+
+// frameLayout describes the vertical split of the screen:
+//
+//	logRows transcript/shortcut rows
+//	sugVisible "/" completion rows
+//	1 top rule
+//	inputVisible input rows
+//	1 bottom rule
+//	1 status line
+type frameLayout struct {
+	width, height int
+	contentWidth  int
+	rows          []promptRow
+	cursorRow     int
+	inputFirst    int
+	inputVisible  int
+	sugVisible    int
+	topRuleRow    int
+	inputStartRow int
+	bottomRuleRow int
+	statusRow     int
+	logRows       int
+}
+
+func (u *vimUI) layout() frameLayout {
+	w := u.width
+	if w < 1 {
+		w = 1
+	}
+	h := u.height
+	if h < 6 {
+		h = 6
+	}
+	cw := w - 2
+	if cw < 1 {
+		cw = 1
+	}
+	rows := promptRows(&u.buf, cw)
+	cur := rowIndexForPos(rows, u.buf.pos)
+
+	sug := 0
+	if !u.showHelp {
+		matches := len(slashMatches(u.buf.String()))
+		maxSug := h/2 - 2
+		if maxSug > len(slashCommands) {
+			maxSug = len(slashCommands)
+		}
+		if maxSug < 0 {
+			maxSug = 0
+		}
+		if matches < maxSug {
+			sug = matches
+		} else {
+			sug = maxSug
+		}
+	}
+
+	avail := h - 3
+	if avail < 2 {
+		avail = 2
+	}
+	if sug > avail-2 {
+		sug = avail - 2
+	}
+	if sug < 0 {
+		sug = 0
+	}
+	avail -= sug
+
+	maxInput := h / 3
+	if maxInput > 8 {
+		maxInput = 8
+	}
+	if maxInput < 1 {
+		maxInput = 1
+	}
+	if maxInput > avail-1 {
+		maxInput = avail - 1
+	}
+	if maxInput < 1 {
+		maxInput = 1
+	}
+	iv := len(rows)
+	if iv > maxInput {
+		iv = maxInput
+	}
+	if iv < 1 {
+		iv = 1
+	}
+	logRows := avail - iv
+	if logRows < 0 {
+		logRows = 0
+	}
+	first := 0
+	if iv < len(rows) {
+		if cur >= iv {
+			first = cur - iv + 1
+		}
+		if max := len(rows) - iv; first > max {
+			first = max
+		}
+		if first < 0 {
+			first = 0
+		}
+	}
+	topRule := logRows + sug
+	inputStart := topRule + 1
+	bottomRule := inputStart + iv
+	status := bottomRule + 1
+	return frameLayout{
+		width: w, height: h, contentWidth: cw, rows: rows, cursorRow: cur,
+		inputFirst: first, inputVisible: iv, sugVisible: sug,
+		topRuleRow: topRule, inputStartRow: inputStart, bottomRuleRow: bottomRule,
+		statusRow: status, logRows: logRows,
+	}
+}
+
+// innerWidth leaves the last terminal column unused so a full-width line plus a
+// trailing EL (erase-to-end) can never erase its last character.
+func innerWidth(w int) int {
+	if w > 1 {
+		return w - 1
+	}
+	return w
+}
+
+func styleLogLine(l renderedLog) string {
+	switch l.kind {
+	case logUser:
+		return ansi(ansiBold, l.text)
+	case logError:
+		return ansi(ansiRed, l.text)
+	case logMeta:
+		return ansi(ansiDim, l.text)
+	case logTool:
+		return ansi(ansiCyan, l.text)
+	default:
+		return l.text
+	}
+}
+
+var helpRawLines = []string{
+	"快捷键 Shortcuts（按任意键关闭）",
+	"",
+	" Enter        发送消息 / 执行以 / 开头的斜杠命令",
+	" Shift+Enter  换行（终端支持时）；Ctrl+J 或 \\ + Enter 在任何终端都可用",
+	" Tab          补全 / 斜杠命令；重复 Tab 轮换匹配项",
+	" ↑ / ↓        多行内移动；到首/末行翻历史（Ctrl+P / Ctrl+N 亦同）",
+	" PgUp / PgDn  滚动对话记录",
+	" Esc          进入 NORMAL；运行中中断当前回复",
+	" Ctrl+C       有输入时清空（Up 可找回），再按退出；运行中中断",
+	" Ctrl+D       删除光标后的字符；空输入按两次退出",
+	" Ctrl+A / E   行首 / 行尾；Ctrl+K/U/W 删除，Ctrl+Y 粘贴删除内容",
+	" Ctrl+S       暂存 / 恢复输入；Alt+B/F/D 词移动（终端发送扩展键位时）",
+	" ?            空输入时开关本帮助",
+	"",
+	"NORMAL 模态（Esc 进入，i/a 返回 INSERT）",
+	" h j k l / 方向键   移动    0 ^ $ 行首/行尾    w b e 词移动",
+	" gg / G             首行/末行     x X D dd 删除     yy p P 复制粘贴",
+	" i a I A o O        进入 INSERT    C S cc s 修改    r 替换    u 撤销",
+	" /                  输入斜杠命令；Enter 发送；Ctrl+J / Shift+Enter 换行",
+	" 以 / 开头的输入 = 斜杠命令（Tab 补全），其他文本发给 Agent。",
+}
+
+func (u *vimUI) helpDisplayLines(width int) []string {
+	var out []string
+	for _, raw := range helpRawLines {
+		out = append(out, wrapDisplay(raw, width)...)
+	}
+	return out
+}
+
+// renderFrame paints every row from the top-left and positions the cursor at
+// the end. It never emits a trailing newline on the last row, so it cannot
+// scroll the screen by accident.
+func (u *vimUI) renderFrame() string {
+	w := u.width
+	if w < 1 {
+		w = 1
+	}
+	h := u.height
+	if h < 6 {
+		h = 6
+	}
+	lay := u.layout()
+	inner := innerWidth(w)
+	lines := make([]string, 0, h)
+
+	if u.showHelp {
+		help := u.helpDisplayLines(inner)
+		if len(help) > lay.logRows {
+			if lay.logRows > 0 {
+				help = append([]string(nil), help[:lay.logRows]...)
+				help[lay.logRows-1] = "… 其余键位见 docs/cli.md"
+			} else {
+				help = nil
+			}
+		}
+		for i := 0; i < lay.logRows; i++ {
+			switch {
+			case i < len(help) && i == 0:
+				lines = append(lines, ansi(ansiBold+ansiCyan, help[i]))
+			case i < len(help):
+				lines = append(lines, help[i])
+			default:
+				lines = append(lines, "")
+			}
+		}
+	} else {
+		logLines := u.log.renderLines(inner)
+		total := len(logLines)
+		maxS := total - lay.logRows
+		if maxS < 0 {
+			maxS = 0
+		}
+		if u.scroll > maxS {
+			u.scroll = maxS
+		}
+		if u.scroll < 0 {
+			u.scroll = 0
+		}
+		start := total - lay.logRows - u.scroll
+		if start < 0 {
+			start = 0
+		}
+		end := start + lay.logRows
+		if end > total {
+			end = total
+		}
+		for i := start; i < end; i++ {
+			lines = append(lines, styleLogLine(logLines[i]))
+		}
+		for len(lines) < lay.logRows {
+			lines = append(lines, "")
+		}
+	}
+
+	if lay.sugVisible > 0 {
+		matches := slashMatches(u.buf.String())
+		shown := lay.sugVisible
+		if shown > len(matches) {
+			shown = len(matches)
+		}
+		for i := 0; i < shown; i++ {
+			if i == shown-1 && len(matches) > shown {
+				msg := fmt.Sprintf("  … 还有 %d 个 · 继续输入筛选 / Tab 补全", len(matches)-(shown-1))
+				lines = append(lines, ansi(ansiDim, truncateDisplay(msg, inner)))
+				continue
+			}
+			c := matches[i]
+			avail := inner - 2 - 10 - 1
+			if avail < 0 {
+				avail = 0
+			}
+			summary := truncateDisplay(c.summary, avail)
+			lines = append(lines, "  "+ansi(ansiBold+ansiCyan, padRightDisplay(c.name, 10))+" "+ansi(ansiDim, summary))
+		}
+	}
+
+	// top rule
+	lines = append(lines, ansi(ansiDim, strings.Repeat("─", inner)))
+
+	empty := len(u.buf.text) == 0
+	placeholder := ""
+	switch {
+	case u.busy:
+		placeholder = "等待回复中…（Esc 或 Ctrl+C 中断）"
+	case u.mode == modeNormal:
+		placeholder = "NORMAL：按 i 或 a 回到 INSERT · ? 查看快捷键"
+	default:
+		placeholder = "输入消息，或 / 使用命令 · Enter 发送 · Esc NORMAL · ? for shortcuts"
+	}
+	for i := 0; i < lay.inputVisible; i++ {
+		ri := lay.inputFirst + i
+		if ri >= len(lay.rows) {
+			lines = append(lines, "")
+			continue
+		}
+		row := lay.rows[ri]
+		prefix := "  "
+		prefixStyled := prefix
+		switch {
+		case row.start == 0:
+			prefix = "❯ "
+			prefixStyled = ansi(ansiBold+ansiCyan, "❯") + " "
+		case i == 0 && lay.inputFirst > 0:
+			prefix = "↥ "
+			prefixStyled = ansi(ansiDim, "↥") + " "
+		}
+		if empty {
+			if i == 0 {
+				phWidth := inner - 2
+				if phWidth < 0 {
+					phWidth = 0
+				}
+				lines = append(lines, prefixStyled+ansi(ansiDim, truncateDisplay(placeholder, phWidth)))
+			} else {
+				lines = append(lines, "")
+			}
+			continue
+		}
+		raw := sanitizeDisplayLine(string(u.buf.text[row.start:row.end]))
+		lines = append(lines, prefixStyled+raw)
+	}
+
+	// bottom rule
+	lines = append(lines, ansi(ansiDim, strings.Repeat("─", inner)))
+	lines = append(lines, u.statusLine(inner))
+
+	for len(lines) < h {
+		lines = append(lines, "")
+	}
+	if len(lines) > h {
+		lines = lines[:h]
+	}
+
+	curRowView := lay.cursorRow - lay.inputFirst
+	if curRowView < 0 {
+		curRowView = 0
+	}
+	if curRowView >= lay.inputVisible {
+		curRowView = lay.inputVisible - 1
+	}
+	rowOnScreen := lay.inputStartRow + curRowView
+	colOnScreen := 2 + cursorX(&u.buf, lay.rows, lay.cursorRow)
+
+	var b strings.Builder
+	b.WriteString("\x1b[?25l\x1b[H")
+	for i, line := range lines {
+		b.WriteString(line)
+		b.WriteString(ansiReset)
+		b.WriteString("\x1b[K")
+		if i < len(lines)-1 {
+			b.WriteString("\r\n")
+		}
+	}
+	if u.busy || u.showHelp {
+		b.WriteString("\x1b[?25l")
+	} else {
+		fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", rowOnScreen+1, colOnScreen+1)
+	}
+	return b.String()
+}
+
+func (u *vimUI) statusLine(w int) string {
+	if w < 1 {
+		return ""
+	}
+	badge := "● " + u.mode.badge()
+	badgeColor := "[1;36m"
+	if u.mode == modeNormal {
+		badgeColor = "[1;35m"
+	}
+	route := "CHAT"
+	routeColor := ansiCyan
+	if u.isCommandDraft() {
+		route = "COMMAND"
+		routeColor = ansiYellow
+	}
+	leftPlain := badge + " › " + route
+	if displayWidth(leftPlain)+2+3 > w {
+		return ansi(badgeColor, truncateDisplay(badge, w))
+	}
+	leftStyled := ansi(badgeColor, badge) + ansi(ansiDim, " › ") + ansi(routeColor, route)
+
+	line, total := u.buf.lineNumber()
+	col := u.buf.col()
+	rights := []string{
+		fmt.Sprintf("Ln %d/%d · Col %d", line, total, col),
+		fmt.Sprintf("Ln %d/%d", line, total),
+		fmt.Sprintf("%d:%d", line, col),
+	}
+
+	var candidates []string
+	hintColor := ansiDim
+	switch {
+	case u.showHelp:
+		candidates = []string{"任意键关闭快捷键面板"}
+	case u.busy:
+		candidates = []string{fmt.Sprintf("%s Thinking… %s · %s", u.spinnerFrame(), formatElapsed(u.elapsed()), busyHint)}
+		hintColor = ansiCyan
+	case u.flash != "":
+		candidates = []string{u.flash}
+		hintColor = ansiYellow
+	case u.scroll > 0:
+		candidates = []string{
+			fmt.Sprintf("↥ 回溯 %d 行 · PgDn 返回最新", u.scroll),
+			"↥ 已回溯",
+		}
+	case u.mode == modeInsert && u.isCommandDraft():
+		candidates = []string{
+			"Enter 执行 / 命令 · Ctrl+J 换行 · Tab 补全 · Esc NORMAL",
+			"Enter 执行 · Tab 补全 · Esc NORMAL",
+			"Enter 执行",
+		}
+	case u.mode == modeInsert:
+		candidates = []string{
+			"Enter 发送 · Ctrl+J 换行 · Esc NORMAL · ? for shortcuts",
+			"Enter 发送 · Ctrl+J 换行 · ? for shortcuts",
+			"Enter 发送 · Ctrl+J 换行",
+			"Enter 发送",
+		}
+	default:
+		candidates = []string{
+			"i/a 输入 · Enter 发送 · h/j/k/l 移动 · ? for shortcuts",
+			"i/a 输入 · Enter 发送 · ? for shortcuts",
+			"i/a 输入 · Enter 发送",
+			"i 输入",
+		}
+	}
+
+	right := rights[len(rights)-1]
+	hint := ""
+	chosen := false
+	for _, r := range rights {
+		avail := w - displayWidth(leftPlain) - 2 - displayWidth(r) - 1
+		if avail < 1 {
+			continue
+		}
+		for _, cand := range candidates {
+			if displayWidth(cand) <= avail {
+				right, hint, chosen = r, cand, true
+				break
+			}
+		}
+		if chosen {
+			break
+		}
+	}
+	if !chosen {
+		avail := w - displayWidth(leftPlain) - 2 - displayWidth(right) - 1
+		if avail > 0 && len(candidates) > 0 {
+			hint = truncateDisplay(candidates[0], avail)
+		}
+	}
+
+	gap := w - displayWidth(leftPlain) - 2 - displayWidth(hint) - displayWidth(right)
+	if gap < 0 {
+		gap = 0
+	}
+	return leftStyled + "  " + ansi(hintColor, hint) + strings.Repeat(" ", gap) + ansi(ansiDim, right)
+}

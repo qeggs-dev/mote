@@ -3,6 +3,7 @@ package starter
 import (
 	"bytes"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -26,6 +27,29 @@ func TestParseClients(t *testing.T) {
 	}
 	if _, err := ParseClients("cli,spaceship"); err == nil {
 		t.Fatal("unknown client was accepted")
+	}
+}
+
+func TestClientEnvironmentCarriesCLIVimChoice(t *testing.T) {
+	base := []string{"KEEP=1", "MOTE_CLI_VIM=stale", "MOTE_HOST_TOKEN=stale", "MOTE_HOST_URL=http://old"}
+	on := clientEnvironment(base, "http://127.0.0.1:43210", "tok", false)
+	joined := strings.Join(on, "\n")
+	if !strings.Contains(joined, "MOTE_CLI_VIM=1") {
+		t.Fatalf("default environment missing MOTE_CLI_VIM=1: %v", on)
+	}
+	if !strings.Contains(joined, "MOTE_HOST_URL=http://127.0.0.1:43210") || !strings.Contains(joined, "MOTE_HOST_TOKEN=tok") {
+		t.Fatalf("host environment missing: %v", on)
+	}
+	if strings.Contains(joined, "stale") || strings.Contains(joined, "MOTE_CLI_VIM=stale") {
+		t.Fatalf("stale MOTE_* values leaked: %v", on)
+	}
+
+	off := clientEnvironment(base, "http://127.0.0.1:43210", "tok", true)
+	if !strings.Contains(strings.Join(off, "\n"), "MOTE_CLI_VIM=0") {
+		t.Fatalf("--cli-vim=false was not passed to the CLI child: %v", off)
+	}
+	if base[1] != "MOTE_CLI_VIM=stale" {
+		t.Fatal("clientEnvironment mutated its input")
 	}
 }
 

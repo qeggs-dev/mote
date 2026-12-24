@@ -33,7 +33,7 @@ Starter (mote [flags])
 
    此后 stdout 不再写业务内容；诊断走 stderr。
 6. Starter 向该 URL 请求 `/version`，校验协议兼容性。
-7. Starter 拉起每个选定的 Client，只传 `--role client-cli` 或 `--role client-web`，通过环境变量传 `MOTE_HOST_URL` 与 `MOTE_HOST_TOKEN`。
+7. Starter 拉起每个选定的 Client，只传 `--role client-cli` 或 `--role client-web`，通过环境变量传 `MOTE_HOST_URL` 与 `MOTE_HOST_TOKEN`；CLI 的交互界面开关 `--cli-vim` 也经环境变量 `MOTE_CLI_VIM=1/0` 传递（见 `docs/cli.md`）。
 8. 所有 Client 正常结束后，Starter 调用 `POST /api/v1/shutdown`，等 Host 优雅退出后关闭数据库；若 Client 失败或超时，Starter 终止剩余进程并返回结构化错误。
 
 所有子进程继承 Starter 的 cwd。Starter 创建子进程环境时会先删除继承的 `MOTE_*` 变量再写入本次实例的值，避免外部预置的旧令牌污染实例。
