@@ -24,6 +24,8 @@ func makeV1Database(t *testing.T) string {
 	p := newDatabase(t)
 	// Reset to a v1-shaped database: drop the v2 objects and their metadata.
 	rawExec(t, p,
+		`DROP TABLE shell_logs`,
+		`DROP TABLE memories`,
 		`DROP TABLE session_log`,
 		`DROP TABLE sessions`,
 		`DROP TABLE settings`,
@@ -79,15 +81,15 @@ func queryRaw(t *testing.T, path, query string, args ...any) [][]string {
 }
 
 func TestSchemaConstants(t *testing.T) {
-	if SchemaVersion != 3 {
-		t.Fatalf("SchemaVersion = %d, want 3", SchemaVersion)
+	if SchemaVersion != 4 {
+		t.Fatalf("SchemaVersion = %d, want 4", SchemaVersion)
 	}
 	if MinSchemaVersion != 1 {
 		t.Fatalf("MinSchemaVersion = %d, want 1", MinSchemaVersion)
 	}
 }
 
-func TestV1DatabaseMigratesToV3(t *testing.T) {
+func TestV1DatabaseMigratesToCurrent(t *testing.T) {
 	p := makeV1Database(t)
 	info, err := Inspect(p)
 	if err != nil {
@@ -100,8 +102,8 @@ func TestV1DatabaseMigratesToV3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(v1): %v", err)
 	}
-	if s.SchemaVersion() != 3 {
-		t.Fatalf("SchemaVersion after migration = %d, want 3", s.SchemaVersion())
+	if s.SchemaVersion() != 4 {
+		t.Fatalf("SchemaVersion after migration = %d, want 4", s.SchemaVersion())
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -110,16 +112,16 @@ func TestV1DatabaseMigratesToV3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.SchemaVersion != 3 {
-		t.Fatalf("post-migration schema = %d, want 3", info.SchemaVersion)
+	if info.SchemaVersion != 4 {
+		t.Fatalf("post-migration schema = %d, want 4", info.SchemaVersion)
 	}
-	if rows := queryRaw(t, p, `SELECT value FROM meta WHERE key = 'schema_version'`); len(rows) != 1 || rows[0][0] != "3" {
+	if rows := queryRaw(t, p, `SELECT value FROM meta WHERE key = 'schema_version'`); len(rows) != 1 || rows[0][0] != "4" {
 		t.Fatalf("meta schema_version = %v", rows)
 	}
-	if rows := queryRaw(t, p, `PRAGMA user_version`); len(rows) != 1 || rows[0][0] != "3" {
+	if rows := queryRaw(t, p, `PRAGMA user_version`); len(rows) != 1 || rows[0][0] != "4" {
 		t.Fatalf("user_version = %v", rows)
 	}
-	for _, table := range []string{"settings", "sessions", "session_log"} {
+	for _, table := range []string{"settings", "sessions", "session_log", "shell_logs", "memories"} {
 		if rows := queryRaw(t, p, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table); len(rows) != 1 {
 			t.Fatalf("table %s missing after migration: %v", table, rows)
 		}

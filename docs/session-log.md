@@ -109,6 +109,12 @@ SELECT json_extract(data, '$.call_id') AS call_id,
  ORDER BY COALESCE(call_seq, result_seq);
 ```
 
+## shell 日志与记忆（schema v4，独立于 session_log）
+
+- **shell 完整输出不在 session_log 里重复保存**：`tool/call` 记录原始参数，`tool/result.content` 记录模型实际看到的文本（包括 `Purpose` 行、`shell_log_id`、元数据与有界预览）。完整 stdout/stderr 字节保存在 schema v4 的 `shell_logs` 表中，由结果里的 `shell_log_id` 关联；可用 `read_shell_log` 按 id 分页读取，或在 Host 退出后直接查 SQLite。会话日志依旧是 append-only 审计主线；删除 session 不会删除 `shell_logs`（日志按执行保留）。
+- **记忆不写进 session_log 的正文**：模型调用 `memory_write` / `memory_search` / `memory_read` / `memory_list` 的 `tool/call` 与 `tool/result` 照常进入日志（用于审计），但 `memories` 表本身是独立、跨 session、跨重启的持久数据，不随 session 删除；它也不会自动进入模型上下文，只有工具结果返回的摘要/内容才进入当轮上下文。表结构与有限接口见 [memory.md](memory.md)。
+- 两者都位于同一个 `mote.db`（schema v4），与 `session_log` 共用连接与事务边界；详见 [database.md](database.md) 与 [tools.md](tools.md)。
+
 ## 迁移（v2 → v3）
 
 旧 `messages` 行按 session 和原 seq 顺序转换并重新编号：`user`→`user/message`；`system`→`system/message`；`assistant`→`assistant/message`，其 `tool_calls` 再展开为 `tool/call` 行；`tool`→`tool/result`；保留原 `created_at` 为 `time`。迁移成功后删除旧 `messages` 表。转换失败时整个 schema 迁移事务回滚，数据库保持 schema v2。v1 数据库依次迁移 v2→v3。

@@ -62,7 +62,7 @@ X-Mote-Protocol: 0.2.0
   "started_at": "2026-01-02T03:04:05Z",
   "version": "0.2.0-dev",
   "protocol": { "major": 0, "minor": 2, "patch": 0 },
-  "schema_version": 3,
+  "schema_version": 4,
   "locked": false,
   "workspace": "C:\\work\\repo"
 }

@@ -187,7 +187,7 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 	}
 
 	code, data := call(http.MethodGet, "/api/ui/status", nil)
-	if code != 200 || !strings.Contains(string(data), `"schema_version":3`) {
+	if code != 200 || !strings.Contains(string(data), `"schema_version":4`) {
 		t.Fatalf("WebUI status = %d %s", code, data)
 	}
 	code, data = call(http.MethodPut, "/api/ui/config", map[string]string{"base_url": llmSrv.URL + "/v1", "model": "web-model", "api_key": "sk-web-secret"})

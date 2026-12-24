@@ -27,6 +27,7 @@ import (
 	"github.com/qeggs-dev/mote/internal/approval"
 	"github.com/qeggs-dev/mote/internal/childenv"
 	"github.com/qeggs-dev/mote/internal/llm"
+	"github.com/qeggs-dev/mote/internal/store"
 	"github.com/qeggs-dev/mote/internal/tool"
 	"github.com/qeggs-dev/mote/internal/workspace"
 )
@@ -39,21 +40,46 @@ const (
 	DefaultTimeout = 30 * time.Second
 	// MaxTimeout is the largest accepted timeout_seconds value.
 	MaxTimeout = 300 * time.Second
-	// DefaultMaxOutputBytes is the per-stream capture limit.
-	DefaultMaxOutputBytes = 64 * 1024
+	// DefaultMaxCaptureBytes is the per-stream hard capture limit. Captured
+	// bytes up to this limit are saved in full to shell_logs. Exceeding it
+	// terminates the command and records truncated=true.
+	DefaultMaxCaptureBytes = 4 << 20
+	// DefaultPreviewBytes is how much of each captured stream is echoed in the
+	// shell tool result. Bytes beyond the preview stay available through
+	// read_shell_log.
+	DefaultPreviewBytes = 64 * 1024
+	// DefaultLogReadLimit is the default per-stream byte limit of read_shell_log.
+	DefaultLogReadLimit = 16 * 1024
+	// MaxLogReadLimit is the largest accepted read_shell_log limit.
+	MaxLogReadLimit = 64 * 1024
 )
+
+// LogSink persists captured shell executions. *store.Store satisfies it.
+type LogSink interface {
+	SaveShellLog(ctx context.Context, entry store.ShellLog) (int64, error)
+}
 
 // Tool implements tool.Tool for shell execution.
 type Tool struct {
 	root           string
 	defaultTimeout time.Duration
 	maxTimeout     time.Duration
+	// maxOutputBytes is the per-stream hard capture limit (0 means
+	// DefaultMaxCaptureBytes). The name is kept from the first shell release.
 	maxOutputBytes int
+	previewBytes   int
+	logs           LogSink
 }
 
 // New returns a shell tool whose workspace root is root. Commands default to
-// running with root as their working directory.
+// running with root as their working directory. This constructor keeps the
+// standalone, non-persistent behavior used by unit tests; the Host uses
+// NewWithLogStore so every executed command is saved to SQLite.
 func New(root string) *Tool { return &Tool{root: root} }
+
+// NewWithLogStore returns a shell tool that saves every executed command's
+// captured stdout/stderr to logs before returning.
+func NewWithLogStore(root string, logs LogSink) *Tool { return &Tool{root: root, logs: logs} }
 
 func (t *Tool) effectiveDefaultTimeout() time.Duration {
 	if t.defaultTimeout > 0 {
@@ -73,7 +99,14 @@ func (t *Tool) effectiveMaxOutput() int {
 	if t.maxOutputBytes > 0 {
 		return t.maxOutputBytes
 	}
-	return DefaultMaxOutputBytes
+	return DefaultMaxCaptureBytes
+}
+
+func (t *Tool) effectivePreview() int {
+	if t.previewBytes > 0 {
+		return t.previewBytes
+	}
+	return DefaultPreviewBytes
 }
 
 // Definition exposes the shell function schema. description is required and
@@ -81,7 +114,7 @@ func (t *Tool) effectiveMaxOutput() int {
 func (t *Tool) Definition() llm.ToolSpec {
 	return llm.ToolSpec{
 		Name:        ToolName,
-		Description: "Run a shell command in the workspace and return its exit code, stdout and stderr. Normal workspace commands run immediately. A cwd outside the workspace, or a command that explicitly references a path outside it (absolute path, .. traversal, ~ or an environment variable), asks the user for approval before running. The command runs via cmd.exe /d /s /c on Windows and /bin/sh -c elsewhere. Output is truncated and the command is killed after timeout_seconds. The external-path check is a heuristic, not an OS sandbox.",
+		Description: "Run a shell command in the workspace and return its exit code, stdout and stderr. Normal workspace commands run immediately. A cwd outside the workspace, or a command that explicitly references a path outside it (absolute path, .. traversal, ~ or an environment variable), asks the user for approval before running. The command runs via cmd.exe /d /s /c on Windows and /bin/sh -c elsewhere. Captured stdout/stderr (up to 4 MiB per stream) are saved to SQLite; the result includes shell_log_id and read_shell_log(id=..., stream=...) pages through the stored text without dumping huge logs. The command is killed after timeout_seconds. The external-path check is a heuristic, not an OS sandbox.",
 		Parameters:  json.RawMessage(shellSchema),
 	}
 }
@@ -237,19 +270,31 @@ func (b *limitedBuffer) String() string {
 	return b.buf.String()
 }
 
+// Bytes returns a copy of the captured prefix of the stream.
+func (b *limitedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...)
+}
+
 func (b *limitedBuffer) Truncated() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.truncated
 }
 
-// run executes one command and renders a model-readable result.
+// run executes one command and renders a model-readable result. Captured
+// stdout and stderr (up to the per-stream hard capture limit) are saved to the
+// configured log sink before returning, including non-zero exits, timeouts,
+// capture truncation and caller cancellation. A caller cancellation still
+// returns ctx.Err().
 func (t *Tool) run(ctx context.Context, cwd, command string, timeout time.Duration) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	stdout := &limitedBuffer{limit: t.effectiveMaxOutput()}
-	stderr := &limitedBuffer{limit: t.effectiveMaxOutput()}
+	captureLimit := t.effectiveMaxOutput()
+	stdout := &limitedBuffer{limit: captureLimit}
+	stderr := &limitedBuffer{limit: captureLimit}
 	var cut atomic.Bool
 	overflow := func() {
 		cut.Store(true)
@@ -294,12 +339,9 @@ func (t *Tool) run(ctx context.Context, cwd, command string, timeout time.Durati
 	pt.Close()
 	duration := time.Since(started)
 
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	// Give the tree-killer a brief moment to finish after Wait returned.
-	killedByTimeout := errors.Is(runCtx.Err(), context.DeadlineExceeded)
+	killedByTimeout := errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 	overflowed := cut.Load()
+	canceled := ctx.Err() != nil
 
 	exitCode := 0
 	if waitErr != nil {
@@ -314,43 +356,83 @@ func (t *Tool) run(ctx context.Context, cwd, command string, timeout time.Durati
 		}
 	}
 
+	stdoutData := stdout.Bytes()
+	stderrData := stderr.Bytes()
+	captureTruncated := stdout.Truncated() || stderr.Truncated()
+
+	// Persist even when the caller cancelled: WithoutCancel detaches the save
+	// from the canceled turn context, and a short timeout bounds the write.
+	logID, saveErr := int64(0), error(nil)
+	if t.logs != nil {
+		saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		logID, saveErr = t.logs.SaveShellLog(saveCtx, store.ShellLog{
+			Command: command, Cwd: cwd, ExitCode: exitCode, TimedOut: killedByTimeout,
+			Truncated: captureTruncated, Stdout: stdoutData, Stderr: stderrData,
+			DurationMs: duration.Milliseconds(),
+		})
+		cancelSave()
+	}
+
+	if canceled {
+		return "", ctx.Err()
+	}
+
 	var b strings.Builder
 	fmt.Fprintf(&b, "exit_code: %d\n", exitCode)
 	fmt.Fprintf(&b, "duration_ms: %d\n", duration.Milliseconds())
 	switch {
 	case overflowed:
-		fmt.Fprintf(&b, "timed_out: false\nnote: command output exceeded the %d-byte per-stream limit; the command was terminated and output was truncated\n", t.effectiveMaxOutput())
+		fmt.Fprintf(&b, "timed_out: false\nnote: command output exceeded the %d-byte per-stream capture limit; the command was terminated and the captured output was truncated\n", captureLimit)
 	case killedByTimeout:
 		fmt.Fprintf(&b, "timed_out: true\nnote: command timed out after %s and was terminated\n", timeout)
 	default:
 		b.WriteString("timed_out: false\n")
 	}
-	b.WriteString("stdout:\n")
-	if s := stdout.String(); s != "" {
-		b.WriteString(s)
-		if !strings.HasSuffix(s, "\n") {
-			b.WriteByte('\n')
-		}
-	} else {
-		b.WriteString("(empty)\n")
+	switch {
+	case t.logs == nil:
+		// Standalone construction without a log sink keeps the legacy result
+		// shape and has no shell_log_id to reference.
+	case saveErr != nil:
+		fmt.Fprintf(&b, "shell_log_id: unavailable\nshell_log_error: %v\n", saveErr)
+	default:
+		fmt.Fprintf(&b, "shell_log_id: %d\n", logID)
+		fmt.Fprintf(&b, "shell_log_view: use read_shell_log(id=%d, stream=\"stdout\"|\"stderr\"|\"both\", offset=0, limit=%d) to page the stored streams (captured bytes: stdout=%d, stderr=%d)\n", logID, DefaultLogReadLimit, len(stdoutData), len(stderrData))
 	}
-	if stdout.Truncated() {
-		fmt.Fprintf(&b, "[stdout truncated at %d bytes]\n", t.effectiveMaxOutput())
-	}
-	b.WriteString("stderr:\n")
-	if s := stderr.String(); s != "" {
-		b.WriteString(s)
-		if !strings.HasSuffix(s, "\n") {
-			b.WriteByte('\n')
-		}
-	} else {
-		b.WriteString("(empty)\n")
-	}
-	if stderr.Truncated() {
-		fmt.Fprintf(&b, "[stderr truncated at %d bytes]\n", t.effectiveMaxOutput())
-	}
+	preview := t.effectivePreview()
+	persisted := t.logs != nil && saveErr == nil
+	writeStreamPreview(&b, "stdout", stdoutData, preview, logID, persisted, stdout.Truncated(), captureLimit)
+	writeStreamPreview(&b, "stderr", stderrData, preview, logID, persisted, stderr.Truncated(), captureLimit)
 	_ = waitErr
 	return b.String(), nil
+}
+
+// writeStreamPreview writes one stdio section of the shell result: up to
+// preview captured bytes, followed by truncation notes that point at the full
+// stored log when persistence is available.
+func writeStreamPreview(b *strings.Builder, name string, data []byte, preview int, logID int64, persisted bool, captureTruncated bool, captureLimit int) {
+	fmt.Fprintf(b, "%s:\n", name)
+	if len(data) == 0 {
+		b.WriteString("(empty)\n")
+	} else {
+		shown := data
+		if preview > 0 && len(shown) > preview {
+			shown = shown[:preview]
+		}
+		b.Write(shown)
+		if len(shown) > 0 && shown[len(shown)-1] != '\n' {
+			b.WriteByte('\n')
+		}
+		if len(shown) < len(data) {
+			if persisted {
+				fmt.Fprintf(b, "[%s preview truncated: showing first %d of %d captured bytes; use read_shell_log(id=%d, stream=%q, offset=%d) to read more]\n", name, len(shown), len(data), logID, name, len(shown))
+			} else {
+				fmt.Fprintf(b, "[%s preview truncated: showing first %d of %d captured bytes]\n", name, len(shown), len(data))
+			}
+		}
+		if captureTruncated {
+			fmt.Fprintf(b, "[%s truncated at %d bytes: per-stream capture limit reached]\n", name, captureLimit)
+		}
+	}
 }
 
 const shellSchema = `{

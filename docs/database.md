@@ -17,17 +17,17 @@ Host 打开数据库时使用 `locking_mode=EXCLUSIVE` 并在启动时开启一�
 
 ## 创建与版本校验
 
-文件不存在或大小为 0 时，Host 在单个事务中初始化 schema 3。`meta` 表是 `WITHOUT ROWID` 的 `(key TEXT PRIMARY KEY, value TEXT NOT NULL)`，当前包含：
+文件不存在或大小为 0 时，Host 在单个事务中初始化 schema 4。`meta` 表是 `WITHOUT ROWID` 的 `(key TEXT PRIMARY KEY, value TEXT NOT NULL)`，当前包含：
 
 | key | 示例 | 含义 |
 |---|---|---|
 | `app_id` | `mote` | 应用标识，必须与 `PRAGMA application_id` 对应 |
-| `schema_version` | `3` | 必须等于 `PRAGMA user_version` |
+| `schema_version` | `4` | 必须等于 `PRAGMA user_version` |
 | `created_at` | `2026-12-24T00:24:41Z` | 创建时间（UTC RFC 3339） |
 
-`PRAGMA application_id = 1836016741`（十六进制 `0x6d6f7465`，即 ASCII `mote`），`PRAGMA user_version = 3`。
+`PRAGMA application_id = 1836016741`（十六进制 `0x6d6f7465`，即 ASCII `mote`），`PRAGMA user_version = 4`。
 
-### schema v3 表
+### schema v3 核心表（v4 保留）
 
 ```sql
 CREATE TABLE settings (
@@ -65,6 +65,39 @@ END;
 - 时间戳为 UTC RFC3339Nano 文本；`Store.AppendLog` 在同一事务中插入一行并更新 `sessions.updated_at`。没有修改或删除单条日志的 API（数据库触发器拒绝 UPDATE）；删除整个 session 会级联删除其日志。
 - 旧的 `messages` 表已由 schema v3 移除；模型上下文由 `ListModelMessages` 从日志投影得到。
 
+### schema v4 新增表
+
+v3→v4 只新增两张表与两个索引，不改旧表或旧行。
+
+```sql
+CREATE TABLE shell_logs (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  command     TEXT NOT NULL,
+  cwd         TEXT NOT NULL,
+  exit_code   INTEGER NOT NULL,
+  timed_out   INTEGER NOT NULL CHECK (timed_out IN (0, 1)),
+  truncated   INTEGER NOT NULL CHECK (truncated IN (0, 1)),
+  stdout      BLOB NOT NULL,
+  stderr      BLOB NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  created_at  TEXT NOT NULL,
+  task_id     TEXT
+);
+CREATE INDEX idx_shell_logs_created_at ON shell_logs(created_at);
+
+CREATE TABLE memories (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  content    TEXT NOT NULL,
+  tags       TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(tags)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_memories_updated_at ON memories(updated_at);
+```
+
+- `shell_logs`：每次 `shell` 工具实际启动的命令在返回前写入一行（成功、非零退出、超时、截断与取消都保存）。`stdout`/`stderr` 是 BLOB 原始字节（可保存非 UTF-8 输出；SQL 中可用 `CAST(stdout AS TEXT)` 查看）。`timed_out` / `truncated` 是 0/1 整数；`truncated=1` 表示触发了**每流 4 MiB 的硬捕获上限**、日志本身可能不完整（返回预览被截断不算）。`task_id` 可空，留给以后的后台任务池。`created_at` 为 UTC RFC3339Nano，`duration_ms` 为命令耗时。只通过 `Store.SaveShellLog/GetShellLog/ListShellLogs` 访问，没有删除/修改 API，也不随 session 删除。详见 [tools.md](tools.md)。
+- `memories`：`content` 原文，`tags` 为 JSON 字符串数组（`json_valid` CHECK），时间列为 UTC RFC3339Nano。只由 `memory_write` / `memory_search` / `memory_read` / `memory_list` 经 `Store.CreateMemory/GetMemory/SearchMemories/ListMemories` 访问（参数化 SQL，无任意 SQL 接口）；详见 [memory.md](memory.md)。
+
 ### 版本校验与迁移
 
 | 情况 | 错误码 |
@@ -72,12 +105,12 @@ END;
 | 文件头不是 `SQLite format 3\0` 或打不开为 SQLite | `DB_NOT_SQLITE` |
 | 是合法 SQLite 但 `application_id` 不是 mote | `DB_NOT_MOTE` |
 | `meta.app_id`、`meta.schema_version` 缺失/不是数字/与 PRAGMA 不一致 | `DB_METADATA_MISMATCH` |
-| `user_version` 大于二进制支持的 schema（`SchemaVersion = 3`） | `DB_SCHEMA_TOO_NEW` |
+| `user_version` 大于二进制支持的 schema（`SchemaVersion = 4`） | `DB_SCHEMA_TOO_NEW` |
 | `user_version` 低于仍可迁移的最老 schema（`MinSchemaVersion = 1`） | `DB_SCHEMA_TOO_OLD` |
 | 无法读取或取独占（被另一实例占用） | `DB_LOCKED` / `DB_PERMISSION` |
 | 文件损坏 | `DB_CORRUPT` |
 
-schema 1 的数据库由新 Host 在事务中迁移到 2，再迁移到 3；schema 2 的数据库直接迁移到 3。v2→v3 把旧 `messages` 行转换为 `session_log` 事件（assistant 的 tool_calls 展开为显式 `tool/call` 行），按每个 session 重新从 1 编号；成功后删除旧表。转换失败会回滚并保持 v2。`Inspect` 对旧 schema 返回原版本号且不报错（允许 Host 之后迁移）；Starter 不迁移。应用版本（`mote <version>`）与 schema 版本互相独立。
+schema 1 的数据库由新 Host 依次在各自事务中迁移到 2、3、4；schema 2 迁移到 3、4；schema 3 直接迁移到 4。v2→v3 把旧 `messages` 行转换为 `session_log` 事件（assistant 的 tool_calls 展开为显式 `tool/call` 行），按每个 session 重新从 1 编号；成功后删除旧表。v3→v4 创建 `shell_logs` 与 `memories` 及它们的索引（`internal/store/schema_v4.go`，函数 `applySchemaV4`）。每一步和 `meta.schema_version` / `PRAGMA user_version` 的更新在同一事务里，转换失败会回滚并保持迁移前版本。`Inspect` 对旧 schema 返回原版本号且不报错（允许 Host 之后迁移）；Starter 不迁移。应用版本（`mote <version>`）与 schema 版本互相独立。
 
 ## 写入与文件形态
 
@@ -88,8 +121,8 @@ schema 1 的数据库由新 Host 在事务中迁移到 2，再迁移到 3；sche
 
 ## 删除全部数据
 
-停止实例（Ctrl+C，或让最后一个 Client 正常退出）后，删除该 cwd 下的 `mote.db` 即可清空全部数据；当前不会生成其他数据文件。不要在一个正在运行的实例上直接删除数据库文件：Windows 上会因仍被打开而失败，其他平台可能让运行中的 Host 继续写已删除的 inode。
+停止实例（Ctrl+C，或让最后一个 Client 正常退出）后，删除该 cwd 下的 `mote.db` 即可清空全部数据；当前不会生成其他数据文件；删除 `mote.db` 同时清空会话、设置、`shell_logs` 与 `memories`。不要在一个正在运行的实例上直接删除数据库文件：Windows 上会因仍被打开而失败，其他平台可能让运行中的 Host 继续写已删除的 inode。
 
 ## 安全边界（刻意选择）
 
-未设置 Host 密码时，所有数据（包括 model API Key、完整日志和思维链）按原设计以明文保存在数据库文件中，不做静态加密。设置密码并锁定或带密码正常退出后，整个数据库文件为 AES-256-GCM 密文（`MOTEDB01` 信封）；解锁后运行的连接使用原路径明文文件，因此仍请依靠文件系统和用户账户权限保护数据库，不要提交数据库或把它放进共享目录。不要手动编辑/复制运行中的数据库；边界说明见 [security.md](security.md)。密码与临时 Host 令牌不写入数据库。
+未设置 Host 密码时，所有数据（包括 model API Key、完整日志、思维链、shell 的 stdout/stderr 与记忆）按原设计以明文保存在数据库文件中，不做静态加密。设置密码并锁定或带密码正常退出后，整个数据库文件为 AES-256-GCM 密文（`MOTEDB01` 信封）；解锁后运行的连接使用原路径明文文件，因此仍请依靠文件系统和用户账户权限保护数据库，不要提交数据库或把它放进共享目录。不要手动编辑/复制运行中的数据库；边界说明见 [security.md](security.md)。密码与临时 Host 令牌不写入数据库。

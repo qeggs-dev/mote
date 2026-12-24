@@ -6,6 +6,7 @@
 package files
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,7 +16,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/qeggs-dev/mote/internal/approval"
 	"github.com/qeggs-dev/mote/internal/llm"
@@ -23,8 +26,18 @@ import (
 	"github.com/qeggs-dev/mote/internal/workspace"
 )
 
-// MaxReadSize is the largest file read_file will return.
+// MaxReadSize is the largest file read_file returns without offset/limit.
 const MaxReadSize = 1 << 20
+
+const (
+	// DefaultReadChunkLines is the number of lines returned when chunk mode is
+	// requested without limit.
+	DefaultReadChunkLines = 200
+	// MaxReadChunkLines is the largest accepted read_file limit.
+	MaxReadChunkLines = 1000
+	// MaxReadChunkBytes bounds the raw bytes of one chunk-mode result.
+	MaxReadChunkBytes = 1 << 20
+)
 
 const (
 	toolListDir   = "list_dir"
@@ -37,6 +50,10 @@ const (
 type Toolkit struct {
 	root string
 	err  error
+
+	// writeMu serializes in-process overwrite/append/edit mutations so a
+	// read-modify-write chunk append cannot lose another call's content.
+	writeMu sync.Mutex
 }
 
 // New returns a Toolkit rooted at root. root is expected to be an absolute
@@ -225,13 +242,15 @@ func (t *listDirTool) Execute(ctx context.Context, args json.RawMessage) (string
 type readFileTool struct{ tk *Toolkit }
 
 type readFileArgs struct {
-	Path string `json:"path"`
+	Path   string `json:"path"`
+	Offset *int   `json:"offset"`
+	Limit  *int   `json:"limit"`
 }
 
 func (t *readFileTool) Definition() llm.ToolSpec {
 	return llm.ToolSpec{
 		Name:        toolReadFile,
-		Description: "Read a UTF-8 text file inside the workspace and return its contents verbatim, without line numbers. The path is relative to the workspace root. Files larger than 1 MiB are rejected.",
+		Description: "Read a text file inside the workspace. Without offset/limit the raw file contents are returned verbatim (no line numbers) and files over 1 MiB are rejected. With offset (1-based line number) and/or limit (1..1000 lines; default 200 in chunk mode) the result is one header line beginning [read_file chunk] followed by a --- separator line and then the raw text of those lines including original line endings. The header reports the line range, total_lines, bytes, next_offset (or none) and byte_limit_hit. For edit_file old_text use only the raw text after the --- line, never the header. An offset beyond the end is an error; offset 1 of an empty file returns an empty chunk.",
 		Parameters:  json.RawMessage(readFileSchema),
 	}
 }
@@ -258,8 +277,25 @@ func (t *readFileTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if info.IsDir() {
 		return "", fmt.Errorf("%q is a directory, not a file", a.Path)
 	}
+	if a.Offset != nil || a.Limit != nil {
+		offset := 1
+		if a.Offset != nil {
+			offset = *a.Offset
+		}
+		if offset < 1 {
+			return "", errors.New("offset must be >= 1 (1-based line number)")
+		}
+		limit := DefaultReadChunkLines
+		if a.Limit != nil {
+			limit = *a.Limit
+		}
+		if limit < 1 || limit > MaxReadChunkLines {
+			return "", fmt.Errorf("limit must be between 1 and %d lines", MaxReadChunkLines)
+		}
+		return readFileChunk(target, a.Path, offset, limit)
+	}
 	if info.Size() > MaxReadSize {
-		return "", fmt.Errorf("file %q is too large (%d bytes); the limit is %d bytes", a.Path, info.Size(), MaxReadSize)
+		return "", fmt.Errorf("file %q is too large (%d bytes); the limit is %d bytes without chunking; pass offset and limit (1-based line numbers) to read it in chunks", a.Path, info.Size(), MaxReadSize)
 	}
 	f, err := os.Open(target)
 	if err != nil {
@@ -271,9 +307,104 @@ func (t *readFileTool) Execute(ctx context.Context, args json.RawMessage) (strin
 		return "", fmt.Errorf("cannot read %q: %w", a.Path, err)
 	}
 	if len(data) > MaxReadSize {
-		return "", fmt.Errorf("file %q is too large; the limit is %d bytes", a.Path, MaxReadSize)
+		return "", fmt.Errorf("file %q is too large (%d bytes); the limit is %d bytes without chunking; pass offset and limit (1-based line numbers) to read it in chunks", a.Path, len(data), MaxReadSize)
 	}
 	return string(data), nil
+}
+
+// readFileChunk streams the file once, keeping at most limit lines and at most
+// MaxReadChunkBytes of raw text. Lines are returned byte-for-byte (including
+// their original newline bytes) so edit_file old_text can match the chunk.
+func readFileChunk(target, displayPath string, offset, limit int) (string, error) {
+	f, err := os.Open(target)
+	if err != nil {
+		return "", fmt.Errorf("cannot read %q: %w", displayPath, err)
+	}
+	defer f.Close()
+	reader := bufio.NewReaderSize(f, 64*1024)
+	lineNo := 0
+	totalLines := 0
+	chunk := &strings.Builder{}
+	chunkBytes := 0
+	chunkLines := 0
+	firstLine, lastLine := 0, 0
+	nextOffset := 0
+	byteLimitHit := false
+	for {
+		line, n, tooLong, rerr := readLineLimited(reader, MaxReadChunkBytes+1)
+		if n > 0 {
+			lineNo++
+			totalLines = lineNo
+			if lineNo >= offset && nextOffset == 0 && !byteLimitHit {
+				switch {
+				case chunkLines >= limit:
+					nextOffset = lineNo
+				case tooLong || chunkBytes+len(line) > MaxReadChunkBytes:
+					if chunkLines == 0 {
+						return "", fmt.Errorf("line %d of %q is %d bytes, exceeding the %d-byte read chunk byte limit; read_file cannot return this line in a chunk", lineNo, displayPath, n, MaxReadChunkBytes)
+					}
+					byteLimitHit = true
+					nextOffset = lineNo
+				default:
+					chunk.Write(line)
+					chunkBytes += len(line)
+					chunkLines++
+					if firstLine == 0 {
+						firstLine = lineNo
+					}
+					lastLine = lineNo
+				}
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return "", fmt.Errorf("cannot read %q: %w", displayPath, rerr)
+		}
+	}
+	if totalLines == 0 {
+		if offset != 1 {
+			return "", fmt.Errorf("offset %d is beyond the end of %q (0 lines)", offset, displayPath)
+		}
+	} else if offset > totalLines {
+		return "", fmt.Errorf("offset %d is beyond the end of %q (%d lines)", offset, displayPath, totalLines)
+	}
+	nextText := "none"
+	if nextOffset > 0 {
+		nextText = strconv.Itoa(nextOffset)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[read_file chunk] path=%q offset=%d limit=%d lines=%d-%d total_lines=%d bytes=%d next_offset=%s byte_limit_hit=%t\n---\n",
+		displayPath, offset, limit, firstLine, lastLine, totalLines, chunkBytes, nextText, byteLimitHit)
+	b.WriteString(chunk.String())
+	return b.String(), nil
+}
+
+// readLineLimited reads one line from r. It retains at most keepLimit bytes in
+// buf (nil when the line is longer) while draining and counting the whole line,
+// so a single huge line cannot exhaust memory. err is io.EOF with the final
+// line's data, like bufio.Reader.ReadBytes.
+func readLineLimited(r *bufio.Reader, keepLimit int) (buf []byte, n int, tooLong bool, err error) {
+	for {
+		frag, rerr := r.ReadSlice('\n')
+		n += len(frag)
+		if !tooLong {
+			if len(buf)+len(frag) > keepLimit {
+				tooLong = true
+				buf = nil
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		if rerr == nil {
+			return buf, n, tooLong, nil
+		}
+		if rerr == bufio.ErrBufferFull {
+			continue
+		}
+		return buf, n, tooLong, rerr
+	}
 }
 
 // ---- write_file ----
@@ -283,12 +414,13 @@ type writeFileTool struct{ tk *Toolkit }
 type writeFileArgs struct {
 	Path    string  `json:"path"`
 	Content *string `json:"content"`
+	Append  bool    `json:"append"`
 }
 
 func (t *writeFileTool) Definition() llm.ToolSpec {
 	return llm.ToolSpec{
 		Name:        toolWriteFile,
-		Description: "Create or overwrite a file inside the workspace with the given content. Missing parent directories are created. The path is relative to the workspace root and must not be the root itself.",
+		Description: "Create, overwrite, or append to a file inside the workspace. By default (append false) the file is overwritten with content. With append true the content is appended atomically to the existing file (or a new file is created), preserving its permission bits; use repeated append calls for large content. Missing parent directories are created, writes are atomic (same-directory temp file + rename), and concurrent in-process writes are serialized so appended chunks are not lost. The path is relative to the workspace root and must not be the root itself.",
 		Parameters:  json.RawMessage(writeFileSchema),
 	}
 }
@@ -317,6 +449,27 @@ func (t *writeFileTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	}
 	if workspace.Same(target, root) {
 		return "", fmt.Errorf("path %q refers to the workspace root; a file path is required", a.Path)
+	}
+	t.tk.writeMu.Lock()
+	defer t.tk.writeMu.Unlock()
+	if a.Append {
+		perm := fs.FileMode(0o644)
+		var existing int64
+		info, err := os.Stat(target)
+		if err == nil {
+			if info.IsDir() {
+				return "", fmt.Errorf("%q is a directory", a.Path)
+			}
+			perm = info.Mode().Perm()
+			existing = info.Size()
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("cannot access %q: %w", a.Path, err)
+		}
+		data := []byte(*a.Content)
+		if err := appendFileAtomic(target, data, perm); err != nil {
+			return "", fmt.Errorf("cannot append to %q: %w", a.Path, err)
+		}
+		return fmt.Sprintf("Appended %d bytes to %q (total %d bytes).", len(data), a.Path, existing+int64(len(data))), nil
 	}
 	perm := fs.FileMode(0o644)
 	info, err := os.Stat(target)
@@ -378,6 +531,8 @@ func (t *editFileTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if err != nil {
 		return "", err
 	}
+	t.tk.writeMu.Lock()
+	defer t.tk.writeMu.Unlock()
 	info, err := os.Stat(target)
 	if err != nil {
 		return "", fmt.Errorf("cannot access %q: %w", a.Path, err)
@@ -448,6 +603,57 @@ func writeFileAtomic(path string, data []byte, perm fs.FileMode) error {
 	return nil
 }
 
+// appendFileAtomic copies the existing file into a same-directory temporary
+// file, appends addition and renames it over path, preserving perm. The caller
+// must hold Toolkit.writeMu so concurrent in-process appends cannot lose data.
+func appendFileAtomic(path string, addition []byte, perm fs.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".mote-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if src, oerr := os.Open(path); oerr == nil {
+		_, cerr := io.Copy(tmp, src)
+		_ = src.Close()
+		if cerr != nil {
+			cleanup()
+			return cerr
+		}
+	} else if !errors.Is(oerr, fs.ErrNotExist) {
+		cleanup()
+		return oerr
+	}
+	if _, err := tmp.Write(addition); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
 const listDirSchema = `{
   "type": "object",
   "properties": {
@@ -474,6 +680,17 @@ const readFileSchema = `{
     "path": {
       "type": "string",
       "description": "Relative path of the file to read, using forward slashes."
+    },
+    "offset": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional 1-based line number to start a chunk read from. Providing offset and/or limit switches to chunk mode; the result has a [read_file chunk] header, a --- line, then raw text. The default is 1."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000,
+      "description": "Optional maximum number of lines in chunk mode (1..1000). Defaults to 200. A chunk also stops early at 1 MiB of raw bytes and reports byte_limit_hit plus next_offset."
     }
   },
   "required": ["description", "path"],
@@ -493,7 +710,11 @@ const writeFileSchema = `{
     },
     "content": {
       "type": "string",
-      "description": "Complete new text content of the file. May be empty."
+      "description": "Text to write or append. May be empty."
+    },
+    "append": {
+      "type": "boolean",
+      "description": "When true, atomically append content to the existing file (creating it if missing) instead of overwriting. Defaults to false. Use repeated append calls to build large files in chunks."
     }
   },
   "required": ["description", "path", "content"],

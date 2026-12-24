@@ -25,6 +25,8 @@ import (
 	"github.com/qeggs-dev/mote/internal/store"
 	"github.com/qeggs-dev/mote/internal/tool"
 	"github.com/qeggs-dev/mote/internal/tools/files"
+	"github.com/qeggs-dev/mote/internal/tools/memory"
+	"github.com/qeggs-dev/mote/internal/tools/search"
 	"github.com/qeggs-dev/mote/internal/tools/shell"
 	"github.com/qeggs-dev/mote/internal/version"
 	"github.com/qeggs-dev/mote/internal/wire"
@@ -33,7 +35,7 @@ import (
 
 const defaultMaxSteps = 16
 
-const defaultSystemPrompt = "You are mote, a small local coding agent running in a workspace directory. Use the provided tools to inspect and edit files and run shell commands inside that workspace. Read before editing, keep changes focused, and briefly report what you changed. Every tool call must include a non-empty, single-line `description` parameter stating the purpose of that call (max 500 characters); tool results begin with a Purpose line. Operations inside the workspace are pre-authorized. Accessing anything outside the workspace requires user approval: explain why in the description and target the exact path or command. A denied approval is a tool error; revise your plan instead of trying to bypass it."
+const defaultSystemPrompt = "You are mote, a small local coding agent running in a workspace directory. Use the provided tools to inspect and edit files and run shell commands inside that workspace. Use glob and grep to search files, read_file offset/limit to read large files in chunks and write_file append to build large files in chunks. Shell results include a shell_log_id: use read_shell_log to page stored stdout/stderr when output is large or the preview was truncated. Use memory_write, memory_search, memory_read and memory_list for durable notes kept in SQLite across sessions and restarts. Read before editing, keep changes focused, and briefly report what you changed. Every tool call must include a non-empty, single-line `description` parameter stating the purpose of that call (max 500 characters); tool results begin with a Purpose line. Operations inside the workspace are pre-authorized. Accessing anything outside the workspace requires user approval: explain why in the description and target the exact path or command. A denied approval is a tool error; revise your plan instead of trying to bypass it."
 
 type api struct {
 	token        string
@@ -635,7 +637,10 @@ func (a *api) buildAgent(ctx context.Context) (*agent.Agent, error) {
 	}
 	fileTools := files.New(a.workdir).Tools()
 	fileRegistry := agent.NewRegistry(fileTools...)
-	parentTools := append(append([]tool.Tool{}, fileTools...), shell.New(a.workdir))
+	parentTools := append(append([]tool.Tool{}, fileTools...), shell.NewWithLogStore(a.workdir, a.store))
+	parentTools = append(parentTools, shell.NewLogTool(a.store))
+	parentTools = append(parentTools, search.New(a.workdir).Tools()...)
+	parentTools = append(parentTools, memory.New(a.store).Tools()...)
 	parentTools = append(parentTools, a.buildSubagentTool(prov, fileRegistry, systemPrompt, budget))
 	registry := agent.NewRegistry(parentTools...)
 	keepRecent := budget.KeepRecentMessages

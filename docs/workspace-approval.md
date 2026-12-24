@@ -69,14 +69,19 @@ type Approver interface {
 - 不再直接拒绝绝对路径或 `../`：先用 `workspace.Resolve` 解析目标；**在 Workspace 内就直接执行**（指向 Workspace 内的绝对路径、`../root/inside` 这类回绕路径都允许）。
 - 目标在 Workspace 外（含经 symlink 逃出）→ `approval.Ask`，请求里 `Tool` 为工具名、`Action` 为 `list`/`read`/`write`/`edit`、`Target` 为解析后的绝对路径、`Description` 是模型给的必填 description、`Reason` 为 "path resolves outside the workspace"、`Workspace` 为根。通过则执行；拒绝/取消/无 approver 则不执行并返回错误。
 - 审批后重新解析并比较目标；目标在审批期间变化 → 拒绝。
-- 仍不允许把 Workspace 根目录本身当写文件目标，读写大小限制（read 1 MiB）、原子写、保留权限位等既有行为不变。
+- 仍不允许把 Workspace 根目录本身当写文件目标。`read_file` 无分片时仍是 1 MiB 上限（超限报错并提示分片），给 `offset`/`limit` 时按 1-based 行号分片（`[read_file chunk]` 元数据头 + `---` + 原始行文本，`next_offset` 翻页）；`write_file` 新增 `append:true`，以同目录临时文件 + rename 原子追加并保留权限位，Toolkit 的 `writeMu` 串行化覆盖/追加/编辑的读改写。详见 [tools.md](tools.md)。
+
+### 搜索工具（`internal/tools/search`）
+
+- `glob`/`grep` 的 `path` 起点解析方式与文件工具相同：用 `workspace.Resolve` 解析，Workspace 内直接执行；解析到 Workspace 外（含 symlink 指向外面）→ `approval.Ask`，`Tool` 为 `glob`/`grep`、`Action:"search"`、`Target` 为解析后的绝对路径、`Description` 为必填 description、`Reason:"search path resolves outside the workspace"`；批准后重新解析并比对目标。
+- 搜索遍历**不跟随任何 symlink**（文件或目录），并跳过 `.git`/`.hg`/`.svn`/`node_modules`（显式起点为该目录时除外）；因此未获批准的路径不可能被 include 或 symlink 间接读取。详见 [tools.md](tools.md)。
 - 没有 approver 的旧单元测试调用语义变成 `UnavailableError`（仍然失败、不产生副作用）。
 
 旧测试 `TestPathConfinement` 中“绝对路径 inside root 应被拒绝”的两条已按新语义更新为成功；其余越界用例（无 approver 时）仍必须失败。
 
 ## shell 工具（`internal/tools/shell`）
 
-模型可见工具名 `shell`。**父 Agent** 的 registry 现在有 6 个工具：四个文件工具 + `shell` + `subagent`；子代理仍只有四个文件工具。
+模型可见工具名 `shell`。**父 Agent** 的 registry 现在有 13 个工具：四个文件工具 + `shell` + `read_shell_log` + `glob` + `grep` + `memory_write` + `memory_search` + `memory_read` + `memory_list` + `subagent`；子代理仍只有四个文件工具（带新的分片参数）。新工具的越界审批与日志/记忆语义见 [tools.md](tools.md) 与 [memory.md](memory.md)。
 
 ### 参数（schema：required、additionalProperties=false、英文参数说明）
 
@@ -92,19 +97,21 @@ type Approver interface {
 - Windows：`cmd.exe /d /s /c "<command>"`，用 `SysProcAttr.CmdLine` 原样传入（避免 Go 默认转义把内嵌引号变成 `\"`；`/s` 会剥掉我们加的外层引号对）。Unix：`/bin/sh -c <command>`。stdin 为 null，非交互。
 - 子进程环境用 `childenv.Sanitized(os.Environ(), nil)`：继承的 **所有 `MOTE_*` 被删除**（包括 `MOTE_HOST_TOKEN` 与预算变量），不会把 Host bearer 泄漏给 shell 子进程；PATH 等正常环境保留。测试用 `set` / `env` 验证 token 不出现在子进程环境。
 - **超时与进程树**：Unix 设置新进程组（Setpgid），超时/取消时 `kill(-pgid, SIGKILL)`；Windows 把子进程放进带 `KILL_ON_JOB_CLOSE` 的 Job Object，超时用 `TerminateJobObject`（taskkill 在某些受限环境会被拒绝），`cmd.exe` 与其子进程（如 ping）都会结束。另有 `WaitDelay` 兜底。父 context 取消返回 `ctx.Err()`，不当正常结果。
-- **输出**：stdout / stderr 各自保留前 64 KiB（`DefaultMaxOutputBytes`）；超过后置 truncated 并取消命令（避免 `yes` 这类无限输出）。返回文本形如：
+- **输出与日志**：stdout / stderr 各自**硬捕获上限 4 MiB**（`DefaultMaxCaptureBytes`），超过后置 `truncated=true` 并终止命令（避免 `yes` 这类无限输出）；写入 `shell_logs` 的是这 4 MiB 内已捕获的完整字节（两流分开的 BLOB）。返回给模型的预览每流默认 `DefaultPreviewBytes = 64 KiB`；预览被截断只是 `[stdout preview truncated: ...]` 并指向 `read_shell_log`，不影响完整捕获落库。Host 通过 `shell.NewWithLogStore(a.workdir, a.store)` 注入 Store，因此每次实际启动的执行（成功、非零退出、超时、截断、ctx 取消）都会写一行 `shell_logs` 并在结果带 `shell_log_id` 与 `shell_log_view` 摘要；结果文本形如：
 
   ```text
   exit_code: 0
   duration_ms: 12
   timed_out: false
+  shell_log_id: 7
+  shell_log_view: use read_shell_log(id=7, stream="stdout"|"stderr"|"both", offset=0, limit=16384) to page the stored streams (captured bytes: stdout=6, stderr=0)
   stdout:
   hello
   stderr:
   (empty)
   ```
 
-  非零退出、超时、输出截断都是**正常返回**的文本结果（带 exit_code / timed_out / note / `[stdout truncated at ...]`），不是 panic/Go error。只有启动失败、参数错误、审批拒绝/取消才返回 error（拒绝会变成 Agent 的 is_error 工具消息）。
+  非零退出、超时、输出截断都是**正常返回**的文本结果（带 exit_code / timed_out / note / `[stdout truncated at ...]` / `[stdout preview truncated: ...]`），不是 panic/Go error。只有启动失败、参数错误、审批拒绝/取消才返回 error（拒绝会变成 Agent 的 is_error 工具消息）。ctx 取消仍返回 `ctx.Err()`，但此前已用脱离取消的短超时上下文保存了已捕获的 stdout/stderr。保存失败时结果带 `shell_log_id: unavailable` 与 `shell_log_error: ...`，命令输出不丢。`read_shell_log` 可按 `shell_log_id`、`stream`、0-based 字节 `offset`/`limit`（默认 16384、最大 65536 每流）分页读取；`truncated=true` 时日志本身在捕获上限处不完整。
 - 原始 `cmd.exe /d /s /c "..."` 与 `/bin/sh -c` 的引用/展开语义由操作系统 shell 决定；命令里包含换行也可执行。
 
 ### 外部访问审批
@@ -172,7 +179,7 @@ type Approver interface {
 
 - `internal/approval`: Ask 阻塞/批准/拒绝/取消/Close、错误 id 不清 pending、只接受一次（并发 32 个 Decide 只 1 个成功）、并发 Ask 得 ErrBusy、id 唯一、description 必填、无 approver 得 ErrUnavailable。
 - `internal/workspace`: Canonical、前缀 sibling、Windows 大小写（条件测试）、symlink 解析、缺失尾部、NUL/空。
-- `internal/tools/files/approval_test.go`: 外部读/写/编辑/list 需审批并显示正确 Request；拒绝不改文件且错误含 description/target；绝对/../回绕到内部免审批；symlink 逃逸需审批；无 approver 失败；ctx 取消；审批期间目标被换掉 → 拒绝。
+- `internal/tools/files/approval_test.go`: 外部读/写/编辑/list 需审批并显示正确 Request；拒绝不改文件且错误含 description/target；绝对/../回绕到内部免审批；symlink 逃逸需审批；无 approver 失败；ctx 取消；审批期间目标被换掉 → 拒绝。`files_chunk_test.go` 另测 `write_file append:true` 外部路径仍需审批；`internal/tools/search/search_test.go` 测 glob/grep 外部起点无 approver 得 ErrUnavailable、批准后的 Request（Tool/Action:"search"/Description/Target）与拒绝、include 不越界；`internal/tools/shell/log_test.go` 测取消/超时/截断后日志仍保存。
 - `internal/tools/shell`: schema 必填/英文说明/additionalProperties、表单校验；Workspace 内 `echo`/读文件/cwd/非零退出免审批；外部路径/cwd 外/../越界/env/tilde 需审批并显示完整 command/target；批准执行、拒绝不执行；超时（1s）杀进程树；大输出截断并终止；`MOTE_*` 从子进程环境剥离；ctx 取消；“`cd sub && cat ../inside.txt`/go test ./.../dir /s /b/URL/重定向`” 不误报；symlink 逃逸、`cd` 追踪、引号/操作符 lexer。
 - `internal/host/approval_test.go`: 无 pending 的 GET/409/非法 body/405；挂起 SendMessage → GET 看到 pending → 错误 id 409 且 pending 保留 → approve 后完成并读到外部文件内容；拒绝 → tool/result `is_error=true` 且 error 含 description/target，模型继续下一步；取消刚 SendMessage → pending 清空、同一 id 过后 409；shell 内/外审批完整链路；子代理审批只出现在父会话；status.workspace 规范路径。
 - `internal/apiclient/approval_test.go`: Get/Decide 请求形状、approve=false 仍显式发送、409→CONFLICT、context 取消、ApprovalContext 的 5 秒默认 deadline 与保留更早 deadline。

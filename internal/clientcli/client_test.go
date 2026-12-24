@@ -259,7 +259,7 @@ func TestRunHelpStatusVersion(t *testing.T) {
 		"connected to host 0.1.0-test",
 		"Commands:", "/config", "/exit",
 		"status: ok",
-		"schema version: 3",
+		"schema version: 4",
 		"host pid: 4242",
 		"host version: 0.1.0-test",
 		"protocol: " + version.Current.String(),

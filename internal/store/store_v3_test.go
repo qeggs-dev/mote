@@ -16,6 +16,8 @@ func makeV2DatabaseWithMessages(t *testing.T) string {
 	t.Helper()
 	p := newDatabase(t)
 	rawExec(t, p,
+		`DROP TABLE shell_logs`,
+		`DROP TABLE memories`,
 		`DROP TABLE session_log`,
 		`CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT NOT NULL, tool_calls TEXT NOT NULL, tool_call_id TEXT NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL)`,
 		`CREATE INDEX idx_messages_session_seq ON messages(session_id, seq)`,
@@ -41,8 +43,8 @@ func TestV2MessagesMigrateToSessionLog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(v2): %v", err)
 	}
-	if s.SchemaVersion() != 3 {
-		t.Fatalf("schema after migration = %d, want 3", s.SchemaVersion())
+	if s.SchemaVersion() != 4 {
+		t.Fatalf("schema after migration = %d, want 4", s.SchemaVersion())
 	}
 	log, err := s.ListLog(ctx, "ses_legacy")
 	if err != nil {

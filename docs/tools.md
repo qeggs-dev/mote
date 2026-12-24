@@ -1,50 +1,144 @@
-# 工具：文件工具与 shell
+# 工具：文件、搜索、shell 日志、记忆与子代理
 
-Host 以 **Workspace**（`--workspace DIR`，缺省为启动 cwd，规范化为绝对且解析 symlink 的目录）为根，通过 `internal/tools/files.New(root).Tools()` 提供四个文件工具，并由 `internal/tools/shell.New(root)` 提供一个 `shell` 工具。它们让模型能读、写、改并执行当前 Workspace 内的操作。父 Agent 的 registry 还注册 `subagent` 委派工具（见 [subagent.md](subagent.md)）；子代理的 registry 只有下面这四个文件工具，不含 `shell` 与 `subagent`。
-
-**Workspace 内的操作直接执行；Workspace 外的访问必须先经用户审批**（详见本文末与 [workspace-approval.md](workspace-approval.md)）。
+Host 以 **Workspace**（`--workspace DIR`，缺省为启动 cwd，规范化为绝对且解析 symlink 的目录）为根。父 Agent 的 registry 注册 **13 个工具**：
 
 | 工具 | 必需参数 | 可选参数 | 行为 |
 |---|---|---|---|
 | `list_dir` | `description` | `path`（相对 root，缺省 `.`） | 按名称排序列出目录条目；目录名带 `/` |
-| `read_file` | `description`、`path` | — | 原样返回文件文本，不加行号；超过 1 MiB 报错 |
-| `write_file` | `description`、`path`、`content` | — | 创建或覆盖文件；root 内缺失的父目录会创建；原子写（同目录临时文件 + rename），保留已有权限位，新文件 0644 |
-| `edit_file` | `description`、`path`、`old_text`、`new_text` | `replace_all`（默认 false） | 精确字面替换；出现 0 次报错；出现多次且未设 `replace_all` 时报错且不修改；成功返回替换次数并原子写回 |
-| `shell` | `description`、`command` | `cwd`（缺省 Workspace 根）、`timeout_seconds`（1..300，缺省 30） | 在 Workspace 运行 shell 命令（Windows `cmd.exe /d /s /c`；Unix `/bin/sh -c`），返回 exit code/stdout/stderr；输出截断、超时杀进程树；外部路径需审批 |
+| `read_file` | `description`、`path` | `offset`、`limit`（1-based 行号分片） | 无分片时原样返回全文（超过 1 MiB 报错）；给 `offset`/`limit` 时返回带元数据头的原始行分片，见下文 |
+| `write_file` | `description`、`path`、`content` | `append`（bool，缺省 false） | 缺省覆盖；`append:true` 原子追加（可多次调用拼大文件）；父目录自动创建；保留权限位 |
+| `edit_file` | `description`、`path`、`old_text`、`new_text` | `replace_all`（默认 false） | 精确字面替换；0 次报错；多次且未设 `replace_all` 报错且不修改；原子写回 |
+| `glob` | `description`、`pattern` | `path`、`limit`（默认 200，最大 2000） | 按文件名 glob 查找，返回排序的 Workspace 相对路径；见下文 |
+| `grep` | `description`、`pattern`（Go RE2） | `path`、`include`、`limit`（默认 100，最大 1000）、`case_sensitive`（默认 true） | 搜内容，返回 `path:line:col: 摘要`；跳过二进制/超大文件/超长行；见下文 |
+| `shell` | `description`、`command` | `cwd`、`timeout_seconds`（1..300，缺省 30） | 在 Workspace 运行命令；stdout/stderr 分开捕获并自动存入 SQLite `shell_logs`；输出预览有界，可用 `read_shell_log` 分页读完整日志 |
+| `read_shell_log` | `description`、`id` | `stream`（`stdout`/`stderr`/`both`，默认 `both`）、`offset`（0-based 字节）、`limit`（1..65536，默认 16384，每流） | 按 `shell_log_id` 查询 SQLite 中保存的完整 stdout/stderr；返回元数据 + 分页文本 |
+| `memory_write` | `description`、`content` | `tags`（字符串数组，或逗号分隔字符串） | 写入持久记忆到同一个 `mote.db`，返回 `memory_id` |
+| `memory_search` | `description`、`query` | `limit`（默认 10，最大 50） | 参数化 LIKE 关键词搜索；返回 id、tags、更新时间与有界摘要 |
+| `memory_read` | `description`、`id` | — | 返回一条记忆的完整内容、tags 与时间 |
+| `memory_list` | `description` | `limit`（默认 20，最大 50） | 按最新在前列出 id、tags、时间与摘要 |
+| `subagent` | `description`、`prompt` | `name` | 委派独立子 session 同步执行；见 [subagent.md](subagent.md) |
 
-四个文件工具的名字、描述与 JSON Schema 都由 `Definition()` 暴露给模型。参数 JSON 的字段名与上表一致（`old_text`、`new_text`、`replace_all` 为 snake_case）。`subagent` 也要求同样的 `description`，并用 `prompt`（必填）和可选 `name` 委派独立子 session：见 [subagent.md](subagent.md)。
+**子代理**的 registry 仍然只有四个文件工具（`list_dir`、`read_file`、`write_file`、`edit_file`，自动带有新的分片参数），不含 `shell`、`glob`/`grep`、`read_shell_log`、`memory_*` 与 `subagent`。父 Agent 的完整工具集在 `internal/host/api.go` 的 `buildAgent` 组装；搜索在 `internal/tools/search`，记忆在 `internal/tools/memory`，`read_shell_log` 在 `internal/tools/shell/logtool.go`。
+
+所有工具的名字、英文描述与 JSON Schema 都由 `Definition()` 暴露给模型；所有 schema 都是 `additionalProperties:false`。参数 JSON 的字段名与上表一致（`old_text`、`new_text`、`replace_all`、`case_sensitive`、`timeout_seconds` 等为 snake_case）。
 
 ## 必填操作描述（`description`）
 
-每个工具调用都必须带一个非空的 `description` 字符串，用来说明**这次调用要做什么/为什么需要它**（用户规则 R-005：用于合规检查，让用户知道工具内容）。四个文件工具、`shell` 与 `subagent` 的 schema 都把 `description` 列入 `required`，并带英文参数说明（模型面向文本一律英文）。
+每个工具调用都必须带非空的 `description` 字符串，用来说明**这次调用要做什么/为什么需要它**（用户规则 R-005）。所有 13 个工具的 schema 都把 `description` 列入 `required`，并在 `Execute` 的任何副作用之前用 `internal/tool.RequireDescription` 校验：`strings.TrimSpace` 后非空；不得含任何 Unicode 控制字符（换行、制表符、NUL 等）；按 rune 计最多 500 字符。失败返回英文错误（`description is required` / `description must be a single line without control characters` / `description must be at most 500 characters`）。
 
-- 校验由共享的 `internal/tool.RequireDescription` 完成并在 `internal/tools/files.Tools()` 的 wrapper 里执行：`strings.TrimSpace` 后必须非空；**不得含任何 Unicode 控制字符（换行、制表符、NUL 等）**；按 rune 计最多 500 字符。违反时返回英文错误（如 `description is required` / `description must be a single line without control characters` / `description must be at most 500 characters`），且**在产生任何文件系统副作用之前**拒绝。
-- Agent 对带有效 `description` 的工具调用，在模型可见的工具结果前加一行 `Purpose: <description>`（成功结果与工具执行错误都会带；description 无效/缺失时结果只有 error，不会伪造 Purpose）。这一行同时进入环境里用于下一轮模型的历史和 append-only 会话日志的 `tool/result.content`。这样折叠工具卡的摘要可以显示操作描述，完整日志也能逐条回答「这次为什么做」。
-- 操作描述的值（模型输出原文）不翻译；UI 的界面标签可以按用户界面语言本地化。
+Agent 对带有效 `description` 的工具调用，在模型可见的工具结果前加一行 `Purpose: <description>`（成功和工具执行错误都带；description 无效/缺失时只有 error）。该行进入下一轮模型历史与 append-only 会话日志的 `tool/result.content`。UI 折叠摘要直接展示该描述。
 
 ## Workspace 边界与审批
 
-- 文件工具接受相对路径和绝对路径；用 `internal/workspace.Resolve` 解析（最长已存在前缀 `EvalSymlinks`，缺失尾部拼回）。**最终目标在 Workspace 内**（包括绝对路径、`../root/inside` 回绕、指向内部的 symlink）→ 直接执行、不询问。
-- **目标在 Workspace 外**（含 symlink 指向外面）→ `approval.Ask` 阻塞等用户决定：`Tool` 文件名、`Action` 为 `list`/`read`/`write`/`edit`、`Target` 为解析后的绝对路径、`Description` 是模型的必填描述、`Reason` 说明越界、`Workspace` 是根。批准后**重新解析并比对目标**再执行（审批期间目标改变会拒绝）；拒绝/取消/无 approver 则不执行并返回明确错误（含 description、target）。
-- `write_file` / `edit_file` 不允许把 Workspace 根目录本身作为目标。写入使用同目录临时文件 + rename，并保留既有权限位。
-- **这是路径级与审批层面的边界，不是操作系统级沙箱**：Host 以启动用户权限运行。`shell` 工具的外部路径检测是静态启发式（见下），不能抵抗故意混淆的 shell 表达式或程序内部的访问。
+- 文件、搜索与 shell 工具都接受相对路径和绝对路径；用 `internal/workspace.Resolve` 解析（最长已存在前缀 `EvalSymlinks`，缺失尾部拼回）。**最终目标在 Workspace 内**（包括绝对路径、`../root/inside` 回绕、指向内部的 symlink）→ 直接执行、不询问。
+- **目标在 Workspace 外**（含 symlink 指向外面）→ `approval.Ask` 阻塞等用户决定：`Tool` 是工具名，`Action` 为 `list` / `read` / `write` / `edit` / `search` / `shell`，`Target` 为解析后的绝对路径（shell 是完整命令），`Description` 是模型的必填描述，`Reason` 说明越界，`Workspace` 是根。批准后**重新解析并比对目标**再执行（审批期间目标改变会拒绝）；拒绝/取消/无 approver 则不执行并返回明确错误。
+- `glob` / `grep` 的 `path` 起点在 Workspace 外时同样先审批（`Action:"search"`）；搜索遍历过程中**不跟随任何 symlink**（文件或目录），因此 include/path 都不能借 symlink 逃出 Workspace。已批准的外部起点本身会被遍历。
+- `write_file` / `edit_file` 不允许把 Workspace 根目录本身作为目标。写入使用同目录临时文件 + rename，并保留既有权限位；新文件 0644。
+- **这是路径级与审批层面的边界，不是操作系统级沙箱**：Host 以启动用户权限运行。`shell` 的外部路径检测是静态启发式，不能抵抗故意混淆的 shell 表达式或程序内部的访问（见 [workspace-approval.md](workspace-approval.md)）。
 
-## shell 工具
+## read_file：无分片与行分片
 
-参数（JSON Schema `additionalProperties=false`，英文参数说明）：`description`（必填，R-005）、`command`（必填，非空、无 NUL）、`cwd`（可选，Workspace 相对路径或内部绝对路径；必须存在且是目录）、`timeout_seconds`（可选整数 1..300，缺省 30）。
+参数：`path`（必填）；`offset`（可选，**1-based 行号**）；`limit`（可选，行数 1..1000）。**两个都不给时保持旧行为**：返回全文原样字节（不加行号、不转换 CRLF），超过 `MaxReadSize = 1 MiB` 报错并提示改用 `offset`/`limit` 分片。给任意一个即进入**分片模式**：`offset` 缺省 1，`limit` 缺省 `DefaultReadChunkLines = 200`。
 
-- Windows：`cmd.exe /d /s /c "<command>"` 经 `SysProcAttr.CmdLine` 原样传入；Unix：`/bin/sh -c <command>`；stdin 为 null。
-- 子进程环境经 `childenv.Sanitized(os.Environ(), nil)`：**所有 `MOTE_*`（含 `MOTE_HOST_TOKEN`）被删除**，PATH 等保留。
-- 超时/ctx 取消杀整个进程树：Unix 进程组 SIGKILL，Windows Job Object（`KILL_ON_JOB_CLOSE` + `TerminateJobObject`）。stdout/stderr 各保留前 64 KiB，超出即截断并终止命令。
-- 结果文本含 `exit_code`、`duration_ms`、`timed_out`、`stdout:`、`stderr:`（空流写 `(empty)`）；非零退出、超时、截断都是**正常工具结果文本**而不是 Go error（超时 exit_code -1 并带 note）。审批拒绝/取消、参数错误、启动失败才是 error。
-- **审批**：`cwd` 越界 → 先审批（`Action` shell，`Target` 为完整命令，`Reason` 说明 cwd）。cwd 在 Workspace 内时，静态扫描 command；发现明显外部路径（绝对路径、UNC、盘符相对、`..` 越界、`~`、环境变量、flag 内嵌绝对路径、`--flag=value` 的 value、symlink 逃逸等）→ 先审批；拒绝则**不启动**任何进程。正常 Workspace 命令（`dir`、`ls -la`、`go test ./...`、`echo hi > out.txt`、`cd sub && cat ../inside.txt`）不询问。
-- 静态扫描的细节与**局限**（不是沙箱；混淆、eval、脚本内部访问、PATH 程序等可绕过）见 [workspace-approval.md](workspace-approval.md)。
+分片模式的输出是**两行头部 + 原始文本**：
+
+```text
+[read_file chunk] path="notes.txt" offset=3 limit=2 lines=3-4 total_lines=10 bytes=12 next_offset=5 byte_limit_hit=false
+---
+line3
+line4
+```
+
+- `---\n` 分隔行之后的全部字节就是所选行的**原始内容**（包含原本的 `\n` / `\r\n` 行尾，最后一行无换行时不补换行）。没有行号或其它装饰。
+- 头部字段：`offset`、`limit`、实际返回的 `lines=<first>-<last>`（空文件是 `0-0`）、`total_lines`、`bytes`、`next_offset`（数字，或 `none` 表示到文件尾）、`byte_limit_hit`。
+- 行按 `\n` 切分：以 `\n` 结尾的最后一行不会额外产生空行；末尾没有换行符的剩余文本算最后一行；空文件 `total_lines=0`。`offset=1` 读空文件返回空块（`lines=0-0`）；**`offset` 超过总行数是明确错误**（`offset N is beyond the end of "file" (M lines)`），`offset<1` 报错。
+- 每个分片原始字节上限 `MaxReadChunkBytes = 1 MiB`：若下一行会超过上限（且当前分片已至少有一行），提前结束分片并置 `byte_limit_hit=true`、把该行行号写入 `next_offset`。单行本身超过 1 MiB 时无法用 `read_file` 返回，报错说明行号与字节数。
+- 大文件（>1 MiB）用 `offset`/`limit` 可读；按 `next_offset` 翻页直到 `none`。读取是流式的（不会整文件进内存），并且仍只读一次文件内容，不修改文件。
+- **与 `edit_file` 的兼容**：`edit_file` 的 `old_text` 是原始文件字面量，因此从分片结果复制 `old_text` 时**只取 `---` 分隔行之后的原始文本，不要把 `[read_file chunk] ...` 头部或 `---` 行算进去**。分片没有加任何前缀/行号，所以分隔行后的 raw 文本可直接用于 `old_text`。无分片读取的返回值本身就是 raw 全文。
+
+## write_file：覆盖与 append 分片
+
+- 无 `append` 或 `append:false`：旧行为，用 `content` 原子覆盖目标（缺省新建，权限 0644；已有文件保留权限位）。
+- `append:true`：把 `content` 原子追加到已有文件末尾（不存在则新建 0644，已有则保留权限位）；缺失父目录会创建。成功文本：`Appended N bytes to "path" (total M bytes).`。可以多次调用把大内容分片拼起来（也允许 `content:""` 的空追加）。
+- 实现：同目录临时文件 ← 复制现有内容 → 写入追加内容 → `Sync` → rename 覆盖；读改写整段由 `Toolkit.writeMu` 串行化，`write_file`（覆盖/追加）与 `edit_file` 都持有该锁。因此同一 Host 进程内并发调用不会出现丢失分片或半写结构；数据库独占锁保证正常只有一个 Host 写同一数据库。
+- 追加与覆盖都沿用相同的 `resolveAccess` 审批与审批后重新解析校验；`write_file` 仍不能把 Workspace 根目录当文件目标。
+
+## glob：按文件名搜索
+
+参数（`additionalProperties:false`）：`description`（必填）、`pattern`（必填）、`path`（可选起点，缺省 `.`）、`limit`（可选，默认 200，范围 1..2000）。
+
+- `pattern` 支持 `*`（单段内任意字符）、`?`（单段一个字符）、`[abc]` 字符类、`**`（跨任意多级目录，如 `**/*.go`、`internal/**/*.go`）。**不含 `/` 的模式匹配任意深度的 basename**（`*.go` 等价于递归找所有 `.go`）。匹配区分大小写，路径使用 `/`。
+- 有 `/` 的模式相对于搜索起点 `path` 匹配。`path` 可以是目录或单个常规文件。
+- 结果：文件（不列目录）的 **Workspace 相对路径**（`/` 分隔）按字典序排序，每行一个。首行给出匹配数/是否截断；示例：
+  ```text
+  3 match(es) for pattern "**/*.go" under ".".
+  internal/a.go
+  internal/b.go
+  main.go
+  ```
+  到达 `limit` 时只返回前 `limit` 条并写 `truncated=true` 与 `[truncated: showing first N of M match(es); ...]`；扫描到 `MaxScanFiles = 200000` 个文件仍未结束时写 `[truncated: stopped scanning after 200000 files]`。无匹配明确返回 `No files match pattern "..." under "...".`
+- 遍历跳过目录名 `.git`、`.hg`、`.svn`、`node_modules`（除非该目录就是显式 `path` 起点）；不跟随 symlink，跳过不可读条目并注明数量。
+- 外部 `path` 需审批（`Action:"search"`）。无 approver 返回 `approval.ErrUnavailable`。
+
+## grep：按内容搜索
+
+参数（`additionalProperties:false`）：`description`（必填）、`pattern`（必填，Go `regexp`/RE2 正则；不支持 lookaround/反向引用）、`path`（可选起点，缺省 `.`）、`include`（可选，相对 `path` 的 glob，同 glob 语法；无 `/` 匹配 basename，如 `*.go`）、`limit`（可选，默认 100，范围 1..1000）、`case_sensitive`（可选布尔，默认 true；false 时编译为 `(?i)...`）。
+
+- 结果每行 `path:line:col: 摘要`：`path` 是 Workspace 相对路径，`line` 是 1-based 行号，`col` 是该行第一个匹配起点的 **1-based 字节列**；每行只报告第一个匹配。按路径（字典序）再按行号排序。无匹配明确返回 `No matches ...`。
+- 首行形如 `grep "needle" under "." (include="*.go", case_sensitive=true): 2 match(es), truncated=false`。到达 `limit` 后写 `truncated=true` 并附 `[truncated: reached limit N; more matches may exist ...]`。
+- `include` 在打开任何文件前过滤候选相对路径，不会越出搜索起点（保证不越界读取）；以 `/` 开头的非法 include 会报错。无效正则返回 `invalid regular expression "..." : ...`。
+- **跳过**：`.git`/`.hg`/`.svn`/`node_modules` 目录、所有 symlink、前 8000 字节含 NUL 的二进制文件、大于 `2 MiB` 的文件、长度超过 `64 KiB` 的行（按处理后的行字节计）。这些都只在尾部 `[note: ...]` 中给出计数，不会报错中断。
+- 匹配行的摘要最多约 `400 字节`（长行围绕匹配位置开窗，前后用 `…` 标示）；完整行不一定全部返回。
+- `path` 越界同样先经 `approval.Ask`（`Action:"search"`）。`path` 为单个文件时只搜该文件。
+- 目录遍历使用与 `glob` 同一个 walker：最多扫描 `MaxScanFiles` 个文件并在结果中标注截断/不可读条目。
+
+## shell：执行与自动保存日志
+
+参数（`additionalProperties:false`，英文参数说明）：`description`（必填）、`command`（必填、非空、无 NUL）、`cwd`（可选，Workspace 相对或内部绝对路径；必须是已存在目录）、`timeout_seconds`（可选整数 1..300，缺省 30）。
+
+- Windows：`cmd.exe /d /s /c "<command>"`；Unix：`/bin/sh -c <command>`；stdin 为 null。子进程环境经 `childenv.Sanitized` 删除**所有 `MOTE_*`**（含 `MOTE_HOST_TOKEN`），PATH 等保留。
+- 超时/ctx 取消杀整个进程树：Unix 进程组 SIGKILL，Windows Job Object（`KILL_ON_JOB_CLOSE` + `TerminateJobObject`）。
+- **捕获与预览是两层上限**：每流硬捕获上限 `DefaultMaxCaptureBytes = 4 MiB`（`Tool.maxOutputBytes` 测试可覆盖），**捕获到的全部字节**（含两个流分开）保存到 `shell_logs`；返回给模型的预览每流默认 `DefaultPreviewBytes = 64 KiB`。超过捕获上限时终止命令、置 `truncated=true` 并记录已捕获的 4 MiB（因此日志本身可能不完整，文档与 `read_shell_log` 都以 `truncated` 明确标注）。预览被截断不影响完整捕获落库。
+- **每次实际启动的 shell 执行都会自动保存日志**：成功、非零退出、超时、输出截断，以及调用方 `ctx` 取消（取消时仍先用脱离取消的 5 秒上下文保存已捕获的 stdout/stderr，然后把 `ctx.Err()` 返回给 Agent）。参数错误、审批拒绝/取消、进程无法启动不会产生日志。Host 通过 `shell.NewWithLogStore(a.workdir, a.store)` 注入 `*store.Store`；独立单测用的 `shell.New(root)` 不持久化（保持旧输出形状，无 `shell_log_id` 行）。
+- 正常结果文本（未超时/未截断捕获时）：
+
+  ```text
+  exit_code: 0
+  duration_ms: 12
+  timed_out: false
+  shell_log_id: 7
+  shell_log_view: use read_shell_log(id=7, stream="stdout"|"stderr"|"both", offset=0, limit=16384) to page the stored streams (captured bytes: stdout=6, stderr=0)
+  stdout:
+  hello
+  stderr:
+  (empty)
+  ```
+
+  结果保留 `exit_code` / `duration_ms` / `timed_out` / `stdout:` / `stderr:` 字段。超时是正常结果（`timed_out: true`、`exit_code: -1`）；输出超过捕获上限是正常结果（`timed_out: false`、`exit_code: -1`、`note: ...`）；非零退出也是正常结果。只有启动失败、参数错误、审批拒绝/取消才返回 Go error。
+- 预览截断标记：`[stdout preview truncated: showing first 65536 of 123456 captured bytes; use read_shell_log(id=7, stream="stdout", offset=65536) to read more]`；捕获上限标记：`[stdout truncated at 4194304 bytes: per-stream capture limit reached]`。
+- 保存失败（磁盘/DB 错误）不会吞掉命令输出：结果改带 `shell_log_id: unavailable` 与 `shell_log_error: ...`，命令输出仍正常返回；此时不会有可查询的日志。
+- 日志的 `created_at` 是 UTC RFC3339Nano；`duration_ms` 是命令实际耗时。`task_id` 列可空，留给将来的后台任务池。
+- 静态外部路径扫描与审批行为见 [workspace-approval.md](workspace-approval.md)（该扫描是启发式，不是沙箱）。
+- SQLite 中可直接查完整日志：`SELECT id, command, cwd, exit_code, timed_out, truncated, length(stdout), length(stderr), CAST(stdout AS TEXT) FROM shell_logs ORDER BY id DESC;`；`stdout`/`stderr` 为 BLOB 原始字节；完整 schema 见 [database.md](database.md)。
+
+### read_shell_log：按 id 分页读日志
+
+参数（`additionalProperties:false`）：`description`（必填）、`id`（必填正整数，`shell_log_id`）、`stream`（`stdout` | `stderr` | `both`，缺省 `both`）、`offset`（可选整数 ≥0，**0-based 字节偏移**，缺省 0）、`limit`（可选整数 1..65536，**每个选中流**最多返回的字节数，缺省 `16384`）。
+
+- `offset`/`limit` 对选中的流**各自独立**应用：`both` 时每流各取 `limit` 字节。`has_more` 表示选中流中是否还有未读字节；`next_stdout_offset` / `next_stderr_offset` 给出对应流下一页要用的 offset（没有则为 `none`）。`offset` 等于或超过流长度时返回 0 字节、`has_more: false`，并写 `(no bytes at offset ...; stdout is N bytes)`，不是错误。
+- 返回：一段元数据头（`shell_log_id`、`command`、`cwd`、`exit_code`、`timed_out`、`truncated`、`duration_ms`、`created_at`、`stdout_bytes`、`stderr_bytes`、`stream`、`offset`、`limit`、`has_more`、next offsets）加空白行，然后 `stdout (offset X, N of M bytes):` / `stderr (...)` 及其对应文本（空流写 `(empty)`）。文本按字节切片，可能不是完整 UTF-8 rune。
+- 大日志不会一次全部交给模型：默认页每流 16 KiB、最大 64 KiB（`both` 最多 128 KiB），需按 `has_more`/next offset 翻页。
+- 不存在的 id 返回清晰错误 `shell log 999 not found`；`id` 缺失/<=0、`stream` 非法、`offset<0`、`limit` 越界都有明确报错；参数校验先于任何 DB 访问。
+
+## 记忆工具（有限接口）
+
+`memory_write` / `memory_search` / `memory_read` / `memory_list` 让模型把跨 session、跨重启的笔记写入**同一个 `mote.db`** 的 `memories` 表并用结构化参数读取；模型**不能执行任意 SQL**——没有任何接受 SQL 的参数，查询全部用参数绑定（`LIKE ... ESCAPE '!'`，对 `%`、`_`、`!` 做字面转义）。完整语义、限制、schema 与示例见 [memory.md](memory.md)。
 
 ## 失败语义
 
-- 文件不存在、是目录、参数缺少/类型错误、读文件超限、路径越界、`old_text` 匹配 0 次或多次（无 `replace_all`）、`description` 缺失/含控制字符/超长都会以 Go error 返回给 `Agent.executeTool`。
-- Agent 会把这类错误转成 `tool` 消息的 `error: ...`（有有效 description 时前面带 `Purpose: ...`）交给模型，让模型有机会修正（例如先 `read_file` 再重试 `edit_file`）。
-- `read_file` 不自动转换行尾；在 Windows 上读到的 CRLF 文本需要按原文匹配或先统一行尾。
+- 文件不存在、是目录、参数缺少/类型错误、读文件超限、路径越界、`old_text` 匹配 0 次或多次（无 `replace_all`）、`description` 缺失/含控制字符/超长、无效正则/glob、`limit`/`offset` 越界、`shell log id` 不存在、`memory id` 不存在等都以 Go error 返回给 `Agent.executeTool`。
+- Agent 会把这类错误转成 `tool` 消息的 `error: ...`（有有效 description 时前面带 `Purpose: ...`）交给模型，让模型有机会修正（例如先 `read_file` 再重试 `edit_file`，或调整 `read_file` 的 offset）。
+- `read_file` 不自动转换行尾；在 Windows 上读到的 CRLF 文本需要按原文匹配。分片返回的原始行同样保留 CRLF。
 
 ## 示例
 
@@ -61,6 +155,6 @@ Purpose: Update greeting.txt to say hello to the user
 Replaced 1 occurrence(s) in "greeting.txt".
 ```
 
-`internal/e2e` 的 `TestAgentEditsWorkspaceFileThroughCLI` 用真实二进制验证：CLI 配置 OpenAI 兼容端点 → 假 Provider 返回带 `description` 的 `edit_file` 工具调用 → Host 修改工作目录里的 `greeting.txt` → 第二轮 Provider 返回最终回答；会话日志保留 5 行事件（user / assistant / tool.call / tool.result / assistant），模型可见 `messages` 为 4 条，工具结果含 Purpose 行。`TestWebUIBrowserAPIDrivesRealHostAndEditsFile` 验证 WebUI 的同一流程以及折叠卡片展示 description。
+`internal/e2e` 的 `TestAgentEditsWorkspaceFileThroughCLI` 用真实二进制验证：CLI 配置 OpenAI 兼容端点 → 假 Provider 返回带 `description` 的 `edit_file` 工具调用 → Host 修改工作目录里的 `greeting.txt` → 第二轮 Provider 返回最终回答；会话日志保留 5 行事件（user / assistant / tool.call / tool.result / assistant），模型可见 `messages` 为 4 条，工具结果含 Purpose 行。`internal/host/tools_expansion_test.go` 用假 Provider 走真实 Host 回合，覆盖 `glob` → `grep` → `read_file` 分片 → `write_file` append → `shell` → `read_shell_log` → `memory_write`/`memory_search`/`memory_read`/`memory_list` 及跨 session 回忆。
 
-旧的「没有 shell 工具 / 没有审批面板」说明已过时：shell 工具与逐次审批（Host API、WebUI 审批卡片、CLI 审批输入）见 [workspace-approval.md](workspace-approval.md)。自动上下文压缩的阈值、持久边界与已知限制见 [context-compaction.md](context-compaction.md)。
+旧的「没有 shell 工具 / 没有审批面板」说明已过时：shell 工具与逐次审批（Host API、WebUI 审批卡片、CLI 审批输入）见 [workspace-approval.md](workspace-approval.md)。自动上下文压缩的阈值、持久边界与已知限制见 [context-compaction.md](context-compaction.md)；数据库 schema 见 [database.md](database.md)。
