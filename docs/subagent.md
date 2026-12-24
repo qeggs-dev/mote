@@ -24,7 +24,7 @@ JSON Schema 的 `required` 为 `["description", "prompt"]`，`additionalProperti
 2. `subagent.Execute` 校验参数后回调 Host 闭包；回调直接用当前轮构建好的 Provider、Store 与文件工具 registry，**不经过 Host HTTP，也不获取 `host.turnMu`**，所以不会与父回合的全局锁死锁。
 3. Host 在共享 Store 中 `CreateSession` 一个新会话，标题为 `Subagent: <name>`；`name` 省略时为 `Subagent: <prompt 的简短单行摘要>`。该 session 与普通会话完全同构，出现在 `GET /api/v1/sessions` 与 WebUI 会话列表，可由用户切换、看历史、导出。
 4. 子 Agent 用相同 Provider/Store 和同一个以 Host Workspace 为 root 的文件工具集合（仍是四个文件工具，带 `read_file` 的 `offset`/`limit` 分片与 `write_file` 的 `append` 参数，**不含 `shell`**、搜索、日志或记忆工具），系统提示为「父系统提示 + 子代理角色说明」：明确它是受委托的子代理、拥有全新上下文、仅文件工具、不能向用户提问也不能再委派，完成任务后给简短报告。它沿用父调用传入的 ctx，**继承父回合的审批 gate**：子的越界文件调用会阻塞在同一个 gate 上，待审批请求显示在**父会话**的 approval 端点/UI 上（子 session 的 approval 端点为 `pending:null`），决定也只从父会话提交。
-5. 子 Agent 从全新上下文运行普通 `Agent.Send`（同一 `MaxSteps=16`、相同的每模型上下文预算：limit / threshold / keep_recent_messages / send_reasoning），把 `prompt` 作为全新 session 的第一条 user 消息。子调用同步串行完成；若子在回合中触发压缩，也走与父相同的摘要 -> User `Got It` 握手 -> `Continue the task.` 流程。
+5. 子 Agent 从全新上下文运行普通 `Agent.Send`（同一 `MaxSteps=16`、相同的每模型上下文预算：limit / threshold / keep_recent_messages / send_reasoning、父回合的同一个 contextinject Pipeline），把 `prompt` 作为全新 session 的第一条 user 消息。子代理每次主调用同样收到 runtime-context、time-context、agent-instructions（受 workspace 沙盒状态约束）等注入，但 `tool-guidance` 按子代理仅有的四个文件工具裁剪，且没有 `memory-guidance`；注入仍是 ephemeral、不写子日志。子调用同步串行完成；若子在回合中触发压缩，也走与父相同的摘要 -> User `Got It` 握手 -> `Continue the task.` 流程。
 6. 成功后工具结果格式为：
 
    ```text

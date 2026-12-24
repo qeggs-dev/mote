@@ -37,7 +37,7 @@ WebUI 的「设置」弹窗或 Host API 可以设置一个可选的 Host 密码�
 |---|---|
 | `protocol` | `openai`（OpenAI 兼容 Chat Completions，默认）/`anthropic`（Messages）/`gemini`（Google Gemini generateContent） |
 | `reasoning_effort` | `""`（默认，不发送）/`low`/`medium`/`high`。OpenAI 兼容：`reasoning_effort`；Anthropic：启用 thinking budget；Gemini：`thinkingConfig.thinkingBudget`（详见各 provider） |
-| `system_prompt` | 自定义初始系统提示词；空=内置默认。非空会替换角色/工作区描述，但 Host 追加「每次工具调用必须带 description」的规则，避免破坏工具契约。最多 20000 字符 |
+| `system_prompt` | 自定义初始系统提示词；空=内置默认。非空会替换默认角色/工作方式文本并原样使用；工具规则、工作区指令与 runtime/time 改由请求级上下文注入（[context-injection.md](context-injection.md)）提供，不再向自定义提示追加内容。最多 20000 字符 |
 | `context_limit_tokens` | 当前模型的上下文预算；默认 128000，范围 1..4,000,000；按模型保存（`llm.model_context_profiles`） |
 | `compact_after_tokens` | 当前模型自动压缩阈值；默认上限 75%（96000），`0` 表示自动 75%，必须 `<= context_limit_tokens` |
 | `keep_recent_messages` | 压缩后保留的安全 tail 条数；默认 100，范围 0..1000 |
@@ -45,6 +45,8 @@ WebUI 的「设置」弹窗或 Host API 可以设置一个可选的 Host 密码�
 | `password_set` | 只读布尔：当前 Host 进程是否持有一个已设的密码 |
 
 `PUT` 的 `reasoning_effort` / `system_prompt` 是可选 JSON 字段：省略或 null 保持原值；显式 `""` 清除。`protocol` 省略/空保持原值。三项 context 数字与 `send_reasoning` 是每模型独立的可选字段：省略或 null 保留该模型原值；同时改 model 时新值写到新模型名下；不发送这些字段的旧客户端不会清掉它们。所有校验通过后才写入。
+
+**上下文注入的安全边界**：`internal/contextinject` 的内置 Provider 不读取 API key、Host token、密码或任意环境变量；Host 另把 `a.token`、当前 API Key 与内存中的密码（若有）作为 `Options.Secrets` 交给 Pipeline，对长度 ≥8 的值在最终块文本/标题/Source/Metadata 中替换为 `[redacted]`。工作区 `AGENTS.md` 与 workspace skill 元数据视为不可信数据：只在 `workspace` 沙盒模式读取、拒绝 symlink 越界、剥离控制字符/双向覆盖字符、中和 `<mote-context>` 包装标签、有字节/总字符预算，并以 `trust="workspace"` 边界与警告渲染，声明其不能覆盖系统提示、工具规则、审批要求或沙盒边界。注入全部 ephemeral、不写 session_log；详见 [context-injection.md](context-injection.md)。
 
 ## 相关 API（新增）
 

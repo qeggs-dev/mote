@@ -56,6 +56,8 @@ END;
 - 新版 Compaction 边界（`compaction:true` 且 `compaction_prompt` 非空）→ 丢弃此前全部投影，再按 `[User 摘要消息, Assistant 实际 ack, User Continue the task.] + kept_messages` 重建；之后继续投影后续事件，多个边界取最新。详见下节。
 - 旧版 Compaction 边界（无 `compaction_prompt`）保持只读兼容：丢弃此前投影，以 `RoleSystem(text)` + `kept_messages` 重建。
 
+**请求级上下文注入不在这个投影里。** Agent 每次主 Provider 调用前，会通过 `internal/contextinject` 把 `agent-instructions` / `runtime-context` / `time-context` / `tool-guidance` / `memory-guidance` / `system-reminder` / `skill-catalog` 等块渲染为**一条额外的 `RoleSystem` 消息**（`<mote-context>` 包装），放在顶层系统提示之后、上述持久化投影之前发给 Provider（见 [context-injection.md](context-injection.md)）。它全部是 ephemeral：不写 `session_log`、不新增事件类型或 schema 版本、不进入 `messages` 或 `entries`，因此 WebUI/CLI/导出/重载都不会看到或重复它；`messages` 是持久化投影，不等于 Provider 实际请求的逐字镜像（真实请求 = 顶层系统提示 + 本次注入 + `messages`）。Compaction 握手仍是持久 `system/message` 边界。
+
 因此默认 `ListModelMessages` 不含思维链；`POST /api/v1/sessions` 的 `messages` 与 `GET .../messages` 也使用这个 reasoning-free 投影，而 `entries` 才是完整日志。Agent 内部为了 `send_reasoning` 与 `kept_messages` 会加载 reasoning-inclusive 版本，但对 Provider 的请求只在该模型 `send_reasoning=true` 时携带 Reasoning（见 [llm.md](llm.md)）。`ModelMessages` 的默认行为保持旧测试的“不重放 reasoning”。
 
 ## 自动压缩边界（Compaction）

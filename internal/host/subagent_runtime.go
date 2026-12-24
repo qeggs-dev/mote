@@ -16,7 +16,7 @@ const subagentRolePrompt = "You are a delegated subagent working in the same wor
 // system prompt and context budget as the parent turn. Each invocation creates
 // an ordinary session and runs a normal child Agent synchronously from a fresh
 // context. The child registry intentionally has no subagent tool (one level).
-func (a *api) buildSubagentTool(provider llm.Provider, fileTools tool.Registry, systemPrompt string, budget contextBudget) *subagent.Tool {
+func (a *api) buildSubagentTool(provider llm.Provider, fileTools tool.Registry, systemPrompt string, budget contextBudget, injector agent.ContextInjector) *subagent.Tool {
 	childSystemPrompt := systemPrompt + "\n\n" + subagentRolePrompt
 	return subagent.New(func(ctx context.Context, req subagent.Request) (subagent.Result, error) {
 		childSess, err := a.store.CreateSession(ctx, subagent.TitleFor(req.Name, req.Prompt))
@@ -35,6 +35,7 @@ func (a *api) buildSubagentTool(provider llm.Provider, fileTools tool.Registry, 
 			CompactAfterTokens: budget.CompactAfterTokens,
 			KeepRecentMessages: &keepRecent,
 			SendReasoning:      budget.SendReasoning,
+			ContextInjector:    injector,
 		})
 		if err != nil {
 			return subagent.Result{SessionID: childSess.ID}, fmt.Errorf("construct subagent: %w", err)

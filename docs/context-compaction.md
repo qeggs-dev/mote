@@ -10,7 +10,7 @@ mote 的 Agent 在每次主 Provider 调用前检查上下文预算。达到阈�
 
 | API 字段 | Agent 选项 | 默认 | 校验 / 语义 |
 |---|---|---|---|
-| `context_limit_tokens` | `ContextLimitTokens` | `128000` | 正整数，上限 `4,000,000`；单次请求的假定 prompt 预算（顶层系统提示 + 工具 schema + 模型可见历史）。 |
+| `context_limit_tokens` | `ContextLimitTokens` | `128000` | 正整数，上限 `4,000,000`；单次请求的假定 prompt 预算（顶层系统提示 + 工具 schema + 模型可见历史 + 请求级上下文注入）。 |
 | `compact_after_tokens` | `CompactAfterTokens` | `96000`（未指定时为上限的 75%） | 非负整数且 `<= context_limit_tokens`；显式 `0`（或 WebUI 留空提交的 `0`）表示按上限的 75% 自动取值，并覆盖 env 回退。 |
 | `keep_recent_messages` | `KeepRecentMessages` | `100` | 整数 `0..1000`；压缩后保留的最近模型可见消息条数（安全边界可能多保留若干条，见下）。 |
 | `send_reasoning` | `SendReasoning` | `false` | bool；是否把此前 assistant 的 reasoning 回传给后续模型请求，见 [llm.md](llm.md)。 |
@@ -24,8 +24,8 @@ mote 的 Agent 在每次主 Provider 调用前检查上下文预算。达到阈�
 
 ## 触发时机、估算与上限
 
-- 检查发生在每个主循环步骤、主 Provider 调用之前：当前用户消息/steer、上一轮 assistant 与 tool 结果已经写入日志并进入内存历史之后。
-- 优先使用上一条主响应的 `usage.prompt_tokens`，加上自该请求以来的估算增长；新 Agent 第一轮或 Provider 没报 usage 时使用确定性回退估算。估算包含系统提示、工具 schema、可见消息的 content/tool_calls/tool result 以及会被回传的 reasoning（只有 `send_reasoning=true` 时 reasoning 才在请求中）；不读取日志里的 reasoning 字段到摘要正文。
+- 检查发生在每个主循环步骤、主 Provider 调用之前：当前用户消息/steer、上一轮 assistant 与 tool 结果已经写入日志并进入内存历史之后；同一位置先通过 `ContextInjector` 收集本次请求的上下文注入并计入估算（见 [context-injection.md](context-injection.md)）。
+- 优先使用上一条主响应的 `usage.prompt_tokens`，加上自该请求以来的估算增长；新 Agent 第一轮或 Provider 没报 usage 时使用确定性回退估算。估算包含系统提示、请求级上下文注入（每次收集的注入消息原样计入 `estimateRequestTokens`）、工具 schema、可见消息的 content/tool_calls/tool result 以及会被回传的 reasoning（只有 `send_reasoning=true` 时 reasoning 才在请求中）；不读取日志里的 reasoning 字段到摘要正文。
 - 回退估算偏保守：约每 3 个 ASCII 字节 1 token，每个非 ASCII rune 1 token，另加消息和工具定义固定开销。它不是精确 tokenizer；`context_limit_tokens` 是操作者预算假设而非 Provider 自动发现的窗口。
 - 有效 token 数 `>= compact_after_tokens`，且存在可被替换的旧消息时，触发一次压缩。**每回合最多 4 次成功压缩**（`maxCompactionsPerSend`），每次压缩后须至少经过一次主 Provider 响应才允许再次检查；这防止模型返回超长摘要时循环。
 - 若可见历史长度 `<= keep_recent_messages`：没有「更旧」的消息可以摘要，不发起摘要/握手调用；低于 limit 就正常继续（超过阈值也不额外记录），达到或超过 limit 则返回明确上下文超限错误。
@@ -47,7 +47,7 @@ mote 的 Agent 在每次主 Provider 调用前检查上下文预算。达到阈�
    If you understand this summary, reply with "Got It" and nothing else. Do not call tools yet; wait for the continuation.
    ```
 
-   然后真实调用主模型（无 tools；若配置了顶层系统提示，先放入该 system 提示，再放这条 User 摘要）。expected 回复为 `Got It`（可带句号）；实际回复 `TrimSpace` 后存入 `ack`，不强制精确匹配，但空/纯空白视为失败。该调用不是工具调用，也不发工具 schema。其 usage 单独写入 `ack_usage`。
+   然后真实调用主模型（无 tools；若配置了顶层系统提示，先放入该 system 提示，再放这条 User 摘要；**不带**请求级上下文注入——摘要与 ack 是内部维护调用）。expected 回复为 `Got It`（可带句号）；实际回复 `TrimSpace` 后存入 `ack`，不强制精确匹配，但空/纯空白视为失败。该调用不是工具调用，也不发工具 schema。其 usage 单独写入 `ack_usage`。
 4. **系统填充 Continue User**：确认成功后，系统追加（在投影中填充，不单独写入普通 `user/message`）精确内容 `Continue the task.`（含句号）。
 5. **持久化边界并继续**：追加 `system/message` 的 Compaction 边界（字段见下节），把内存历史替换为：
 
@@ -58,6 +58,8 @@ mote 的 Agent 在每次主 Provider 调用前检查上下文预算。达到阈�
    随后继续当前步骤，下一次主 Provider 请求在 history 前放顶层 system 提示，并带正常工具 schema。若主模型继续发起工具调用，照常执行；后续新增的 assistant/tool 消息追加在 tail 之后。
 
 顺序说明：握手三件套始终在 retained tail 之前（与「summary user -> assistant ack -> Continue user -> tail」一致）。tail 的起点由下面的安全边界保证为 User 或 Assistant，且所有 tool_calls 都带齐对应 tool results；因此不会出现孤立 RoleTool，摘要 User、ack Assistant、Continue user 之后接 tail 的结构对所有 Provider 合法（多个连续 user 会由 Anthropic/Gemini 适配层合并）。`Continue the task.` 放在 tail 前而不是 tail 后，避免在 tail 结束于 tool result 时插入一个 user 破坏工具回合结构；它之后的 tail/工具回合自然续接当前任务。
+
+压缩后的主请求仍在顶层系统提示之后、摘要 User 之前放入一份**新收集的**请求级上下文注入（`[systemPrompt, 注入 system, user 摘要, assistant ack, user Continue, tail…]`）。注入不进入 `kept_messages`、不写日志、不进摘要 transcript，所以重载或多次压缩不会重复堆积旧的时间/指令文本；由于估算包含注入，注入过大也会触发或加剧压缩。
 
 摘要失败、空响应或取消时不会进入确认调用；确认失败、为空或取消时也不会追加边界或 Continue。所有这类错误返回 `agent: compact context: ...`，旧日志原样保留。
 

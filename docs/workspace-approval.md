@@ -35,6 +35,7 @@
 - `workspace` 模式下原有行为不变：内部直接执行；外部（绝对路径、`..`、symlink 逃逸、shell cwd 或静态路径命中）再次经 `approval.Ask`。
 - `none` 模式：files/search/shell 不受 Workspace 边界约束、不需要审批；相对路径按 `workdir` 解析。仍受参数校验与自身错误约束；它不是 OS 级沙盒，进程还是同一用户权限。
 - 持久化 key：`settings.workspace.sandbox`（JSON）。
+- 上下文注入也跟随该状态（[context-injection.md](context-injection.md)）：只在 `workspace` 时读取并注入 `AGENTS.md` / workspace skill 元数据并显示 `workspace (enforced)`；`pending` 显示 Proposed path 与「尚未批准」提醒、不读工作区文件；`none` 显示 NO SANDBOX 提醒、不读工作区文件。状态改变后的下一次请求即反映（每次收集读取最新状态）。
 
 测试：`internal/host/sandbox_test.go` 覆盖显式 `--workspace` → workspace；pending → 批准 → 创建目录 → workspace（之后外部读取仍需审批）；pending → 拒绝 → none（触发调用本身即可越界，后续 shell/write_file 无审批）；无 approver fail closed，保持 pending 且不创建目录；持久化/重启（批准→workspace、拒绝→none、显式 flag 覆盖 none）；status 的 `sandbox_mode`/`workspace`；pending 下 memory 工具不被阻塞。`internal/tools/{files,search,shell}/sandbox_mode_test.go` 覆盖 none 模式越界读写/搜索/命令免审批与 pending fail closed。`internal/clientcli/sandbox_test.go` 与 `internal/clientweb/sandbox_ui_test.go` 覆盖 CLI 文案、WebUI 标记/i18n/状态代理。`internal/app` 覆盖无效 `--workspace` 不再立即 USAGE（Host 可 ready）；`internal/starter` 覆盖不再默认注入 cwd。
 

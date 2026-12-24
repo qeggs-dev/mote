@@ -56,6 +56,24 @@ type Options struct {
 	// cancel_task) always execute inline through Tools so they can never
 	// recurse into or deadlock the pool. nil preserves direct execution.
 	TaskPool *tasks.Pool
+
+	// ContextInjector, when non-nil, contributes request-scoped context
+	// messages to every main provider call. They are placed immediately after
+	// the top-level system prompt and before the conversation history. The
+	// built-in implementation is *contextinject.Pipeline. Injected messages are
+	// never appended to the session log, are excluded from compaction summaries,
+	// and are counted in the context-budget estimate. Only plain system-role
+	// text messages are accepted (see ContextInjector).
+	ContextInjector ContextInjector
+}
+
+// ContextInjector contributes request-scoped context messages for one main
+// provider call. Implementations must return plain system-role text messages
+// without tool-call fields (the built-in contextinject.Pipeline returns one
+// system message or none). Returning an error aborts Send; provider failures
+// inside a pipeline are isolated as diagnostics instead of errors.
+type ContextInjector interface {
+	ContextMessages(ctx context.Context, sessionID string, tools []string) ([]llm.Message, error)
 }
 
 // Result summarises one completed Send.
@@ -81,6 +99,7 @@ type Agent struct {
 	keepRecentMessages int
 	sendReasoning      bool
 	taskPool           *tasks.Pool
+	contextInjector    ContextInjector
 }
 
 // New validates opts and returns an Agent. MaxSteps <= 0 defaults to 8. The
@@ -117,6 +136,7 @@ func New(opts Options) (*Agent, error) {
 		keepRecentMessages: keepRecent,
 		sendReasoning:      opts.SendReasoning,
 		taskPool:           opts.TaskPool,
+		contextInjector:    opts.ContextInjector,
 	}, nil
 }
 
@@ -202,8 +222,12 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 		// through the estimate. A compaction summarizes the older prefix and
 		// persists the kept recent tail with the summary at the append-only
 		// boundary, so the in-memory history matches a later reload.
+		injected, err := a.contextMessages(ctx, sessionID, definitions)
+		if err != nil {
+			return result, err
+		}
 		requestHistory := a.historyForProvider(history)
-		currentEstimate := a.estimateContextTokens(requestHistory, definitions)
+		currentEstimate := a.estimateContextTokens(requestHistory, definitions, injected)
 		effectiveTokens := calibratedPromptTokens(currentEstimate, lastPromptTokens, lastEstimatedTokens)
 		compactedThisStep := false
 		if allowCompaction && compactionsLeft > 0 && effectiveTokens >= a.compactAfterTokens {
@@ -233,7 +257,7 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 				allowCompaction = false
 				compactedThisStep = true
 				requestHistory = a.historyForProvider(history)
-				currentEstimate = a.estimateContextTokens(requestHistory, definitions)
+				currentEstimate = a.estimateContextTokens(requestHistory, definitions, injected)
 				effectiveTokens = currentEstimate
 				if effectiveTokens >= a.contextLimitTokens {
 					return result, fmt.Errorf("agent: context limit exceeded after compaction: estimated %d prompt tokens, limit %d (kept %d recent messages)", effectiveTokens, a.contextLimitTokens, len(kept))
@@ -244,11 +268,7 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 			return result, fmt.Errorf("agent: context limit exceeded: estimated %d prompt tokens, limit %d", effectiveTokens, a.contextLimitTokens)
 		}
 
-		messages := make([]llm.Message, 0, len(history)+1)
-		if a.systemPrompt != "" {
-			messages = append(messages, llm.Message{Role: llm.RoleSystem, Content: a.systemPrompt})
-		}
-		messages = append(messages, requestHistory...)
+		messages := a.requestMessages(injected, requestHistory)
 
 		req := llm.Request{Messages: messages, SendReasoning: a.sendReasoning}
 		if len(definitions) > 0 {
@@ -427,6 +447,48 @@ func addUsage(dst *llm.Usage, add llm.Usage) {
 	dst.CompletionTokens += add.CompletionTokens
 	dst.TotalTokens += add.TotalTokens
 	dst.CacheHitTokens += add.CacheHitTokens
+}
+
+// contextMessages collects the request-scoped context messages for one main
+// provider call and validates that they are plain system-role text blocks.
+// The tool-name list is passed to the injector so guidance providers can
+// describe only the tools actually offered on this call.
+func (a *Agent) contextMessages(ctx context.Context, sessionID string, definitions []llm.ToolSpec) ([]llm.Message, error) {
+	if a.contextInjector == nil {
+		return nil, nil
+	}
+	names := make([]string, 0, len(definitions))
+	for _, d := range definitions {
+		names = append(names, d.Name)
+	}
+	msgs, err := a.contextInjector.ContextMessages(ctx, sessionID, names)
+	if err != nil {
+		return nil, fmt.Errorf("agent: context injection: %w", err)
+	}
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	out := make([]llm.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Role != llm.RoleSystem || m.Content == "" || len(m.ToolCalls) > 0 || m.ToolCallID != "" || m.Name != "" || m.Reasoning != "" {
+			return nil, fmt.Errorf("agent: context injection: invalid message: only plain system-role text messages are allowed")
+		}
+		out = append(out, llm.Message{Role: llm.RoleSystem, Content: m.Content})
+	}
+	return out, nil
+}
+
+// requestMessages places the optional top-level system prompt first, then the
+// request-scoped context injection blocks, then the model-visible history.
+// Injected messages are never part of history or of the session log.
+func (a *Agent) requestMessages(injected, history []llm.Message) []llm.Message {
+	messages := make([]llm.Message, 0, len(history)+len(injected)+1)
+	if a.systemPrompt != "" {
+		messages = append(messages, llm.Message{Role: llm.RoleSystem, Content: a.systemPrompt})
+	}
+	messages = append(messages, injected...)
+	messages = append(messages, history...)
+	return messages
 }
 
 // historyForProvider returns a copy of history suitable for one provider

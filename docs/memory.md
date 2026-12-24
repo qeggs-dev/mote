@@ -4,6 +4,8 @@ mote 的记忆系统**直接复用 `mote.db` 中同一连接、同一事务边�
 
 实现：`internal/store/memories.go`（Store 方法）、`internal/store/schema_v4.go`（表）、`internal/tools/memory`（工具）；Host 在 `buildAgent` 中用 `memory.New(a.store).Tools()` 把四个工具注册给父 Agent（子代理仍只有四个文件工具）。
 
+Host 在提供 `memory_*` 工具时，还会通过请求级上下文注入的 `memory-guidance` 块给模型简洁的使用提示（何时读写、先搜后写、不要存密钥、记忆不会自动进入上下文）。`memories` 表本身不自动注入；只有工具结果会进入当轮上下文。见 [context-injection.md](context-injection.md)。
+
 ## 表结构（schema v4）
 
 ```sql

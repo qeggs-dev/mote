@@ -45,6 +45,20 @@ func openAIRequestMessageText(m map[string]any) string {
 	return s
 }
 
+// withoutContextInjection drops request-scoped <mote-context> messages so
+// assertions about the persisted conversation keep their original shape. The
+// injection itself is covered by internal/host/context_injection_test.go.
+func withoutContextInjection(msgs []map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(msgs))
+	for _, m := range msgs {
+		if m["role"] == "system" && strings.Contains(openAIRequestMessageText(m), "<mote-context ") {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
 func requestToolNamesContain(names []string, want ...string) bool {
 	have := map[string]bool{}
 	for _, n := range names {
@@ -73,7 +87,7 @@ func TestHostSubagentRunsFreshChildSessionWithFileToolsOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(workdir, "child-note.txt"), []byte(noteFileContent), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	parentSystem := customSystem + "\n\n" + toolDescriptionRequirement
+	parentSystem := customSystem
 	childSystem := parentSystem + "\n\n" + subagentRolePrompt
 	parentToolArgs, err := json.Marshal(map[string]any{
 		"description": "Delegate reading child-note.txt to a fresh subagent",
@@ -102,7 +116,8 @@ func TestHostSubagentRunsFreshChildSessionWithFileToolsOnly(t *testing.T) {
 		names := openAIRequestToolNames(decoded)
 		switch n {
 		case 1: // parent, before delegation
-			if len(msgs) != 2 || msgs[0]["role"] != "system" || msgs[0]["content"] != parentSystem || msgs[1]["role"] != "user" || msgs[1]["content"] != parentPrompt {
+			base := withoutContextInjection(msgs)
+			if len(base) != 2 || base[0]["role"] != "system" || base[0]["content"] != parentSystem || base[1]["role"] != "user" || base[1]["content"] != parentPrompt {
 				t.Errorf("parent first request = %+v", msgs)
 			}
 			if len(names) != 18 || !requestToolNamesContain(names, "list_dir", "read_file", "write_file", "edit_file", "shell", "subagent", "read_shell_log", "glob", "grep", "memory_write", "memory_search", "memory_read", "memory_list", "async_run", "wait_task", "task_status", "task_list", "cancel_task") {
@@ -110,7 +125,8 @@ func TestHostSubagentRunsFreshChildSessionWithFileToolsOnly(t *testing.T) {
 			}
 			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_parent_delegate", "subagent", string(parentToolArgs), 10, 5))
 		case 2: // child, fresh context
-			if len(msgs) != 2 || msgs[0]["role"] != "system" || msgs[0]["content"] != childSystem || msgs[1]["role"] != "user" || msgs[1]["content"] != childPrompt {
+			base := withoutContextInjection(msgs)
+			if len(base) != 2 || base[0]["role"] != "system" || base[0]["content"] != childSystem || base[1]["role"] != "user" || base[1]["content"] != childPrompt {
 				t.Errorf("child first request = %+v", msgs)
 			}
 			if len(names) != 4 || !requestToolNamesContain(names, "list_dir", "read_file", "write_file", "edit_file") || requestToolNamesContain(names, "subagent") {
@@ -126,10 +142,11 @@ func TestHostSubagentRunsFreshChildSessionWithFileToolsOnly(t *testing.T) {
 			if len(names) != 4 || requestToolNamesContain(names, "subagent") {
 				t.Errorf("child second request tools = %v, want four file tools only", names)
 			}
-			if len(msgs) != 4 || msgs[3]["role"] != "tool" || msgs[3]["tool_call_id"] != "call_child_read" {
+			base := withoutContextInjection(msgs)
+			if len(base) != 4 || base[3]["role"] != "tool" || base[3]["tool_call_id"] != "call_child_read" {
 				t.Errorf("child second request messages = %+v", msgs)
 			}
-			last := openAIRequestMessageText(msgs[len(msgs)-1])
+			last := openAIRequestMessageText(base[len(base)-1])
 			if !strings.HasPrefix(last, "Purpose: Read the child note file\n") || !strings.Contains(last, noteFileContent) {
 				t.Errorf("child file tool result = %q, want Purpose + note content", last)
 			}
@@ -140,11 +157,12 @@ func TestHostSubagentRunsFreshChildSessionWithFileToolsOnly(t *testing.T) {
 			}
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse(childReport, 2000, 20))
 		case 4: // parent, after subagent tool result
-			if len(msgs) != 4 || len(names) != 18 || !requestToolNamesContain(names, "subagent") {
-				t.Errorf("parent second request = %d msgs, tools=%v", len(msgs), names)
+			base := withoutContextInjection(msgs)
+			if len(base) != 4 || len(names) != 18 || !requestToolNamesContain(names, "subagent") {
+				t.Errorf("parent second request = %d msgs, tools=%v", len(base), names)
 			}
-			if len(msgs) == 4 {
-				last := msgs[3]
+			if len(base) == 4 {
+				last := base[3]
 				text := openAIRequestMessageText(last)
 				if last["role"] != "tool" || last["tool_call_id"] != "call_parent_delegate" || !strings.HasPrefix(text, "Purpose: Delegate reading child-note.txt to a fresh subagent\n") || !strings.Contains(text, "Subagent session: ses_") || !strings.Contains(text, childReport) {
 					t.Errorf("parent subagent tool result = %+v, want Purpose + child session id + report", last)
@@ -456,7 +474,8 @@ func TestHostSubagentInheritsCompactionBudget(t *testing.T) {
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("Got It", 10, 2))
 		case 5:
 			msgs := openAIRequestMessages(decoded)
-			if len(names) != 4 || len(msgs) != 4 || msgs[1]["role"] != "user" || !strings.Contains(openAIRequestMessageText(msgs[1]), "CHILD_BRIEF: note read; report pending") || msgs[2]["role"] != "assistant" || msgs[2]["content"] != "Got It" || msgs[3]["role"] != "user" || msgs[3]["content"] != sessionlog.CompactionContinueMessage {
+			base := withoutContextInjection(msgs)
+			if len(names) != 4 || len(base) != 4 || base[1]["role"] != "user" || !strings.Contains(openAIRequestMessageText(base[1]), "CHILD_BRIEF: note read; report pending") || base[2]["role"] != "assistant" || base[2]["content"] != "Got It" || base[3]["role"] != "user" || base[3]["content"] != sessionlog.CompactionContinueMessage {
 				t.Errorf("child post-compaction request = %d tools, %+v; want files only + child summary handshake", len(names), msgs)
 			}
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("CHILD_FINAL", 50, 10))

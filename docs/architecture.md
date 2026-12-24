@@ -52,14 +52,16 @@ Starter (mote [flags])
 Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
 
 1. 从 SQLite `settings` 读取 `llm.base_url`、`llm.model`、`llm.api_key`；缺失或为空时返回 `CONFIG_REQUIRED`。
-2. 先注册本回合的 `activeTurn` 与审批 gate 并把 gate 放进回合 ctx，然后按配置用 `internal/llm/{openai,anthropic,gemini}` 创建 Provider（非流式），注册 **18 个工具**：13 个普通工具（四个文件工具 + `shell` + `read_shell_log` + `glob` + `grep` + `memory_write` + `memory_search` + `memory_read` + `memory_list` + `subagent`）加 5 个任务控制工具（`async_run` / `wait_task` / `task_status` / `task_list` / `cancel_task`），并把 Host TaskPool 传给 `agent.Options.TaskPool`；读取当前模型的 per-model profile（`context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning`，默认 128000 / 上限 75% / 100 / false，未显式配置的 limit/threshold 可回退 `MOTE_CONTEXT_LIMIT_TOKENS` / `MOTE_COMPACT_AFTER_TOKENS`），再构造 `internal/agent.Agent`。
+2. 先注册本回合的 `activeTurn` 与审批 gate 并把 gate 放进回合 ctx，然后按配置用 `internal/llm/{openai,anthropic,gemini}` 创建 Provider（非流式），注册 **18 个工具**：13 个普通工具（四个文件工具 + `shell` + `read_shell_log` + `glob` + `grep` + `memory_write` + `memory_search` + `memory_read` + `memory_list` + `subagent`）加 5 个任务控制工具（`async_run` / `wait_task` / `task_status` / `task_list` / `cancel_task`），并把 Host TaskPool 传给 `agent.Options.TaskPool`；读取当前模型的 per-model profile（`context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning`，默认 128000 / 上限 75% / 100 / false，未显式配置的 limit/threshold 可回退 `MOTE_CONTEXT_LIMIT_TOKENS` / `MOTE_COMPACT_AFTER_TOKENS`），再构造 `internal/agent.Agent`。同一次 `buildAgent` 也从 Host 启动时注册的 `contextRegistry` 构造一个共享的 `contextinject.Pipeline`（`agent.Options.ContextInjector`），交给父 Agent 和子代理使用；`contextPipeline` 绑定可注入时钟、动态沙盒环境、Host token/API key 脱敏与诊断观察钩子。
 3. Agent 向 append-only `session_log` 追加 `user/message`，用 `ListModelMessagesWithReasoning` 加载可见投影（默认请求构造时仍按 `SendReasoning` 脱敏）。每次主 Provider 调用前检查上下文预算：达到阈值时先对旧前缀做无工具摘要，再将摘要作为 **User** 消息向主模型真实请求 `Got It` 确认，系统填入 User `Continue the task.`，并保存为含安全保留尾段的 Compaction 边界，然后继续工具循环。
 4. 响应追加为 `assistant/message`（含 `content`、`reasoning`、`tool_calls`、`finish_reason`、`usage` 与该次 Provider 调用耗时 `duration_ms`；`usage.cache_hit_tokens` 记录缓存命中 token）。有工具调用时，为每个 call 追加 `tool/call`，执行（文件/搜索/日志/记忆工具、`shell` 或 `subagent`）后追加 `tool/result`，再把工具结果加入可见历史进入下一轮；未知工具、非法参数或工具错误会写回 `error: ...` 并标为 `is_error`。
 5. 模型给出没有工具调用的回答后，返回最终文本、步数、工具调用次数、压缩次数、usage 与完整消息列表；其中 `messages` 是默认 reasoning-free 的模型可见投影（从最新压缩边界开始），`entries` 是完整 append-only 日志。`usage` 包括摘要与 ack 确认调用；`steps` 只计主任务 assistant 步数。
 
+**上下文注入**：每个主循环步骤在预算检查前调用一次 `ContextInjector`（`internal/contextinject` 的 Pipeline）。它从已注册 Provider 收集 `agent-instructions`、`runtime-context`、`time-context`、`tool-guidance`、`memory-guidance`、`system-reminder`、`skill-catalog` 等块，清理/脱敏/排序/去重/裁剪后渲染为**一条** `<mote-context>` 包装的 system 消息，放在顶层系统提示之后、会话历史之前；没有块时省略。注入是 ephemeral 的：不写 `session_log`，不进入 `/messages`/`entries`/UI，不重复历史，也不进入摘要 transcript；但估算 token 计入上下文预算。压缩握手后的主请求仍是 `system prompt → 新注入 → User 摘要 → ack → Continue → kept tail`。Anthropic/Gemini adapter 把 system 消息提升为顶层 system 字段，OpenAI 兼容路径原样发送；三者都不影响 role 交替或工具配对。详见 [context-injection.md](context-injection.md)。
+
 思维链始终存在 `assistant/message` 的日志数据里；默认不进入下一轮 Provider 请求。某模型的 `send_reasoning=true` 时才按协议回传（OpenAI `reasoning_content`；Anthropic 普通 assistant text block；Gemini `thought` part，见 [llm.md](llm.md)）。完整事件类型、审计查询和迁移细节见 [session-log.md](session-log.md)；压缩边界字段、握手、安全 tail、估算和失败语义见 [context-compaction.md](context-compaction.md)。
 
-循环最多 16 步（Host 的 `defaultMaxSteps`）；`internal/agent` 自身默认 8 步。所有 Provider 调用与工具执行都传递 `context`，客户端断开时会取消。
+循环最多 16 步（Host 的 `defaultMaxSteps`）；`internal/agent` 自身默认 8 步。所有 Provider 调用与工具执行都传递 `context`，客户端断开时会取消。`defaultSystemPrompt` 现在只保留角色/工作方式；工具规则改由 `tool-guidance` 注入，自定义 `system_prompt` 原样使用、不再被追加 description 规则。
 
 **统一任务池**（`internal/tasks`）：所有非控制工具调用都提交为任务（普通调用由 Agent 隐式等待并返回原 result/err，`async_run` 立即返回 task id、`wait_task` 取结果）。任务只在 Host 内存存活；有界并发（默认 8）/队列（64）/保留（256 条），取消/关机取消全部任务；后台任务保留创建时的 approval gate（原回合结束即 gate close，审批失败不绕过）。五个控制工具内联执行，`async_run` 拒绝把它们当 target。细节见 [tasks.md](tasks.md)。 每个工具调用必须带必填的 `description` 操作描述（非空、单行、最多 500 字符；英文参数说明，校验由 `internal/tool.RequireDescription` 统一提供）。Agent 会把有效描述以 `Purpose: <description>` 行放进工具结果（成功和工具错误都带），再进入会话日志与下一轮模型历史；UI 的折叠摘要直接展示该描述。详见 [tools.md](tools.md)。
 
@@ -79,7 +81,7 @@ Host 以 Workspace 为 root 构造 `internal/tools/files.Toolkit`，提供四个
 
 ### SubAgent
 
-`subagent` 工具（`internal/tools/subagent` + `internal/host/subagent_runtime.go`）按 `description`、`prompt`、可选 `name` 同步委派一个全新 session；子代理复用同一 Provider、Store、工作目录、文件工具、系统提示与 per-model 上下文预算（包括 keep recent / send_reasoning），但只有文件工具，不能再委派。工具结果带 child session id 与最终报告；父子日志独立，子 usage 不计入父 `Result.Usage`。详见 [subagent.md](subagent.md)。
+`subagent` 工具（`internal/tools/subagent` + `internal/host/subagent_runtime.go`）按 `description`、`prompt`、可选 `name` 同步委派一个全新 session；子代理复用同一 Provider、Store、工作目录、文件工具、系统提示、per-model 上下文预算（包括 keep recent / send_reasoning）与同一个 contextinject Pipeline（runtime/time/instructions 照常，`tool-guidance` 按它的四个文件工具裁剪，`memory-guidance` 不出现），但只有文件工具，不能再委派。工具结果带 child session id 与最终报告；父子日志独立，子 usage 不计入父 `Result.Usage`。详见 [subagent.md](subagent.md)。
 
 ### WebUI Client
 
@@ -134,6 +136,7 @@ internal/childenv/   子进程环境净化
 internal/wire/       JSON 协议文档类型
 internal/llm/         Provider 无关的消息/工具/请求类型（含 reasoning 响应字段）
 internal/sessionlog/  会话日志事件结构、类型校验与 model-visible 投影
+internal/contextinject/ 请求级上下文注入：Provider/Registry/Pipeline、内置 kinds、预算与脱敏
 internal/llm/openai/  OpenAI 兼容 /chat/completions Provider
 internal/tool/        Tool 与 Registry 接口
 internal/approval/     每回合审批 gate、请求/决定、context Approver
@@ -145,7 +148,7 @@ internal/tools/memory/ memory_write/search/read/list 有限记忆工具（参数
 internal/tools/subagent/ subagent 委派工具（schema、校验、回调）
 internal/tasks/        Host 级有界任务池（Submit/Wait/Cancel/Shutdown，内存任务表）
 internal/tools/taskpool/  async_run / wait_task / task_status / task_list / cancel_task 控制工具
-internal/agent/      带工具调用的 Agent 循环、上下文预算/自动压缩与注册表
+internal/agent/      带工具调用的 Agent 循环、上下文预算/自动压缩、ContextInjector 接入与注册表
 internal/mcp/        MCP stdio 客户端（库，尚未接入 Host）
 ```
 

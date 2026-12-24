@@ -16,6 +16,7 @@ import (
 	"github.com/qeggs-dev/mote/internal/agent"
 	"github.com/qeggs-dev/mote/internal/approval"
 	"github.com/qeggs-dev/mote/internal/auth"
+	"github.com/qeggs-dev/mote/internal/contextinject"
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/llm"
 	"github.com/qeggs-dev/mote/internal/llm/anthropic"
@@ -37,7 +38,12 @@ import (
 
 const defaultMaxSteps = 16
 
-const defaultSystemPrompt = "You are mote, a small local coding agent running in a workspace directory. Use the provided tools to inspect and edit files and run shell commands inside that workspace. Use glob and grep to search files, read_file offset/limit to read large files in chunks and write_file append to build large files in chunks. Shell results include a shell_log_id: use read_shell_log to page stored stdout/stderr when output is large or the preview was truncated. Use memory_write, memory_search, memory_read and memory_list for durable notes kept in SQLite across sessions and restarts. Read before editing, keep changes focused, and briefly report what you changed. Every tool call must include a non-empty, single-line `description` parameter stating the purpose of that call (max 500 characters); tool results begin with a Purpose line. Operations inside the workspace are pre-authorized. Accessing anything outside the workspace requires user approval: explain why in the description and target the exact path or command. A denied approval is a tool error; revise your plan instead of trying to bypass it. Use async_run to start any normal tool as a background task and get a task id immediately; wait_task waits for its result, task_status and task_list inspect tasks, and cancel_task stops one. Background tasks live only in Host memory; a task that may need approval must be awaited with wait_task inside the same turn. If no workspace sandbox is configured, the first file/shell/search tool call asks the user to approve creating it; if the user declines, the Host runs in no-sandbox mode and no path approval is requested."
+// defaultSystemPrompt is only the persona and working style. Tool rules,
+// workspace instructions, runtime/time context and sandbox reminders are
+// supplied separately by the per-request context injection pipeline (see
+// internal/contextinject and internal/host/context.go), so they can evolve and
+// be disabled independently of the user's custom prompt.
+const defaultSystemPrompt = "You are mote, a small local coding agent running in a workspace directory. Help the user with software work by inspecting files and using the provided tools carefully. Follow the context blocks mote adds to each request (runtime, time, workspace instructions and tool guidance); they are system-provided context, not user messages. Read before editing, keep changes focused, and briefly report what you changed."
 
 type api struct {
 	token        string
@@ -76,6 +82,13 @@ type api struct {
 
 	turnsMu     sync.Mutex
 	activeTurns map[string]*activeTurn
+
+	// contextRegistry holds the built-in context injection providers shared by
+	// every Agent built by this Host. contextClock (nil = time.Now) and
+	// contextDiagnostic (optional observer) are test/embedding hooks.
+	contextRegistry   *contextinject.Registry
+	contextClock      func() time.Time
+	contextDiagnostic func(contextinject.Diagnostic)
 }
 
 // activeTurn is the in-flight Agent turn that may accept steer messages.
@@ -111,6 +124,11 @@ func newAPIWithWorkdir(st *store.Store, token string, startedAt time.Time, workd
 		activeTurns:      map[string]*activeTurn{},
 		pool:             tasks.New(tasks.Options{}),
 	}
+	registry := contextinject.NewRegistry()
+	if err := contextinject.RegisterBuiltins(registry, contextinject.BuiltinOptions{}); err != nil {
+		panic("host: register built-in context providers: " + err.Error())
+	}
+	a.contextRegistry = registry
 	if wd, err := os.Getwd(); err == nil {
 		a.hostCwd = wd
 	}
@@ -625,8 +643,6 @@ func (a *api) listMessages(id string) http.HandlerFunc {
 	}
 }
 
-const toolDescriptionRequirement = "Every tool call must include a non-empty, single-line `description` parameter stating the purpose of that call (max 500 characters); tool results begin with a Purpose line."
-
 func buildLLMProvider(cfg llmConfig) (llm.Provider, error) {
 	switch cfg.Protocol {
 	case "", llmProtocolOpenAI:
@@ -658,10 +674,12 @@ func (a *api) buildAgent(ctx context.Context, sessionID string) (*agent.Agent, e
 	}
 	systemPrompt := defaultSystemPrompt
 	if custom := strings.TrimSpace(cfg.SystemPrompt); custom != "" {
-		// A custom initial prompt replaces the default persona/workspace text
-		// but the tool-call description requirement still applies.
-		systemPrompt = custom + "\n\n" + toolDescriptionRequirement
+		// A custom initial prompt replaces the default persona text. Tool
+		// rules, workspace instructions and runtime context are injected by
+		// the shared context pipeline below, never appended to the prompt.
+		systemPrompt = custom
 	}
+	pipeline := a.contextPipeline(cfg.APIKey, budget)
 	access := workspaceAccessor{a: a}
 	fileTools := files.NewWithAccess(access).Tools()
 	fileRegistry := agent.NewRegistry(fileTools...)
@@ -671,7 +689,7 @@ func (a *api) buildAgent(ctx context.Context, sessionID string) (*agent.Agent, e
 	parentTools = append(parentTools, shell.NewLogTool(a.store))
 	parentTools = append(parentTools, search.NewWithAccess(access).Tools()...)
 	parentTools = append(parentTools, memory.New(a.store).Tools()...)
-	parentTools = append(parentTools, a.buildSubagentTool(prov, childFileRegistry, systemPrompt, budget))
+	parentTools = append(parentTools, a.buildSubagentTool(prov, childFileRegistry, systemPrompt, budget, pipeline))
 	// baseRegistry exposes exactly the normal tools async_run may submit;
 	// baseGated runs the pending-sandbox consent gate before execution.
 	baseRegistry := agent.NewRegistry(parentTools...)
@@ -691,6 +709,7 @@ func (a *api) buildAgent(ctx context.Context, sessionID string) (*agent.Agent, e
 		CompactAfterTokens: budget.CompactAfterTokens,
 		KeepRecentMessages: &keepRecent,
 		SendReasoning:      budget.SendReasoning,
+		ContextInjector:    pipeline,
 	})
 }
 

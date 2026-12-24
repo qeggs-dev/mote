@@ -27,6 +27,8 @@ Workspace 沙盒有三种状态：`workspace`（显式有效 `--workspace DIR` �
 
 所有工具的名字、英文描述与 JSON Schema 都由 `Definition()` 暴露给模型；所有 schema 都是 `additionalProperties:false`。参数 JSON 的字段名与上表一致（`old_text`、`new_text`、`replace_all`、`case_sensitive`、`timeout_seconds` 等为 snake_case）。
 
+工具使用规则（`description` 必填、workspace 边界/审批、`async_run`/`wait_task`、`read_shell_log`、`subagent` 等）现在由每次请求的上下文注入 `tool-guidance` 提供，并只描述本次真正提供的工具（子代理仅四个文件工具时不会看到 async_run/memory 提示）；记忆工具的使用提示在 `memory-guidance`。`defaultSystemPrompt` 只保留角色/工作方式，自定义 `system_prompt` 也原样使用。注入的契约、优先级与安全边界见 [context-injection.md](context-injection.md)。
+
 ## 必填操作描述（`description`）
 
 每个工具调用都必须带非空的 `description` 字符串，用来说明**这次调用要做什么/为什么需要它**（用户规则 R-005）。所有 18 个工具的 schema 都把 `description` 列入 `required`，并在 `Execute` 的任何副作用之前用 `internal/tool.RequireDescription` 校验：`strings.TrimSpace` 后非空；不得含任何 Unicode 控制字符（换行、制表符、NUL 等）；按 rune 计最多 500 字符。失败返回英文错误（`description is required` / `description must be a single line without control characters` / `description must be at most 500 characters`）。

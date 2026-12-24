@@ -288,13 +288,8 @@ func calibratedPromptTokens(estimate, lastPromptTokens, lastEstimatedTokens int)
 	return effective
 }
 
-func (a *Agent) estimateContextTokens(history []llm.Message, definitions []llm.ToolSpec) int {
-	messages := make([]llm.Message, 0, len(history)+1)
-	if a.systemPrompt != "" {
-		messages = append(messages, llm.Message{Role: llm.RoleSystem, Content: a.systemPrompt})
-	}
-	messages = append(messages, history...)
-	return estimateRequestTokens(llm.Request{Messages: messages, Tools: definitions})
+func (a *Agent) estimateContextTokens(history []llm.Message, definitions []llm.ToolSpec, injected []llm.Message) int {
+	return estimateRequestTokens(llm.Request{Messages: a.requestMessages(injected, history), Tools: definitions})
 }
 
 // --- summary prompt and request ---
