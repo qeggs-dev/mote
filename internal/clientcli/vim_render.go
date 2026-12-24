@@ -262,26 +262,6 @@ func styleLogLine(l renderedLog) string {
 	}
 }
 
-var helpRawLines = []string{
-	`快捷键 Shortcuts（按任意键关闭）`,
-	` Enter 发送 · Shift+Enter/Ctrl+J/\ + Enter 换行 · Tab 补全 / 命令`,
-	` ↑/↓ 多行移动/历史 · Ctrl+P/N 历史 · PgUp/PgDn 滚动 · ? 帮助`,
-	` Esc 进 NORMAL/中断 · Ctrl+C 清空再按退出/中断 · Ctrl+D 删字符/两次退出`,
-	` Ctrl+A/E 行首尾 · Ctrl+K/U/W 删除 · Ctrl+Y 粘贴 · Ctrl+S 暂存 · Ctrl+←/→ 词移动`,
-	``,
-	`NORMAL 模态（Esc 进入，i/a 返回 INSERT）`,
-	` h j k l 移动 · 0 ^ $ 行首尾 · w b e 词 · gg/G 首末行 · x X D dd 删除`,
-	` i a I A o O 插入 · C S cc s 修改 · r 替换 · yy p P 复制粘贴 · u 撤销`,
-	` / 插入斜杠进入 INSERT · Enter 发送 · Ctrl+J/Shift+Enter 换行`,
-	``,
-	`NORMAL 命令：按 : 进入命令输入（Enter 执行 · Esc 取消 · ↑/↓ 历史）`,
-	` :sessions :new [title] :use ID :history :export [file] :config :status :version`,
-	` :help :quit :tools :expand <N|all> :collapse <N|all> :toggle <N|all>`,
-	` 工具条目默认显示 [编号] 工具名 · description；用 :expand 展开参数/结果`,
-	` 以 / 开头 = 斜杠命令（Tab 补全），其他文本发给 Agent · 更多见 docs/cli.md`,
-	` 审批待处理时输入框变为审批输入：输入 y/yes 或 n/no（不分大小写）· Enter 提交 · Esc/Ctrl+C 取消本轮`,
-}
-
 const approvalInputPrompt = "审批模式 · 输入 y/yes 批准 或 n/no 拒绝（不分大小写）· Enter 提交 · Esc/Ctrl+C 取消本轮"
 
 func (u *vimUI) approvalDetailLines(width int) []string {
@@ -292,14 +272,6 @@ func (u *vimUI) approvalDetailLines(width int) []string {
 	var out []string
 	for _, line := range approvalPromptLines(p) {
 		out = append(out, wrapDisplay(line, width)...)
-	}
-	return out
-}
-
-func (u *vimUI) helpDisplayLines(width int) []string {
-	var out []string
-	for _, raw := range helpRawLines {
-		out = append(out, wrapDisplay(raw, width)...)
 	}
 	return out
 }
@@ -322,24 +294,32 @@ func (u *vimUI) renderFrame() string {
 	lines := make([]string, 0, h)
 
 	if u.showHelp {
-		help := u.helpDisplayLines(inner)
-		if len(help) > lay.logRows {
-			if lay.logRows > 0 {
-				help = append([]string(nil), help[:lay.logRows]...)
-				help[lay.logRows-1] = "… 其余键位见 docs/cli.md"
-			} else {
-				help = nil
-			}
+		all := buildHelpLines(inner)
+		maxScroll := len(all) - lay.logRows
+		if maxScroll < 0 {
+			maxScroll = 0
 		}
-		for i := 0; i < lay.logRows; i++ {
-			switch {
-			case i < len(help) && i == 0:
-				lines = append(lines, ansi(ansiBold+ansiCyan, help[i]))
-			case i < len(help):
-				lines = append(lines, help[i])
-			default:
-				lines = append(lines, "")
-			}
+		if u.helpScroll > maxScroll {
+			u.helpScroll = maxScroll
+		}
+		if u.helpScroll < 0 {
+			u.helpScroll = 0
+		}
+		start := u.helpScroll
+		end := start + lay.logRows
+		if end > len(all) {
+			end = len(all)
+		}
+		if end > start {
+			u.helpHint = fmt.Sprintf("帮助 %d–%d/%d · ↑↓ PgUp/PgDn", start+1, end, len(all))
+		} else {
+			u.helpHint = "↑↓ PgUp/PgDn 滚动"
+		}
+		for i := start; i < end; i++ {
+			lines = append(lines, all[i].styled)
+		}
+		for len(lines) < lay.logRows {
+			lines = append(lines, "")
 		}
 	} else {
 		logLines := u.log.renderLines(inner)
@@ -563,7 +543,7 @@ func (u *vimUI) statusLine(w int) string {
 	hintColor := ansiDim
 	switch {
 	case u.showHelp:
-		candidates = []string{"任意键关闭快捷键面板"}
+		candidates = []string{u.helpHint, "↑↓ PgUp/PgDn 滚动 · 其他键关闭", "↑↓ PgUp/PgDn", "↑↓ 滚动"}
 	case u.busy:
 		candidates = []string{fmt.Sprintf("%s Thinking… %s · %s", u.spinnerFrame(), formatElapsed(u.elapsed()), busyHint)}
 		hintColor = ansiCyan

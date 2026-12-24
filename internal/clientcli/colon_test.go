@@ -417,16 +417,29 @@ func TestHelpAndShortcutPanelListNormalCommands(t *testing.T) {
 
 	u := testUI(80, 24)
 	u.handleKey(keyEvent{kind: keyRune, r: '?'})
-	panel := u.helpDisplayLines(innerWidth(80))
-	lay := u.layout()
-	if len(panel) > lay.logRows {
-		t.Fatalf("shortcut panel does not fit an 80x24 terminal: %d lines > %d log rows", len(panel), lay.logRows)
-	}
-	plain := stripANSI(u.renderFrame())
-	for _, want := range []string{"NORMAL 命令", ":sessions", ":expand <N|all>", ":tools"} {
-		if !strings.Contains(plain, want) {
-			t.Errorf("? panel missing %q\n%s", want, plain)
+	whole := strings.Join(u.helpDisplayLines(innerWidth(80)), "\n")
+	for _, want := range []string{"快捷键 Shortcuts", "NORMAL 命令", ":sessions", ":expand <N|all>", ":tools", "审批", "docs/cli.md"} {
+		if !strings.Contains(whole, want) {
+			t.Errorf("full ? help catalog missing %q", want)
 		}
+	}
+	top := stripANSI(u.renderFrame())
+	if !strings.Contains(top, "快捷键 Shortcuts") || !strings.Contains(top, "NORMAL 模态") {
+		t.Fatalf("? panel top is missing its header or NORMAL section:\n%s", top)
+	}
+	if !strings.Contains(top, "帮助 1–") || !strings.Contains(top, "滚动") {
+		t.Fatalf("? panel footer missing scroll-position hint:\n%s", top)
+	}
+	u.handleKey(keyEvent{kind: keyRune, r: 'G'})
+	bottom := stripANSI(u.renderFrame())
+	for _, want := range []string{"NORMAL 命令", ":sessions", ":expand <N|all>", ":tools", "审批", "docs/cli.md"} {
+		if !strings.Contains(bottom, want) {
+			t.Errorf("? panel bottom missing %q\n%s", want, bottom)
+		}
+	}
+	u.handleKey(keyEvent{kind: keyRune, r: 'q'})
+	if u.showHelp {
+		t.Fatal("q should close help")
 	}
 }
 

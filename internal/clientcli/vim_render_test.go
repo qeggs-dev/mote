@@ -118,7 +118,7 @@ func TestRenderSlashMenuAndModes(t *testing.T) {
 	u.height = 40
 	u.showHelp = true
 	plain = stripANSI(u.renderFrame())
-	for _, want := range []string{"快捷键 Shortcuts", "Shift+Enter", "Ctrl+J", "NORMAL 模态", "u 撤销"} {
+	for _, want := range []string{"快捷键 Shortcuts", "Shift+Enter", "Ctrl+J", "NORMAL 模态", "撤销"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("help frame missing %q\n%s", want, plain)
 		}

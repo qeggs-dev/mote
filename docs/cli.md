@@ -81,7 +81,7 @@ printf '/status\n/quit\n' | ./mote
   提示文字变为"等待回复中…"，光标隐藏；此时除 Esc、Ctrl+C、PageUp/PageDown、
   Ctrl+L 外的按键被忽略。回复到达后显示结果，回到 INSERT 输入状态。
   若回合在等审批，输入区改为审批卡片（见「Workspace 与审批输入」）。
-- 空输入时按 ? 打开快捷键面板（覆盖 transcript 区，任意键关闭）。
+- 空输入时按 ? 打开快捷键面板（覆盖 transcript 区）。面板分节显示：输入 · INSERT / NORMAL 模态 / NORMAL 命令 / 审批；按键列对齐、描述按可见宽度折行并悬挂缩进，窄终端自动退化为单列。超过可视高度的内容可用 ↑/↓、j/k、PgUp/PgDn、Home/End 或 g/G 滚动，状态行显示「帮助 起–止/总行数」；Esc、Enter、q 或其他非滚动键关闭。
 - 错误显示在 transcript 的 error 行（红色）。聊天请求失败且输入框仍为空时，
   失败的那条输入会放回输入框便于重试；主动中断不会回填。
 

@@ -100,11 +100,13 @@ type vimUI struct {
 	started      time.Time
 	pendingText  string
 
-	flash     string
-	showHelp  bool
-	lastCtrlC time.Time
-	lastCtrlD time.Time
-	now       func() time.Time
+	flash      string
+	showHelp   bool
+	helpScroll int
+	helpHint   string
+	lastCtrlC  time.Time
+	lastCtrlD  time.Time
+	now        func() time.Time
 
 	// approval replaces the normal prompt while the active turn waits for a
 	// y/yes/n/no decision. approvalBuf holds that decision input.
@@ -150,7 +152,7 @@ func (u *vimUI) contentWidth() int {
 // handleKey is the single entry point for decoded key events.
 func (u *vimUI) handleKey(ev keyEvent) cliEffect {
 	if u.showHelp {
-		u.showHelp = false
+		u.handleHelpKey(ev)
 		return cliEffect{}
 	}
 	if u.busy && u.approval != nil {
@@ -193,6 +195,7 @@ func (u *vimUI) handleKey(ev keyEvent) cliEffect {
 		return cliEffect{}
 	case ev.kind == keyRune && ev.r == '?' && len(u.buf.text) == 0:
 		u.showHelp = true
+		u.helpScroll = 0
 		return cliEffect{}
 	}
 	if ev.kind == keyPaste {
