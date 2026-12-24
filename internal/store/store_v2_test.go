@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/llm"
+	"github.com/qeggs-dev/mote/internal/sessionlog"
 )
 
 // makeV1Database writes a schema version 1 mote database the same way the
@@ -22,7 +24,7 @@ func makeV1Database(t *testing.T) string {
 	p := newDatabase(t)
 	// Reset to a v1-shaped database: drop the v2 objects and their metadata.
 	rawExec(t, p,
-		`DROP TABLE messages`,
+		`DROP TABLE session_log`,
 		`DROP TABLE sessions`,
 		`DROP TABLE settings`,
 		`UPDATE meta SET value = '1' WHERE key = 'schema_version'`,
@@ -77,15 +79,15 @@ func queryRaw(t *testing.T, path, query string, args ...any) [][]string {
 }
 
 func TestSchemaConstants(t *testing.T) {
-	if SchemaVersion != 2 {
-		t.Fatalf("SchemaVersion = %d, want 2", SchemaVersion)
+	if SchemaVersion != 3 {
+		t.Fatalf("SchemaVersion = %d, want 3", SchemaVersion)
 	}
 	if MinSchemaVersion != 1 {
 		t.Fatalf("MinSchemaVersion = %d, want 1", MinSchemaVersion)
 	}
 }
 
-func TestV1DatabaseMigratesToV2(t *testing.T) {
+func TestV1DatabaseMigratesToV3(t *testing.T) {
 	p := makeV1Database(t)
 	info, err := Inspect(p)
 	if err != nil {
@@ -98,8 +100,8 @@ func TestV1DatabaseMigratesToV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(v1): %v", err)
 	}
-	if s.SchemaVersion() != 2 {
-		t.Fatalf("SchemaVersion after migration = %d, want 2", s.SchemaVersion())
+	if s.SchemaVersion() != 3 {
+		t.Fatalf("SchemaVersion after migration = %d, want 3", s.SchemaVersion())
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -108,24 +110,27 @@ func TestV1DatabaseMigratesToV2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.SchemaVersion != 2 {
-		t.Fatalf("post-migration schema = %d, want 2", info.SchemaVersion)
+	if info.SchemaVersion != 3 {
+		t.Fatalf("post-migration schema = %d, want 3", info.SchemaVersion)
 	}
-	if rows := queryRaw(t, p, `SELECT value FROM meta WHERE key = 'schema_version'`); len(rows) != 1 || rows[0][0] != "2" {
+	if rows := queryRaw(t, p, `SELECT value FROM meta WHERE key = 'schema_version'`); len(rows) != 1 || rows[0][0] != "3" {
 		t.Fatalf("meta schema_version = %v", rows)
 	}
-	if rows := queryRaw(t, p, `PRAGMA user_version`); len(rows) != 1 || rows[0][0] != "2" {
+	if rows := queryRaw(t, p, `PRAGMA user_version`); len(rows) != 1 || rows[0][0] != "3" {
 		t.Fatalf("user_version = %v", rows)
 	}
-	for _, table := range []string{"settings", "sessions", "messages"} {
+	for _, table := range []string{"settings", "sessions", "session_log"} {
 		if rows := queryRaw(t, p, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table); len(rows) != 1 {
 			t.Fatalf("table %s missing after migration: %v", table, rows)
 		}
 	}
-	if rows := queryRaw(t, p, `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_session_seq'`); len(rows) != 1 {
-		t.Fatalf("messages index missing after migration: %v", rows)
+	if rows := queryRaw(t, p, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'messages'`); len(rows) != 0 {
+		t.Fatalf("legacy messages table still exists: %v", rows)
 	}
-	// The migrated database is fully usable.
+	if rows := queryRaw(t, p, `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_session_log_session_type_seq'`); len(rows) != 1 {
+		t.Fatalf("session log index missing after migration: %v", rows)
+	}
+	// The migrated database is fully usable through the append-only API.
 	s, err = Open(p)
 	if err != nil {
 		t.Fatalf("reopen migrated database: %v", err)
@@ -135,8 +140,8 @@ func TestV1DatabaseMigratesToV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSession on migrated database: %v", err)
 	}
-	if _, err := s.AppendMessage(context.Background(), created.ID, llm.Message{Role: llm.RoleUser, Content: "hi"}); err != nil {
-		t.Fatalf("AppendMessage on migrated database: %v", err)
+	if _, err := s.AppendLog(context.Background(), created.ID, sessionlog.TypeUser, sessionlog.UserMessageData{Text: "hi"}); err != nil {
+		t.Fatalf("AppendLog on migrated database: %v", err)
 	}
 	if err := s.SetSetting(context.Background(), SettingLLMModel, "test-model"); err != nil {
 		t.Fatalf("SetSetting on migrated database: %v", err)
@@ -271,15 +276,15 @@ func TestMissingSessionReturnsNotFound(t *testing.T) {
 	if err := s.DeleteSession(ctx, missing); failure.CodeOf(err) != failure.NotFound {
 		t.Fatalf("DeleteSession err = %v, want NotFound", err)
 	}
-	if _, err := s.AppendMessage(ctx, missing, llm.Message{Role: llm.RoleUser, Content: "x"}); failure.CodeOf(err) != failure.NotFound {
-		t.Fatalf("AppendMessage err = %v, want NotFound", err)
+	if _, err := s.AppendLog(ctx, missing, sessionlog.TypeUser, sessionlog.UserMessageData{Text: "x"}); failure.CodeOf(err) != failure.NotFound {
+		t.Fatalf("AppendLog err = %v, want NotFound", err)
 	}
 	if _, err := s.ListMessages(ctx, missing); failure.CodeOf(err) != failure.NotFound {
 		t.Fatalf("ListMessages err = %v, want NotFound", err)
 	}
 }
 
-func TestMessageRoundTripAndOrdering(t *testing.T) {
+func TestSessionLogRoundTripOrderingAndProjection(t *testing.T) {
 	ctx := context.Background()
 	p := filepathJoinTemp(t)
 	s, err := Open(p)
@@ -292,52 +297,80 @@ func TestMessageRoundTripAndOrdering(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sent := []llm.Message{
+	calls := []llm.ToolCall{
+		{ID: "call_1", Name: "read_file", Arguments: `{"path":"a.txt"}`},
+		{ID: "call_2", Name: "list_dir", Arguments: `{}`},
+	}
+	usage := llm.Usage{PromptTokens: 20, CompletionTokens: 8, TotalTokens: 28}
+	events := []struct {
+		typ  sessionlog.Type
+		data any
+	}{
+		{sessionlog.TypeUser, sessionlog.UserMessageData{Text: "hello"}},
+		{sessionlog.TypeAssistant, sessionlog.AssistantMessageData{Content: "checking", Reasoning: "private reasoning", ToolCalls: calls, FinishReason: "tool_calls", Usage: &usage}},
+		{sessionlog.TypeToolCall, sessionlog.ToolCallData{CallID: "call_1", Name: "read_file", Arguments: `{"path":"a.txt"}`}},
+		{sessionlog.TypeToolCall, sessionlog.ToolCallData{CallID: "call_2", Name: "list_dir", Arguments: `{}`}},
+		{sessionlog.TypeToolResult, sessionlog.ToolResultData{CallID: "call_1", Name: "read_file", Content: "file body"}},
+		{sessionlog.TypeToolResult, sessionlog.ToolResultData{CallID: "call_2", Name: "list_dir", Content: "entries"}},
+		{sessionlog.TypeAssistant, sessionlog.AssistantMessageData{Content: "done"}},
+	}
+	for i, e := range events {
+		if i == 3 {
+			time.Sleep(2 * time.Millisecond)
+		}
+		got, err := s.AppendLog(ctx, sess.ID, e.typ, e.data)
+		if err != nil {
+			t.Fatalf("AppendLog(%d): %v", i, err)
+		}
+		if got.Seq != int64(i+1) || got.Type != e.typ || got.Time == "" || len(got.Data) == 0 {
+			t.Fatalf("AppendLog(%d) = %+v", i, got)
+		}
+		if _, err := time.Parse(time.RFC3339Nano, got.Time); err != nil {
+			t.Fatalf("AppendLog(%d) time %q: %v", i, got.Time, err)
+		}
+	}
+
+	entries, err := s.ListLog(ctx, sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(events) {
+		t.Fatalf("ListLog len = %d, want %d", len(entries), len(events))
+	}
+	for i, e := range events {
+		if entries[i].Seq != int64(i+1) || entries[i].Type != e.typ || entries[i].Time == "" {
+			t.Fatalf("entry %d = %+v, want type %s seq %d", i, entries[i], e.typ, i+1)
+		}
+	}
+	var assistant sessionlog.AssistantMessageData
+	if err := sessionlog.DecodeData(entries[1], &assistant); err != nil {
+		t.Fatal(err)
+	}
+	if assistant.Reasoning != "private reasoning" || len(assistant.ToolCalls) != 2 || assistant.FinishReason != "tool_calls" || assistant.Usage == nil || assistant.Usage.TotalTokens != 28 {
+		t.Fatalf("persisted assistant log data = %+v", assistant)
+	}
+
+	wantVisible := []llm.Message{
 		{Role: llm.RoleUser, Content: "hello"},
-		{Role: llm.RoleAssistant, Content: "", ToolCalls: []llm.ToolCall{
-			{ID: "call_1", Name: "read_file", Arguments: `{"path":"a.txt"}`},
-			{ID: "call_2", Name: "list_dir", Arguments: `{}`},
-		}},
+		{Role: llm.RoleAssistant, Content: "checking", ToolCalls: calls},
 		{Role: llm.RoleTool, Content: "file body", ToolCallID: "call_1", Name: "read_file"},
 		{Role: llm.RoleTool, Content: "entries", ToolCallID: "call_2", Name: "list_dir"},
 		{Role: llm.RoleAssistant, Content: "done"},
 	}
-	var seqs []int64
-	for i, m := range sent {
-		if i == 2 {
-			time.Sleep(2 * time.Millisecond)
-		}
-		seq, err := s.AppendMessage(ctx, sess.ID, m)
-		if err != nil {
-			t.Fatalf("AppendMessage(%d): %v", i, err)
-		}
-		seqs = append(seqs, seq)
-	}
-	for i := 1; i < len(seqs); i++ {
-		if seqs[i] <= seqs[i-1] {
-			t.Fatalf("seqs not increasing: %v", seqs)
-		}
-	}
-
-	got, err := s.ListMessages(ctx, sess.ID)
+	got, err := s.ListModelMessages(ctx, sess.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != len(sent) {
-		t.Fatalf("ListMessages returned %d messages, want %d", len(got), len(sent))
+	if !reflect.DeepEqual(got, wantVisible) {
+		t.Fatalf("ListModelMessages = %+v\nwant %+v", got, wantVisible)
 	}
-	for i := range sent {
-		if got[i].Role != sent[i].Role || got[i].Content != sent[i].Content || got[i].ToolCallID != sent[i].ToolCallID || got[i].Name != sent[i].Name {
-			t.Fatalf("message %d = %+v, want %+v", i, got[i], sent[i])
-		}
-		if len(got[i].ToolCalls) != len(sent[i].ToolCalls) {
-			t.Fatalf("message %d tool calls = %+v, want %+v", i, got[i].ToolCalls, sent[i].ToolCalls)
-		}
-		for j := range sent[i].ToolCalls {
-			if got[i].ToolCalls[j] != sent[i].ToolCalls[j] {
-				t.Fatalf("message %d tool call %d = %+v, want %+v", i, j, got[i].ToolCalls[j], sent[i].ToolCalls[j])
-			}
-		}
+	legacy, err := s.ListMessages(ctx, sess.ID)
+	if err != nil || !reflect.DeepEqual(legacy, wantVisible) {
+		t.Fatalf("ListMessages = %+v, %v; want model-visible projection", legacy, err)
+	}
+	encoded, _ := json.Marshal(got)
+	if strings.Contains(string(encoded), "private reasoning") || strings.Contains(string(encoded), "reasoning") {
+		t.Fatalf("model-visible projection leaked reasoning: %s", encoded)
 	}
 
 	after, err := s.GetSession(ctx, sess.ID)
@@ -345,39 +378,30 @@ func TestMessageRoundTripAndOrdering(t *testing.T) {
 		t.Fatal(err)
 	}
 	if after.UpdatedAt == sess.UpdatedAt {
-		t.Fatal("AppendMessage did not refresh session updated_at")
+		t.Fatal("AppendLog did not refresh session updated_at")
 	}
 	if after.CreatedAt != sess.CreatedAt || after.Title != sess.Title {
 		t.Fatalf("session metadata changed unexpectedly: %+v", after)
 	}
 
-	// Tool calls are stored as JSON text and empty lists as []. Inspect the
-	// raw rows after closing the exclusive owner connection.
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	rows := queryRaw(t, p, `SELECT seq, role, content, tool_calls, tool_call_id, name, created_at FROM messages WHERE session_id = ? ORDER BY seq ASC`, sess.ID)
-	if len(rows) != len(sent) {
-		t.Fatalf("raw message rows = %d, want %d", len(rows), len(sent))
+	rows := queryRaw(t, p, `SELECT seq, type, time, data FROM session_log WHERE session_id = ? ORDER BY seq ASC`, sess.ID)
+	if len(rows) != len(events) {
+		t.Fatalf("raw session_log rows = %d, want %d", len(rows), len(events))
 	}
-	if rows[0][3] != "[]" {
-		t.Fatalf("user tool_calls raw = %q, want []", rows[0][3])
-	}
-	var decoded []llm.ToolCall
-	if err := json.Unmarshal([]byte(rows[1][3]), &decoded); err != nil || len(decoded) != 2 || decoded[0].Name != "read_file" {
-		t.Fatalf("assistant tool_calls raw = %q (err=%v)", rows[1][3], err)
-	}
-	if rows[2][4] != "call_1" || rows[2][5] != "read_file" {
-		t.Fatalf("tool row = %v", rows[2])
-	}
-	for _, row := range rows {
-		if row[0] == "NULL" || row[6] == "" {
-			t.Fatalf("row missing seq/created_at: %v", row)
+	for i, row := range rows {
+		if row[0] != fmt.Sprintf("%d", i+1) || row[1] != string(events[i].typ) || row[2] == "" || row[3] == "" {
+			t.Fatalf("raw session_log row %d = %v", i, row)
 		}
+	}
+	if rows := queryRaw(t, p, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'messages'`); len(rows) != 0 {
+		t.Fatalf("messages table should be gone: %v", rows)
 	}
 }
 
-func TestDeleteSessionCascadesMessages(t *testing.T) {
+func TestDeleteSessionCascadesLog(t *testing.T) {
 	ctx := context.Background()
 	p := filepathJoinTemp(t)
 	s, err := Open(p)
@@ -394,7 +418,7 @@ func TestDeleteSessionCascadesMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range []string{keep.ID, gone.ID, gone.ID} {
-		if _, err := s.AppendMessage(ctx, id, llm.Message{Role: llm.RoleUser, Content: "msg"}); err != nil {
+		if _, err := s.AppendLog(ctx, id, sessionlog.TypeUser, sessionlog.UserMessageData{Text: "msg"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -404,14 +428,17 @@ func TestDeleteSessionCascadesMessages(t *testing.T) {
 	if msgs, err := s.ListMessages(ctx, keep.ID); err != nil || len(msgs) != 1 {
 		t.Fatalf("kept session messages = %+v, %v", msgs, err)
 	}
+	if _, err := s.ListLog(ctx, gone.ID); failure.CodeOf(err) != failure.NotFound {
+		t.Fatalf("ListLog(deleted) err = %v, want NotFound", err)
+	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if rows := queryRaw(t, p, `SELECT COUNT(*) FROM messages WHERE session_id = ?`, gone.ID); len(rows) != 1 || rows[0][0] != "0" {
-		t.Fatalf("deleted session still has messages: %v", rows)
+	if rows := queryRaw(t, p, `SELECT COUNT(*) FROM session_log WHERE session_id = ?`, gone.ID); len(rows) != 1 || rows[0][0] != "0" {
+		t.Fatalf("deleted session still has log entries: %v", rows)
 	}
-	if rows := queryRaw(t, p, `SELECT COUNT(*) FROM messages WHERE session_id = ?`, keep.ID); len(rows) != 1 || rows[0][0] != "1" {
-		t.Fatalf("kept session lost messages: %v", rows)
+	if rows := queryRaw(t, p, `SELECT COUNT(*) FROM session_log WHERE session_id = ?`, keep.ID); len(rows) != 1 || rows[0][0] != "1" {
+		t.Fatalf("kept session lost log entries: %v", rows)
 	}
 	if rows := queryRaw(t, p, `PRAGMA foreign_key_check`); len(rows) != 0 {
 		t.Fatalf("foreign_key_check after delete = %v", rows)

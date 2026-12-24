@@ -14,7 +14,7 @@ mote web: http://127.0.0.1:<port>/?key=<browser-key>
 
 - 顶部：Host 状态条（版本、协议、schema、PID、启动时间）与「配置」入口。
 - 左侧：会话列表、新建会话、模型配置摘要。
-- 主区：按时间显示 user / assistant / tool 消息，assistant 的 `tool_calls` 展示工具名与参数摘要（可展开），tool 结果折叠显示、截断过大内容。
+- 主区：按 `seq` 渲染完整 `session_log` 的 `entries`（不是只用模型可见的 `messages`）：`user/message` 为用户气泡；`assistant/message` 显示正文，并在 `reasoning` 非空时先显示一个默认折叠的「思维链 · N 字」块，展开是原文（保留换行）。`tool/call` 用 `call_id` 找对应的 `tool/result`，把调用名、参数、结果全文放进**同一个**默认折叠的 `<details class="tool-group">` 卡片组；summary 形如「工具调用 · edit_file · {…参数摘要}」，展开后包含「调用参数 / 结果」两段、seq/time/call id 与错误/未完成/无对应调用的状态标注。没有对应结果的 call 和没有对应 call 的 result 都不会被丢弃。未知类型的未来日志行仍以折叠的原始 JSON 显示，便于审计。
 - 输入区：多行 textarea，`Enter` 发送、`Shift+Enter` 换行；`Esc` 关闭配置面板，或在输入框聚焦时清空草稿；输入框随内容自动长高（上限 200px 后内部滚动）。
 - 配置面板：`base_url`、`model`、`api_key` 表单。API key 输入框始终为空（placeholder 提示已设置/未设置）；留空保存表示保留旧 key。配置响应只包含 `api_key_set`，不包含 key 明文。
 - 主题：亮白与暗色两套，跟随 `prefers-color-scheme`；配色、细描边、圆角与系统字体栈对齐 DSH 的亮/暗视觉（见下节）。窄屏可用，无外部 CDN/字体/图片。
@@ -23,7 +23,9 @@ mote web: http://127.0.0.1:<port>/?key=<browser-key>
 
 WebUI 的亮色主题以**亮白画布**为底（`#ffffff`），侧栏与低层 chrome 用 DSH 的冷灰白 `#f9fafb`，主文字 `#0f1115`、次级文字 `#61666b`、弱化 `#81858c`；细边框是低透明度黑色，聚焦环、发送按钮、链接式强调和用户气泡用 DSH 的蓝色（`#4176e6` / 柔和底 `#edf3fe` / `#e4edfd`）。暗色主题用 DSH 的 `#151517` 画布、`#1b1b1c` 侧栏、`#232324` 卡片，文字 `#f9fafb` / `#cfd3d6` / `#adb2b8`，强调蓝切到 `#7aaaff`。成功/错误色、圆角（8/10/12/16/20px）与 `-apple-system` + Segoe UI + PingFang/微软雅黑系统字体栈同样取自 DSH 的语义 token。
 
-聊天区是白色/近黑画布，assistant 回答不再套气泡；用户消息是浅蓝/深蓝的右对齐圆角气泡，工具调用与结果用低调的边框卡片。输入区是居中 DSH 风格圆角 composer，聚焦时显示蓝色细环；正文、代码/工具 pre 与 markdown 式排版使用同一套字号与字重层级。`theme_test.go` 的 `TestThemeUsesDSHPalette` 固定亮/暗两组关键 token 值，并防止退回暖米色旧配色。
+聊天区是白色/近黑画布，assistant 回答不再套气泡；用户消息是浅蓝/深蓝的右对齐圆角气泡。日志折叠块（工具组、思维链、未知日志）刻意更单调：1px 中性细边框、`border-radius: 0`（直角）、`box-shadow: none`、无渐变、无蓝色左侧强调条；summary 用正常字重和次级文字色，错误仅用错误色文字标注，展开的参数/结果 pre 也是方角等宽字体。输入区仍是居中 DSH 风格圆角 composer，聚焦时显示蓝色细环；正文、代码/工具 pre 与 markdown 式排版使用同一套字号与字重层级。`theme_test.go` 的 `TestThemeUsesDSHPalette` 固定亮/暗两组关键 token 值，并防止退回暖米色旧配色。
+
+**可审计性**：工具组和思维链卡片的折叠只是显示层，日志原文、chat/tool 参数、结果（过长时仅截断显示并明确标出）、seq/time/call id、错误状态都保留在 DOM 中可展开查看；节点带有 `data-log-seq` / `data-log-type` / `data-call-id` / `data-state` 属性。数据源与完整审计查询见 [session-log.md](session-log.md)。
 
 页面脚本使用 `textContent`/DOM API 渲染模型与用户文本，不把消息当 HTML 插入；测试覆盖含 `<img onerror=...>` 的消息不进入 DOM 元素。
 
@@ -38,8 +40,8 @@ WebUI 的亮色主题以**亮白画布**为底（`#ffffff`），侧栏与低层 
 | `PUT /api/ui/config` | `{base_url, model, api_key?}` → 新的脱敏 config |
 | `GET /api/ui/sessions` | `{sessions:[Session...]}` |
 | `POST /api/ui/sessions` | `{title}` → 201 `{session}` |
-| `GET /api/ui/sessions/{id}/messages` | `{session, messages:[...]}` |
-| `POST /api/ui/sessions/{id}/messages` | `{text}` → 同步运行一轮 Agent，返回与 Host `wire.SendMessageResponse` 相同结构 |
+| `GET /api/ui/sessions/{id}/messages` | `{session, messages:[...model-visible...], entries:[...完整 session_log...]}` |
+| `POST /api/ui/sessions/{id}/messages` | `{text}` → 同步运行一轮 Agent，返回与 Host `wire.SendMessageResponse` 相同结构（含 `messages` 与 `entries`） |
 
 所有 `POST`/`PUT` 都必须带 `X-Mote-Web: 1`，并在存在 `Origin`/`Sec-Fetch-Site` 时校验同源（`Origin` 的 scheme/host 必须等于请求 Host；`Sec-Fetch-Site` 只接受 `same-origin`/`none`）。缺少自定义头 → 403 `FORBIDDEN`；未带 cookie → 401 `UNAUTHORIZED`。这层校验在调用 Host 之前执行。
 
@@ -49,6 +51,6 @@ WebUI 的亮色主题以**亮白画布**为底（`#ffffff`），侧栏与低层 
 
 ## 测试
 
-`go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图；设置 `MOTE_EDGE_FORCE_DARK=1` 会加 `--force-dark-mode` 验证暗色主题。2026-12-24 亮色与暗色都在本机 Edge headless 下通过了 DOM 冒烟并截图检查（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动差异回归。
+`go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程（含 `entries`）、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env；`theme_test.go` 固定 DSH 亮/暗 token；`log_render_test.go` 同时做源码级断言和 Node 最小 DOM harness（node 不存在时跳过），验证工具调用+结果在同一 `<details class="tool-group">` 默认折叠、思维链默认折叠且原文精确保留、孤儿/未完成/错误/截断标注、seq 顺序和直角单调样式。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图；设置 `MOTE_EDGE_FORCE_DARK=1` 会加 `--force-dark-mode` 验证暗色主题。2026-12-24 亮色与暗色都在本机 Edge headless 下通过了 DOM 冒烟并截图检查（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动差异回归。
 
 `internal/e2e.TestWebUIBrowserAPIDrivesRealHostAndEditsFile` 用真实编译的 `mote` Host 进程 + 回环 WebUI 运行 + `httptest` 假 OpenAI 服务验证：cookie 登录 → 配置 → 创建会话 → 发消息 → Agent 调用 `edit_file` 改写工作目录文件 → 历史持久化。

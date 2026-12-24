@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/qeggs-dev/mote/internal/failure"
-	"github.com/qeggs-dev/mote/internal/llm"
+	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/store"
 	"github.com/qeggs-dev/mote/internal/version"
 	"github.com/qeggs-dev/mote/internal/wire"
@@ -44,7 +44,7 @@ type fakeHost struct {
 	mu       sync.Mutex
 	events   []hostEvent
 	sessions []store.Session
-	messages map[string][]llm.Message
+	entries  map[string][]sessionlog.Entry
 	baseURL  string
 	model    string
 	apiKey   string
@@ -55,28 +55,38 @@ type fakeHost struct {
 func newFakeHost(t *testing.T) *fakeHost {
 	t.Helper()
 	f := &fakeHost{
-		t:        t,
-		messages: map[string][]llm.Message{},
-		baseURL:  "https://llm.example.test/v1",
-		model:    "test-model",
-		apiKey:   fakeAPIKey,
-		nextID:   1,
-		errors:   map[string]*failure.Error{},
+		t:       t,
+		entries: map[string][]sessionlog.Entry{},
+		baseURL: "https://llm.example.test/v1",
+		model:   "test-model",
+		apiKey:  fakeAPIKey,
+		nextID:  1,
+		errors:  map[string]*failure.Error{},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serveHTTP))
 	t.Cleanup(f.srv.Close)
 	return f
 }
 
+// testLogEntry builds one append-only session log entry for fake Host fixtures.
+func testLogEntry(seq int64, typ sessionlog.Type, data any) sessionlog.Entry {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		panic(err)
+	}
+	return sessionlog.Entry{Seq: seq, Type: typ, Time: "2026-01-02T03:04:05Z", Data: raw}
+}
+
 // seedSession adds a session at the top of the most-recently-updated list.
-func (f *fakeHost) seedSession(id, title string, msgs ...llm.Message) {
+// entries is the complete append-only session log the Host returns for it.
+func (f *fakeHost) seedSession(id, title string, entries ...sessionlog.Entry) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sessions = append([]store.Session{{
 		ID: id, Title: title,
 		CreatedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-01-03T04:05:06Z",
 	}}, f.sessions...)
-	f.messages[id] = append([]llm.Message{}, msgs...)
+	f.entries[id] = append([]sessionlog.Entry{}, entries...)
 }
 
 // failRoute makes the next matching Host route answer with an error envelope.
@@ -208,8 +218,8 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		now := "2026-01-05T06:07:08Z"
 		sess := store.Session{ID: id, Title: title, CreatedAt: now, UpdatedAt: now}
 		f.sessions = append([]store.Session{sess}, f.sessions...)
-		if f.messages[id] == nil {
-			f.messages[id] = []llm.Message{}
+		if f.entries[id] == nil {
+			f.entries[id] = []sessionlog.Entry{}
 		}
 		f.mu.Unlock()
 		writeTestJSON(w, http.StatusCreated, wire.SessionResponse{Session: sess})
@@ -223,16 +233,18 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		case http.MethodGet:
 			f.mu.Lock()
 			sess, found := f.findSessionLocked(id)
-			msgs := append([]llm.Message{}, f.messages[id]...)
+			entries := append([]sessionlog.Entry(nil), f.entries[id]...)
 			f.mu.Unlock()
 			if !found {
 				writeTestError(w, http.StatusNotFound, failure.New(failure.NotFound, "session not found: %s", id))
 				return
 			}
-			if msgs == nil {
-				msgs = []llm.Message{}
+			msgs, err := sessionlog.ModelMessages(entries)
+			if err != nil {
+				writeTestError(w, http.StatusInternalServerError, failure.New(failure.Internal, "project messages: %v", err))
+				return
 			}
-			writeTestJSON(w, http.StatusOK, wire.MessageListResponse{Session: sess, Messages: msgs})
+			writeTestJSON(w, http.StatusOK, wire.MessageListResponse{Session: sess, Messages: msgs, Entries: entries})
 		case http.MethodPost:
 			var in wire.SendMessageRequest
 			if err := json.Unmarshal(bodyBytes, &in); err != nil {
@@ -252,9 +264,10 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			reply := "回声：" + text
-			f.messages[id] = append(f.messages[id],
-				llm.Message{Role: llm.RoleUser, Content: text},
-				llm.Message{Role: llm.RoleAssistant, Content: reply},
+			next := int64(len(f.entries[id]) + 1)
+			f.entries[id] = append(f.entries[id],
+				testLogEntry(next, sessionlog.TypeUser, sessionlog.UserMessageData{Text: text}),
+				testLogEntry(next+1, sessionlog.TypeAssistant, sessionlog.AssistantMessageData{Content: reply}),
 			)
 			sess.UpdatedAt = "2026-01-05T06:07:09Z"
 			for i := range f.sessions {
@@ -262,7 +275,14 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 					f.sessions[i] = sess
 				}
 			}
-			resp := wire.SendMessageResponse{Content: reply, Steps: 1, Messages: append([]llm.Message{}, f.messages[id]...)}
+			entries := append([]sessionlog.Entry{}, f.entries[id]...)
+			msgs, err := sessionlog.ModelMessages(entries)
+			if err != nil {
+				f.mu.Unlock()
+				writeTestError(w, http.StatusInternalServerError, failure.New(failure.Internal, "project messages: %v", err))
+				return
+			}
+			resp := wire.SendMessageResponse{Content: reply, Steps: 1, Messages: msgs, Entries: entries}
 			f.mu.Unlock()
 			writeTestJSON(w, http.StatusOK, resp)
 		default:

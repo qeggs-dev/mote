@@ -24,10 +24,13 @@ type ToolCall struct {
 	Arguments string `json:"arguments,omitempty"`
 }
 
-// Message is one provider-neutral chat message.
+// Message is one provider-neutral chat message. Reasoning carries a model's
+// chain-of-thought response text; it is persisted in the session log but never
+// projected into the next model-visible context.
 type Message struct {
 	Role       Role       `json:"role"`
 	Content    string     `json:"content,omitempty"`
+	Reasoning  string     `json:"reasoning,omitempty"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
 	Name       string     `json:"name,omitempty"`

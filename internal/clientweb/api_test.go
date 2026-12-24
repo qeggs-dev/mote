@@ -10,6 +10,7 @@ import (
 	"github.com/qeggs-dev/mote/internal/apiclient"
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/llm"
+	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/version"
 	"github.com/qeggs-dev/mote/internal/wire"
 )
@@ -24,7 +25,9 @@ var writeCases = []struct {
 
 func TestAPIAuthAndCSRF(t *testing.T) {
 	host := newFakeHost(t)
-	host.seedSession("sess-a", "已有会话", llm.Message{Role: llm.RoleUser, Content: "你好"})
+	host.seedSession("sess-a", "已有会话",
+		testLogEntry(1, sessionlog.TypeUser, sessionlog.UserMessageData{Text: "你好"}),
+	)
 	h := newHandler(browserKey, apiclient.New(host.srv.URL, hostSecret))
 	anon := &webClient{t: t, h: h}
 	before := host.eventCount()
@@ -124,11 +127,17 @@ func TestAPIAuthAndCSRF(t *testing.T) {
 func TestBrowserAPIFlow(t *testing.T) {
 	host := newFakeHost(t)
 	host.seedSession("sess-a", "已有会话",
-		llm.Message{Role: llm.RoleUser, Content: "看看文件"},
-		llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "call-1", Name: "read_file", Arguments: `{"path":"notes.txt"}`}}},
-		llm.Message{Role: llm.RoleTool, Name: "read_file", ToolCallID: "call-1", Content: "第一行\n第二行"},
-		llm.Message{Role: llm.RoleAssistant, Content: "完成"},
-		llm.Message{Role: llm.RoleAssistant, Content: `<img src=x onerror="alert(1)">`},
+		testLogEntry(1, sessionlog.TypeUser, sessionlog.UserMessageData{Text: "看看文件"}),
+		testLogEntry(2, sessionlog.TypeAssistant, sessionlog.AssistantMessageData{
+			Content:      "我来读一下。",
+			Reasoning:    "先看看 notes.txt\n再回答",
+			ToolCalls:    []llm.ToolCall{{ID: "call-1", Name: "read_file", Arguments: `{"path":"notes.txt"}`}},
+			FinishReason: "tool_calls",
+		}),
+		testLogEntry(3, sessionlog.TypeToolCall, sessionlog.ToolCallData{CallID: "call-1", Name: "read_file", Arguments: `{"path":"notes.txt"}`}),
+		testLogEntry(4, sessionlog.TypeToolResult, sessionlog.ToolResultData{CallID: "call-1", Name: "read_file", Content: "第一行\n第二行"}),
+		testLogEntry(5, sessionlog.TypeAssistant, sessionlog.AssistantMessageData{Content: "完成"}),
+		testLogEntry(6, sessionlog.TypeAssistant, sessionlog.AssistantMessageData{Content: `<img src=x onerror="alert(1)">`}),
 	)
 	h := newHandler(browserKey, apiclient.New(host.srv.URL, hostSecret))
 	c := newWebClient(t, h)
@@ -199,8 +208,41 @@ func TestBrowserAPIFlow(t *testing.T) {
 	if listed.Session.ID != "sess-a" || len(listed.Messages) != 5 {
 		t.Fatalf("messages payload = %+v", listed)
 	}
+	if len(listed.Entries) != 6 {
+		t.Fatalf("entries payload = %+v", listed.Entries)
+	}
+	for i, e := range listed.Entries {
+		if e.Seq != int64(i+1) {
+			t.Errorf("entries[%d].Seq = %d, want %d (ascending)", i, e.Seq, i+1)
+		}
+	}
+	var assistantLog sessionlog.AssistantMessageData
+	if err := sessionlog.DecodeData(listed.Entries[1], &assistantLog); err != nil {
+		t.Fatal(err)
+	}
+	if assistantLog.Reasoning != "先看看 notes.txt\n再回答" || assistantLog.Content != "我来读一下。" {
+		t.Errorf("assistant log entry = %+v", assistantLog)
+	}
+	if listed.Entries[2].Type != sessionlog.TypeToolCall || listed.Entries[3].Type != sessionlog.TypeToolResult {
+		t.Errorf("tool log order = %s, %s; want tool/call then tool/result", listed.Entries[2].Type, listed.Entries[3].Type)
+	}
+	var listedCall sessionlog.ToolCallData
+	if err := sessionlog.DecodeData(listed.Entries[2], &listedCall); err != nil {
+		t.Fatal(err)
+	}
+	var listedResult sessionlog.ToolResultData
+	if err := sessionlog.DecodeData(listed.Entries[3], &listedResult); err != nil {
+		t.Fatal(err)
+	}
+	if listedCall.CallID != "call-1" || listedCall.Name != "read_file" || listedCall.Arguments != `{"path":"notes.txt"}` ||
+		listedResult.CallID != "call-1" || listedResult.Content != "第一行\n第二行" {
+		t.Errorf("tool log pair = %+v / %+v", listedCall, listedResult)
+	}
 	if listed.Messages[1].Role != llm.RoleAssistant || len(listed.Messages[1].ToolCalls) != 1 {
 		t.Errorf("assistant tool call not passed through: %+v", listed.Messages[1])
+	}
+	if listed.Messages[1].Reasoning != "" {
+		t.Error("model-visible messages must not carry reasoning; it belongs to entries only")
 	}
 	if tc := listed.Messages[1].ToolCalls[0]; tc.Name != "read_file" || tc.Arguments != `{"path":"notes.txt"}` || tc.ID != "call-1" {
 		t.Errorf("tool call = %+v", tc)
@@ -236,8 +278,22 @@ func TestBrowserAPIFlow(t *testing.T) {
 		t.Errorf("create session Host event count = %d, want %d", host.eventCount(), before+1)
 	}
 
-	// --- Send message ------------------------------------------------------
+	// A brand-new session has no log yet: entries are an empty array, not null,
+	// and the page must be able to show its empty state without panicking.
 	id := created.Session.ID
+	w = c.get("/api/ui/sessions/" + id + "/messages")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET empty messages = %d: %s", w.Code, w.Body.String())
+	}
+	var emptyLog wire.MessageListResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &emptyLog); err != nil {
+		t.Fatal(err)
+	}
+	if emptyLog.Entries == nil || len(emptyLog.Entries) != 0 || emptyLog.Messages == nil || len(emptyLog.Messages) != 0 {
+		t.Errorf("empty session log = entries %#v messages %#v, want empty arrays", emptyLog.Entries, emptyLog.Messages)
+	}
+
+	// --- Send message ------------------------------------------------------
 	w = c.write(http.MethodPost, "/api/ui/sessions/"+id+"/messages", `{"text":"你好"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("POST message = %d: %s", w.Code, w.Body.String())
@@ -246,8 +302,16 @@ func TestBrowserAPIFlow(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &sent); err != nil {
 		t.Fatal(err)
 	}
-	if sent.Content != "回声：你好" || len(sent.Messages) != 2 {
+	if sent.Content != "回声：你好" || len(sent.Messages) != 2 || len(sent.Entries) != 2 {
 		t.Errorf("send response = %+v", sent)
+	}
+	if sent.Entries[0].Type != sessionlog.TypeUser || sent.Entries[0].Seq != 1 ||
+		sent.Entries[1].Type != sessionlog.TypeAssistant || sent.Entries[1].Seq != 2 {
+		t.Errorf("send response entries = %+v", sent.Entries)
+	}
+	var sentReply sessionlog.AssistantMessageData
+	if err := sessionlog.DecodeData(sent.Entries[1], &sentReply); err != nil || sentReply.Content != "回声：你好" {
+		t.Errorf("send response reply entry = %+v (err=%v)", sentReply, err)
 	}
 	if sent.Messages[0].Role != llm.RoleUser || sent.Messages[0].Content != "你好" {
 		t.Errorf("send history = %+v", sent.Messages)
@@ -259,6 +323,19 @@ func TestBrowserAPIFlow(t *testing.T) {
 		t.Errorf("send Host request = %+v", ev)
 	}
 	requireNoHostSecret(t, "POST message", w.Body.String())
+
+	// The complete log is also what a later GET returns for the same session.
+	w = c.get("/api/ui/sessions/" + id + "/messages")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET messages after send = %d: %s", w.Code, w.Body.String())
+	}
+	var afterSend wire.MessageListResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &afterSend); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterSend.Entries) != 2 || afterSend.Entries[1].Type != sessionlog.TypeAssistant {
+		t.Errorf("GET messages entries after send = %+v", afterSend.Entries)
+	}
 
 	// Empty text is rejected locally; the Host is not called.
 	before = host.eventCount()

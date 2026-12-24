@@ -12,6 +12,7 @@ import (
 
 	"github.com/qeggs-dev/mote/internal/agent"
 	"github.com/qeggs-dev/mote/internal/llm"
+	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/store"
 )
 
@@ -61,9 +62,9 @@ func cloneRequest(req llm.Request) llm.Request {
 }
 
 type fakeStore struct {
-	mu    sync.Mutex
-	msgs  []llm.Message
-	ended bool
+	mu      sync.Mutex
+	entries []sessionlog.Entry
+	next    int64
 }
 
 func (s *fakeStore) GetSession(ctx context.Context, id string) (store.Session, error) {
@@ -73,40 +74,44 @@ func (s *fakeStore) GetSession(ctx context.Context, id string) (store.Session, e
 	return store.Session{ID: id}, nil
 }
 
-func (s *fakeStore) AppendMessage(ctx context.Context, sessionID string, m llm.Message) (int64, error) {
+// AppendLog is the only write path: the fake keeps an append-only slice of
+// the same sessionlog entries the real store persists.
+func (s *fakeStore) AppendLog(ctx context.Context, sessionID string, typ sessionlog.Type, data any) (sessionlog.Entry, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return sessionlog.Entry{}, err
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return sessionlog.Entry{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m.ToolCalls = append([]llm.ToolCall(nil), m.ToolCalls...)
-	s.msgs = append(s.msgs, m)
-	return int64(len(s.msgs)), nil
+	s.next++
+	e := sessionlog.Entry{Seq: s.next, Type: typ, Time: "2026-01-02T03:04:05Z", Data: raw}
+	s.entries = append(s.entries, e)
+	return e, nil
 }
 
-func (s *fakeStore) ListMessages(ctx context.Context, sessionID string) ([]llm.Message, error) {
+func (s *fakeStore) ListModelMessages(ctx context.Context, sessionID string) ([]llm.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]llm.Message, len(s.msgs))
-	for i, m := range s.msgs {
-		m.ToolCalls = append([]llm.ToolCall(nil), m.ToolCalls...)
-		out[i] = m
-	}
-	return out, nil
+	return sessionlog.ModelMessages(s.entries)
 }
 
+// snapshot returns the model-visible projection of the fake log so the
+// existing persisted-message assertions keep checking what the model sees.
 func (s *fakeStore) snapshot() []llm.Message {
+	out, _ := s.ListModelMessages(context.Background(), "")
+	return out
+}
+
+func (s *fakeStore) logEntries() []sessionlog.Entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]llm.Message, len(s.msgs))
-	for i, m := range s.msgs {
-		m.ToolCalls = append([]llm.ToolCall(nil), m.ToolCalls...)
-		out[i] = m
-	}
-	return out
+	return append([]sessionlog.Entry(nil), s.entries...)
 }
 
 type fakeTool struct {
@@ -620,5 +625,113 @@ func TestSendCancelledJustAfterToolStopsNextProviderCall(t *testing.T) {
 	}
 	if got := len(st.snapshot()); got != 2 {
 		t.Errorf("stored %d messages, want user + assistant only", got)
+	}
+}
+
+func TestSendAppendsAuditLogButOnlyProjectsVisibleContext(t *testing.T) {
+	echo := newFakeTool("echo", func(ctx context.Context, args json.RawMessage) (string, error) {
+		var in map[string]string
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "", err
+		}
+		return "echo:" + in["text"], nil
+	})
+	st := &fakeStore{}
+	p := &fakeProvider{fn: sequence(
+		llm.Response{
+			Message: llm.Message{
+				Role:      llm.RoleAssistant,
+				Content:   "working",
+				Reasoning: "PRIVATE_REASONING_STEP",
+				ToolCalls: []llm.ToolCall{{ID: "call_echo", Name: "echo", Arguments: "{\"text\":\"hi\"}"}},
+			},
+			FinishReason: "tool_calls",
+			Usage:        llm.Usage{PromptTokens: 3, CompletionTokens: 2, TotalTokens: 5},
+		},
+		llm.Response{
+			Message:      llm.Message{Role: llm.RoleAssistant, Content: "finished", Reasoning: "FINAL_PRIVATE_THOUGHT"},
+			FinishReason: "stop",
+			Usage:        llm.Usage{PromptTokens: 7, CompletionTokens: 1, TotalTokens: 8},
+		},
+	)}
+	a, err := agent.New(agent.Options{Provider: p, Store: st, Tools: agent.NewRegistry(echo)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.Send(context.Background(), "ses_log", "please echo")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if res.Content != "finished" || res.Steps != 2 || res.ToolCalls != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+
+	entries := st.logEntries()
+	wantTypes := []sessionlog.Type{
+		sessionlog.TypeUser, sessionlog.TypeAssistant, sessionlog.TypeToolCall, sessionlog.TypeToolResult, sessionlog.TypeAssistant,
+	}
+	if len(entries) != len(wantTypes) {
+		t.Fatalf("log entries = %d, want %d: %+v", len(entries), len(wantTypes), entries)
+	}
+	for i, typ := range wantTypes {
+		if entries[i].Seq != int64(i+1) || entries[i].Type != typ {
+			t.Errorf("entry %d = seq %d type %s, want seq %d type %s", i, entries[i].Seq, entries[i].Type, i+1, typ)
+		}
+	}
+	var firstAssistant sessionlog.AssistantMessageData
+	if err := sessionlog.DecodeData(entries[1], &firstAssistant); err != nil {
+		t.Fatal(err)
+	}
+	if firstAssistant.Reasoning != "PRIVATE_REASONING_STEP" || firstAssistant.Content != "working" || len(firstAssistant.ToolCalls) != 1 || firstAssistant.ToolCalls[0].ID != "call_echo" {
+		t.Errorf("first assistant entry = %+v", firstAssistant)
+	}
+	if firstAssistant.FinishReason != "tool_calls" || firstAssistant.Usage == nil || firstAssistant.Usage.TotalTokens != 5 {
+		t.Errorf("assistant metadata = %+v", firstAssistant)
+	}
+	var call sessionlog.ToolCallData
+	if err := sessionlog.DecodeData(entries[2], &call); err != nil {
+		t.Fatal(err)
+	}
+	if call.CallID != "call_echo" || call.Name != "echo" || call.Arguments != "{\"text\":\"hi\"}" {
+		t.Errorf("tool/call entry = %+v", call)
+	}
+	var toolResult sessionlog.ToolResultData
+	if err := sessionlog.DecodeData(entries[3], &toolResult); err != nil {
+		t.Fatal(err)
+	}
+	if toolResult.CallID != "call_echo" || toolResult.Name != "echo" || toolResult.Content != "echo:hi" || toolResult.IsError {
+		t.Errorf("tool/result entry = %+v", toolResult)
+	}
+	var final sessionlog.AssistantMessageData
+	if err := sessionlog.DecodeData(entries[4], &final); err != nil {
+		t.Fatal(err)
+	}
+	if final.Content != "finished" || final.Reasoning != "FINAL_PRIVATE_THOUGHT" || len(final.ToolCalls) != 0 {
+		t.Errorf("final assistant entry = %+v", final)
+	}
+
+	if p.callCount() != 2 {
+		t.Fatalf("provider calls = %d, want 2", p.callCount())
+	}
+	// The second request contains the model-visible projection only: user,
+	// assistant content+tool_calls, tool result. No reasoning or tool/call line.
+	req := p.request(1)
+	if len(req.Messages) != 3 {
+		t.Fatalf("second request messages = %d, want 3: %+v", len(req.Messages), req.Messages)
+	}
+	for i, m := range req.Messages {
+		if m.Reasoning != "" {
+			t.Errorf("request[%d] message carries reasoning %q", i, m.Reasoning)
+		}
+	}
+	if req.Messages[1].Role != llm.RoleAssistant || len(req.Messages[1].ToolCalls) != 1 || req.Messages[1].Content != "working" {
+		t.Errorf("request assistant message = %+v", req.Messages[1])
+	}
+	if req.Messages[2].Role != llm.RoleTool || req.Messages[2].ToolCallID != "call_echo" || req.Messages[2].Content != "echo:hi" {
+		t.Errorf("request tool message = %+v", req.Messages[2])
+	}
+	raw, _ := json.Marshal(req.Messages)
+	if strings.Contains(string(raw), "PRIVATE_REASONING_STEP") || strings.Contains(string(raw), "FINAL_PRIVATE_THOUGHT") || strings.Contains(string(raw), "reasoning") {
+		t.Errorf("provider request leaked reasoning: %s", raw)
 	}
 }

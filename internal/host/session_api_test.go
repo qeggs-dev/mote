@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/qeggs-dev/mote/internal/failure"
+	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/store"
 	"github.com/qeggs-dev/mote/internal/version"
 	"github.com/qeggs-dev/mote/internal/wire"
@@ -115,8 +116,8 @@ func TestAgentSessionEditsWorkspaceFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first := `{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"notes.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello mote\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
-	second := `{"id":"chatcmpl-2","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Edited notes.txt"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}`
+	first := `{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"I should edit notes.txt for the user.","tool_calls":[{"id":"call_1","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"notes.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello mote\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+	second := `{"id":"chatcmpl-2","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Edited notes.txt","reasoning_content":"The file was updated, now reply."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}`
 	var mu sync.Mutex
 	var seen []map[string]any
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -181,6 +182,36 @@ func TestAgentSessionEditsWorkspaceFile(t *testing.T) {
 	if res.Messages[2].ToolCallID != "call_1" || !strings.Contains(res.Messages[2].Content, "notes.txt") {
 		t.Fatalf("tool message = %+v", res.Messages[2])
 	}
+
+	// The full append-only log is returned alongside the model-visible context.
+	wantEntries := []sessionlog.Type{sessionlog.TypeUser, sessionlog.TypeAssistant, sessionlog.TypeToolCall, sessionlog.TypeToolResult, sessionlog.TypeAssistant}
+	if len(res.Entries) != len(wantEntries) {
+		t.Fatalf("entries = %d, want %d: %+v", len(res.Entries), len(wantEntries), res.Entries)
+	}
+	for i, typ := range wantEntries {
+		if res.Entries[i].Seq != int64(i+1) || res.Entries[i].Type != typ {
+			t.Errorf("entry %d = seq %d type %s, want seq %d type %s", i, res.Entries[i].Seq, res.Entries[i].Type, i+1, typ)
+		}
+	}
+	var firstAssistant sessionlog.AssistantMessageData
+	if err := sessionlog.DecodeData(res.Entries[1], &firstAssistant); err != nil || firstAssistant.Reasoning != "I should edit notes.txt for the user." || len(firstAssistant.ToolCalls) != 1 {
+		t.Fatalf("reasoning log entry = %+v, %v", firstAssistant, err)
+	}
+	var toolCall sessionlog.ToolCallData
+	if err := sessionlog.DecodeData(res.Entries[2], &toolCall); err != nil || toolCall.CallID != "call_1" || toolCall.Name != "edit_file" {
+		t.Fatalf("tool/call entry = %+v, %v", toolCall, err)
+	}
+	var toolResult sessionlog.ToolResultData
+	if err := sessionlog.DecodeData(res.Entries[3], &toolResult); err != nil || toolResult.CallID != "call_1" || toolResult.IsError {
+		t.Fatalf("tool/result entry = %+v, %v", toolResult, err)
+	}
+	if res.Messages[1].Reasoning != "" || res.Messages[3].Reasoning != "" {
+		t.Fatalf("model-visible messages leaked reasoning: %+v", res.Messages)
+	}
+	rawMessages, _ := json.Marshal(res.Messages)
+	if strings.Contains(string(rawMessages), "I should edit") || strings.Contains(string(rawMessages), "reasoning") {
+		t.Fatalf("model-visible messages contain reasoning: %s", rawMessages)
+	}
 	after, err := os.ReadFile(filepath.Join(workdir, "notes.txt"))
 	if err != nil || string(after) != "hello mote\n" {
 		t.Fatalf("edited file = %q, %v", after, err)
@@ -217,6 +248,11 @@ func TestAgentSessionEditsWorkspaceFile(t *testing.T) {
 		t.Fatalf("last second-request message = %v", last)
 	}
 
+	rawRequests, _ := json.Marshal(requests)
+	if strings.Contains(string(rawRequests), "reasoning_content") || strings.Contains(string(rawRequests), "I should edit notes.txt") {
+		t.Fatalf("provider requests replayed reasoning: %s", rawRequests)
+	}
+
 	w = jsonCall(t, h, http.MethodGet, "/api/v1/sessions/"+sid+"/messages", nil)
 	if w.Code != 200 {
 		t.Fatalf("list messages = %d %s", w.Code, w.Body.String())
@@ -224,6 +260,9 @@ func TestAgentSessionEditsWorkspaceFile(t *testing.T) {
 	var hist wire.MessageListResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &hist); err != nil || len(hist.Messages) != 4 {
 		t.Fatalf("history = %+v, %v", hist, err)
+	}
+	if len(hist.Entries) != 5 || hist.Entries[4].Type != sessionlog.TypeAssistant {
+		t.Fatalf("history entries = %+v", hist.Entries)
 	}
 	w = jsonCall(t, h, http.MethodGet, "/api/v1/sessions", nil)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), sid) {

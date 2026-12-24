@@ -20,6 +20,7 @@ import (
 	"github.com/qeggs-dev/mote/internal/apiclient"
 	"github.com/qeggs-dev/mote/internal/childenv"
 	"github.com/qeggs-dev/mote/internal/clientweb"
+	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/wire"
 )
 
@@ -33,8 +34,8 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	toolCall := `{"id":"chatcmpl-web-tool","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_web_edit","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"greeting.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello webui\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
-	final := `{"id":"chatcmpl-web-final","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"WebUI 已编辑 greeting.txt。"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}`
+	toolCall := `{"id":"chatcmpl-web-tool","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"I should change greeting.txt to hello webui.","tool_calls":[{"id":"call_web_edit","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"greeting.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello webui\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+	final := `{"id":"chatcmpl-web-final","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"WebUI 已编辑 greeting.txt。","reasoning_content":"The edit succeeded; report it."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}`
 	var mu sync.Mutex
 	var bodies []map[string]any
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -179,7 +180,7 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 	}
 
 	code, data := call(http.MethodGet, "/api/ui/status", nil)
-	if code != 200 || !strings.Contains(string(data), `"schema_version":2`) {
+	if code != 200 || !strings.Contains(string(data), `"schema_version":3`) {
 		t.Fatalf("WebUI status = %d %s", code, data)
 	}
 	code, data = call(http.MethodPut, "/api/ui/config", map[string]string{"base_url": llmSrv.URL + "/v1", "model": "web-model", "api_key": "sk-web-secret"})
@@ -213,6 +214,26 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 	if sent.Content != "WebUI 已编辑 greeting.txt。" || sent.ToolCalls != 1 || len(sent.Messages) != 4 {
 		t.Fatalf("sent = %+v", sent)
 	}
+
+	assertLogEntryTypes(t, sent.Entries)
+	var firstReasoning sessionlog.AssistantMessageData
+	if err := sessionlog.DecodeData(sent.Entries[1], &firstReasoning); err != nil || firstReasoning.Reasoning != "I should change greeting.txt to hello webui." || len(firstReasoning.ToolCalls) != 1 {
+		t.Fatalf("first assistant log entry = %+v, %v", firstReasoning, err)
+	}
+	var toolResult sessionlog.ToolResultData
+	if err := sessionlog.DecodeData(sent.Entries[3], &toolResult); err != nil || toolResult.CallID != "call_web_edit" || toolResult.IsError {
+		t.Fatalf("tool result log entry = %+v, %v", toolResult, err)
+	}
+	rawMessages, _ := json.Marshal(sent.Messages)
+	if strings.Contains(string(rawMessages), "I should change") || strings.Contains(string(rawMessages), "reasoning") {
+		t.Fatalf("model-visible messages leaked reasoning: %s", rawMessages)
+	}
+	mu.Lock()
+	secondRequest, _ := json.Marshal(bodies[1])
+	mu.Unlock()
+	if strings.Contains(string(secondRequest), "reasoning_content") || strings.Contains(string(secondRequest), "I should change greeting.txt") {
+		t.Fatalf("second provider request replayed reasoning: %s", secondRequest)
+	}
 	after, err := os.ReadFile(target)
 	if err != nil || string(after) != "hello webui\n" {
 		t.Fatalf("greeting.txt = %q, %v", after, err)
@@ -221,6 +242,11 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 	if code != 200 || !strings.Contains(string(data), "WebUI 已编辑 greeting.txt。") {
 		t.Fatalf("WebUI history = %d %s", code, data)
 	}
+	var historyResponse wire.MessageListResponse
+	if err := json.Unmarshal(data, &historyResponse); err != nil || len(historyResponse.Entries) != 5 {
+		t.Fatalf("WebUI history entries = %d, err=%v", len(historyResponse.Entries), err)
+	}
+	assertLogEntryTypes(t, historyResponse.Entries)
 
 	mu.Lock()
 	totalRequests := len(bodies)
@@ -246,7 +272,7 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 			t.Fatalf("headless browser dump-dom: %v", err)
 		}
 		dom := string(domOut)
-		for _, want := range []string{"WebUI 已编辑 greeting.txt。", "greeting.txt", "会话", "配置"} {
+		for _, want := range []string{"WebUI 已编辑 greeting.txt。", "greeting.txt", "会话", "配置", "思维链", "工具调用", "class=\"tool-group\"", "class=\"reasoning\"", "调用参数", "I should change greeting.txt to hello webui."} {
 			if !strings.Contains(dom, want) {
 				t.Errorf("browser-rendered DOM missing %q", want)
 			}
@@ -288,5 +314,18 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("Host did not stop; stderr=%s", hostErr.String())
+	}
+}
+
+func assertLogEntryTypes(t *testing.T, entries []sessionlog.Entry) {
+	t.Helper()
+	want := []sessionlog.Type{sessionlog.TypeUser, sessionlog.TypeAssistant, sessionlog.TypeToolCall, sessionlog.TypeToolResult, sessionlog.TypeAssistant}
+	if len(entries) != len(want) {
+		t.Fatalf("session log entries = %d, want %d: %+v", len(entries), len(want), entries)
+	}
+	for i, typ := range want {
+		if entries[i].Seq != int64(i+1) || entries[i].Type != typ {
+			t.Errorf("log[%d] = seq %d type %s, want seq %d type %s", i, entries[i].Seq, entries[i].Type, i+1, typ)
+		}
 	}
 }

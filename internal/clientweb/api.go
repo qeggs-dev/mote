@@ -12,6 +12,7 @@ import (
 
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/llm"
+	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/store"
 	"github.com/qeggs-dev/mote/internal/version"
 	"github.com/qeggs-dev/mote/internal/wire"
@@ -311,6 +312,9 @@ func (h *webHandler) handleListMessages(w http.ResponseWriter, r *http.Request, 
 	if resp.Messages == nil {
 		resp.Messages = []llm.Message{}
 	}
+	if resp.Entries == nil {
+		resp.Entries = []sessionlog.Entry{}
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -332,6 +336,9 @@ func (h *webHandler) handleSendMessage(w http.ResponseWriter, r *http.Request, i
 	}
 	if resp.Messages == nil {
 		resp.Messages = []llm.Message{}
+	}
+	if resp.Entries == nil {
+		resp.Entries = []sessionlog.Entry{}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

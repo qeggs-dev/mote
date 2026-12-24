@@ -123,7 +123,7 @@ func TestStarterCLIEndToEnd(t *testing.T) {
 	if res.code != 0 {
 		t.Fatalf("mote exit=%d\nstdout=%s\nstderr=%s", res.code, res.stdout, res.stderr)
 	}
-	for _, want := range []string{"connected to host", "status: ok", "schema version: 2", "host version:", "protocol: 0.2.0"} {
+	for _, want := range []string{"connected to host", "status: ok", "schema version: 3", "host version:", "protocol: 0.2.0"} {
 		if !strings.Contains(res.stdout, want) {
 			t.Errorf("CLI output missing %q:\n%s", want, res.stdout)
 		}

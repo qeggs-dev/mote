@@ -1,0 +1,100 @@
+# 会话日志（APPEND_ONLY Session Log）
+
+从 schema v3 开始，mote 把每个会话的完整历史保存为一条只追加的会话日志（表 `session_log`），而不是可变的 messages 记录。日志里既有模型可见的上下文，也有思维链和工具调用审计信息；**只有模型可见的投影会发送给 Provider**，其余内容留给 UI 展示或直接查数据库。
+
+## 表结构
+
+```sql
+CREATE TABLE session_log (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  seq        INTEGER NOT NULL,
+  type       TEXT NOT NULL CHECK (type IN ('system/message','user/message','assistant/message','tool/call','tool/result')),
+  time       TEXT NOT NULL,
+  data       TEXT NOT NULL CHECK (json_valid(data)),
+  PRIMARY KEY (session_id, seq)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_session_log_session_type_seq ON session_log(session_id, type, seq);
+
+CREATE TRIGGER session_log_append_only
+BEFORE UPDATE ON session_log
+BEGIN
+  SELECT RAISE(ABORT, 'session_log is append-only');
+END;
+```
+
+- `seq` 在每个 session 内从 1 开始单调递增；`time` 是 UTC RFC3339Nano 文本；`data` 是类型相关的 JSON 对象。
+- 日志只能通过 `Store.AppendLog` 追加新行，没有修改/删除单条日志的 API；数据库触发器直接拒绝 `UPDATE session_log`。删除整个 session 时由外键级联清理该 session 的日志（会话内历史不可改）。
+- 每次追加在同一事务里更新 `sessions.updated_at`。
+
+## 事件类型
+
+| type | data |
+|---|---|
+| `system/message` | `{"text":"..."}`（仅 v2 迁移兼容；新 Agent 不写） |
+| `user/message` | `{"text":"用户输入"}` |
+| `assistant/message` | `{"content":"...","reasoning":"...","tool_calls":[{"id","name","arguments"}],"finish_reason":"...","usage":{...}}`；各项按需出现 |
+| `tool/call` | `{"call_id":"call_1","name":"edit_file","arguments":"{...}"}` |
+| `tool/result` | `{"call_id":"call_1","name":"edit_file","content":"...","is_error":false}` |
+
+一轮 Send 的追加顺序：`user/message` → `assistant/message` → 对每个 tool call 依次追加 `tool/call`、执行工具、追加 `tool/result` → 下一轮 `assistant/message`，直到某个 assistant 没有 tool_calls。模型调用失败、被取消或超过步数时，已经追加的行保留；不会回滚或改写。
+
+- `assistant/message` 的 `reasoning` 来自 OpenAI 兼容响应的 `reasoning_content`（没有时回退到 `reasoning` 字段），原样保存供审计。
+- `tool/call` 是显式的调用记录（方便按行审计，也与 assistant 上的 `tool_calls` 对应）；`tool/result` 记录工具实际返回或错误文本及 `is_error`。
+
+## 模型可见上下文（Model-Messages 投影）
+
+`Store.ListModelMessages` **在 SQL 里只选择** `system/message`、`user/message`、`assistant/message`、`tool/result` 四种行（不读也没有加载 reasoning 或 tool/call 行），再经 `sessionlog.ModelMessages` 投影为 Provider 的聊天消息：
+
+- `user/message` → `llm.Message{role:"user",content:text}`
+- `assistant/message` → `llm.Message{role:"assistant",content, tool_calls}`；**不复制 `reasoning`**，也不带 usage/finish_reason
+- `tool/result` → `llm.Message{role:"tool", content, tool_call_id:call_id, name}`
+- `tool/call`、未知的未来事件 → 不进入模型上下文
+
+因此 Provider 请求中的历史不包含思维链；`POST .../messages` 返回的 `messages` 也是这个 model-visible 投影，而 `entries` 才是完整日志。
+
+## HTTP 响应
+
+`GET /api/v1/sessions/{id}/messages` 与 `POST /api/v1/sessions/{id}/messages` 都返回：
+
+- `messages`：model-visible 上下文（user / assistant / tool；无 reasoning）
+- `entries`：完整 `session_log`，按 `seq` 升序；每项为 `{"seq","type","time","data"}`
+
+CLI 继续使用 `messages`；WebUI 用 `entries` 渲染折叠的思维链和「工具调用 + 结果」组。
+
+## 审计查询
+
+直接查询 SQLite（Host 退出后或用只读连接）即可还原全过程：
+
+```sql
+-- 按顺序看某个会话的全部行
+SELECT seq, type, time, data FROM session_log WHERE session_id = :session ORDER BY seq;
+
+-- 只看思维链（不会进入模型上下文）
+SELECT seq, json_extract(data, '$.reasoning') AS reasoning
+  FROM session_log
+ WHERE session_id = :session AND type = 'assistant/message' AND json_extract(data, '$.reasoning') IS NOT NULL
+ ORDER BY seq;
+
+-- 把 tool/call 与 tool/result 按 call_id 对上，并保留未完成调用/孤儿结果
+SELECT json_extract(data, '$.call_id') AS call_id,
+       MAX(CASE WHEN type = 'tool/call'   THEN seq END)  AS call_seq,
+       MAX(CASE WHEN type = 'tool/call'   THEN data END) AS call_data,
+       MAX(CASE WHEN type = 'tool/result' THEN seq END)  AS result_seq,
+       MAX(CASE WHEN type = 'tool/result' THEN data END) AS result_data,
+       MAX(CASE WHEN type = 'tool/result' THEN json_extract(data, '$.is_error') END) AS is_error
+  FROM session_log
+ WHERE session_id = :session AND type IN ('tool/call', 'tool/result')
+ GROUP BY json_extract(data, '$.call_id')
+ ORDER BY COALESCE(call_seq, result_seq);
+```
+
+## 迁移（v2 → v3）
+
+旧 `messages` 行按 session 和原 seq 顺序转换并重新编号：`user`→`user/message`；`system`→`system/message`；`assistant`→`assistant/message`，其 `tool_calls` 再展开为 `tool/call` 行；`tool`→`tool/result`；保留原 `created_at` 为 `time`。迁移成功后删除旧 `messages` 表。转换失败时整个 schema 迁移事务回滚，数据库保持 schema v2。v1 数据库依次迁移 v2→v3。
+
+## 边界
+
+- 这是「会话内 append-only」；没有修改/删除单条日志的操作。删除整个 session 会级联删除其日志（当前 HTTP API 未暴露删除会话）。
+- 审计内容按原样写入数据库（包括工具参数、工具结果和思维链）；所有数据仍按设计以明文保存，见 [database.md](database.md)。
+- 日志不会自动裁剪/压缩；目前没有分页 API，完整 entries 会随 session 增长，直接查询数据库或后续扩展分页是预期的演进方向。

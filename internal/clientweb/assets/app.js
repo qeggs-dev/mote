@@ -7,7 +7,7 @@
   var state = {
     sessions: [],
     currentId: null,
-    messages: [],
+    entries: [],
     config: null,
     sending: false,
     selectSeq: 0,
@@ -307,85 +307,302 @@
     try { return JSON.stringify(JSON.parse(raw), null, 2); } catch (err) { return raw; }
   }
 
-  function renderToolCall(tc) {
-    var name = tc && tc.name ? String(tc.name) : '未命名工具';
-    var rawArgs = tc && tc.arguments !== undefined && tc.arguments !== null ? String(tc.arguments) : '';
-    var box = document.createElement('div');
-    box.className = 'tool-call';
-    var head = document.createElement('div');
-    head.className = 'tool-head';
-    var badge = document.createElement('span');
-    badge.className = 'tool-badge';
-    badge.textContent = '工具调用';
-    head.appendChild(badge);
-    var nameEl = document.createElement('span');
-    nameEl.className = 'tool-name';
-    nameEl.textContent = name;
-    head.appendChild(nameEl);
-    box.appendChild(head);
-    var summary = document.createElement('code');
-    summary.className = 'tool-args-summary';
-    summary.textContent = summarizeArgs(rawArgs);
-    box.appendChild(summary);
-    if (rawArgs !== '') {
-      var details = document.createElement('details');
-      var sum = document.createElement('summary');
-      sum.textContent = '查看完整参数';
-      details.appendChild(sum);
-      var pre = document.createElement('pre');
-      pre.textContent = truncate(prettyArgs(rawArgs), 8000);
-      details.appendChild(pre);
-      box.appendChild(details);
+  // ---- session_log entries ------------------------------------------------
+  // entries is the complete append-only log: user/message, assistant/message
+  // (including reasoning), tool/call and tool/result. The model-visible
+  // messages projection is never used for rendering.
+
+  function parseEntryData(entry) {
+    var raw = entry && entry.data;
+    if (raw && typeof raw === 'object') { return raw; }
+    if (typeof raw === 'string' && raw !== '') {
+      try {
+        var parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') { return parsed; }
+      } catch (err) { /* not JSON: treat as empty data */ }
     }
-    return box;
+    return {};
   }
 
-  function renderToolResult(msg, content) {
-    var name = msg && msg.name ? String(msg.name) : '';
-    var details = document.createElement('details');
-    details.className = 'tool-result';
-    var sum = document.createElement('summary');
-    var head = name !== '' ? '工具结果 · ' + name : '工具结果';
-    var preview = content.replace(/\s+/g, ' ').trim();
-    if (preview.length > 100) { preview = preview.slice(0, 100) + '…'; }
-    sum.textContent = preview === '' ? head + '（空）' : head + ' — ' + preview;
-    details.appendChild(sum);
-    var pre = document.createElement('pre');
-    pre.textContent = content === '' ? '（无输出）' : truncate(content, MAX_TOOL_TEXT);
-    details.appendChild(pre);
-    return details;
+  function asText(value) {
+    if (value === undefined || value === null) { return ''; }
+    return typeof value === 'string' ? value : String(value);
   }
 
-  function renderMessage(msg) {
-    var role = msg && msg.role ? String(msg.role) : 'assistant';
+  function normalizeEntries(list) {
+    if (!Array.isArray(list)) { return []; }
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && typeof list[i] === 'object') { out.push(list[i]); }
+    }
+    var allSequenced = out.length > 0;
+    for (var j = 0; j < out.length; j++) {
+      if (typeof out[j].seq !== 'number') { allSequenced = false; break; }
+    }
+    if (allSequenced) {
+      out.sort(function (a, b) { return a.seq - b.seq; });
+    }
+    return out;
+  }
+
+  function setLogAttrs(el, entry) {
+    if (!entry) { return el; }
+    if (entry.seq !== undefined && entry.seq !== null) {
+      el.setAttribute('data-log-seq', String(entry.seq));
+    }
+    if (entry.type !== undefined && entry.type !== null) {
+      el.setAttribute('data-log-type', String(entry.type));
+    }
+    return el;
+  }
+
+  function entryCallID(entry) {
+    return asText(parseEntryData(entry).call_id);
+  }
+
+  function createMessageArticle(entry, role) {
     var wrap = document.createElement('article');
     wrap.className = 'msg role-' + role.replace(/[^a-z]/gi, '');
+    setLogAttrs(wrap, entry);
     var label = document.createElement('div');
     label.className = 'msg-role';
     label.textContent = roleLabel(role);
     wrap.appendChild(label);
-    var content = msg && typeof msg.content === 'string' ? msg.content : '';
-    var calls = msg && Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-    if (role === 'tool') {
-      wrap.appendChild(renderToolResult(msg, content));
-      return wrap;
-    }
+    return wrap;
+  }
+
+  function appendMessageContent(wrap, text) {
+    var body = document.createElement('div');
+    body.className = 'msg-content' + (text === '' ? ' empty' : '');
+    body.textContent = text === '' ? '（空消息）' : text;
+    wrap.appendChild(body);
+  }
+
+  function renderReasoning(entry, reasoning) {
+    var details = document.createElement('details');
+    details.className = 'reasoning';
+    setLogAttrs(details, entry);
+    var summary = document.createElement('summary');
+    summary.textContent = '思维链 · ' + Array.from(reasoning).length + ' 字';
+    details.appendChild(summary);
+    var body = document.createElement('div');
+    body.className = 'reasoning-body';
+    var pre = document.createElement('pre');
+    pre.className = 'reasoning-text';
+    pre.textContent = reasoning;
+    body.appendChild(pre);
+    details.appendChild(body);
+    return details;
+  }
+
+  function renderTextEntry(entry, role, text) {
+    var wrap = createMessageArticle(entry, role);
+    appendMessageContent(wrap, text);
+    return wrap;
+  }
+
+  function renderAssistantEntry(entry) {
+    var data = parseEntryData(entry);
+    var reasoning = asText(data.reasoning);
+    var content = asText(data.content);
+    if (reasoning === '' && content === '') { return null; }
+    var wrap = createMessageArticle(entry, 'assistant');
+    if (reasoning !== '') { wrap.appendChild(renderReasoning(entry, reasoning)); }
     if (content !== '') {
       var body = document.createElement('div');
       body.className = 'msg-content';
       body.textContent = content;
       wrap.appendChild(body);
     }
-    for (var i = 0; i < calls.length; i++) {
-      wrap.appendChild(renderToolCall(calls[i]));
-    }
-    if (content === '' && calls.length === 0) {
-      var empty = document.createElement('div');
-      empty.className = 'msg-content empty';
-      empty.textContent = '（空消息）';
-      wrap.appendChild(empty);
-    }
     return wrap;
+  }
+
+  function renderUnknownEntry(entry) {
+    var details = document.createElement('details');
+    details.className = 'log-raw';
+    setLogAttrs(details, entry);
+    var summary = document.createElement('summary');
+    var seqLabel = entry && entry.seq !== undefined && entry.seq !== null ? ' · seq ' + entry.seq : '';
+    summary.textContent = '日志条目 · ' + (asText(entry && entry.type) || 'unknown') + seqLabel;
+    details.appendChild(summary);
+    var pre = document.createElement('pre');
+    var raw = entry ? entry.data : undefined;
+    if (typeof raw === 'string') {
+      pre.textContent = raw === '' ? '（空）' : raw;
+    } else {
+      try { pre.textContent = JSON.stringify(raw, null, 2); } catch (err) { pre.textContent = String(raw); }
+      if (pre.textContent === undefined) { pre.textContent = '（空）'; }
+    }
+    details.appendChild(pre);
+    return details;
+  }
+
+  function toolArgsText(data) {
+    var raw = data ? data.arguments : '';
+    if (raw === undefined || raw === null) { return ''; }
+    if (typeof raw === 'string') { return raw; }
+    try { return JSON.stringify(raw, null, 2); } catch (err) { return String(raw); }
+  }
+
+  function summarizeResult(raw) {
+    var s = asText(raw).replace(/\s+/g, ' ').trim();
+    if (s === '') { return '（空结果）'; }
+    if (s.length > 120) { s = s.slice(0, 120) + '…'; }
+    return s;
+  }
+
+  function toolGroupState(callEntry, resultEntry) {
+    var isError = !!(resultEntry && parseEntryData(resultEntry).is_error);
+    if (!callEntry) { return isError ? 'orphan-error' : 'orphan-result'; }
+    if (!resultEntry) { return 'unfinished'; }
+    return isError ? 'error' : 'ok';
+  }
+
+  function toolSummaryText(callEntry, resultEntry, state) {
+    var parts = [];
+    var callData = callEntry ? parseEntryData(callEntry) : null;
+    var resultData = resultEntry ? parseEntryData(resultEntry) : null;
+    if (callEntry) {
+      parts.push('工具调用');
+      parts.push(asText(callData.name) || '未命名工具');
+      parts.push(summarizeArgs(toolArgsText(callData)));
+    } else {
+      parts.push('工具结果');
+      parts.push(asText(resultData && resultData.name) || '未命名工具');
+      parts.push('无对应调用');
+    }
+    if (state === 'error' || state === 'orphan-error') { parts.push('错误'); }
+    if (state === 'unfinished') { parts.push('未完成'); }
+    if (!callEntry) { parts.push(summarizeResult(resultData && resultData.content)); }
+    return parts.join(' · ');
+  }
+
+  function renderToolGroup(callEntry, resultEntry) {
+    var callData = callEntry ? parseEntryData(callEntry) : null;
+    var resultData = resultEntry ? parseEntryData(resultEntry) : null;
+    var state = toolGroupState(callEntry, resultEntry);
+    var isError = state === 'error' || state === 'orphan-error';
+    var lead = callEntry || resultEntry;
+
+    var details = document.createElement('details');
+    details.className = 'tool-group';
+    setLogAttrs(details, lead);
+    if (callEntry && resultEntry && resultEntry.seq !== undefined && resultEntry.seq !== null) {
+      details.setAttribute('data-result-seq', String(resultEntry.seq));
+    }
+    var callID = asText(callData && callData.call_id) || asText(resultData && resultData.call_id);
+    if (callID !== '') { details.setAttribute('data-call-id', callID); }
+    details.setAttribute('data-state', state);
+    details.setAttribute('data-tool-name', asText(callData && callData.name) || asText(resultData && resultData.name) || '未命名工具');
+
+    var summary = document.createElement('summary');
+    summary.textContent = toolSummaryText(callEntry, resultEntry, state);
+    details.appendChild(summary);
+
+    var body = document.createElement('div');
+    body.className = 'tool-group-body';
+
+    var metaParts = [];
+    if (lead && lead.seq !== undefined && lead.seq !== null) { metaParts.push('seq ' + lead.seq); }
+    if (callID !== '') { metaParts.push(callID); }
+    if (resultEntry && lead && resultEntry.seq !== lead.seq) { metaParts.push('结果 seq ' + resultEntry.seq); }
+    if (lead && lead.time) {
+      var when = formatTime(lead.time);
+      if (when !== '') { metaParts.push(when); }
+    }
+    if (metaParts.length > 0) {
+      var meta = document.createElement('div');
+      meta.className = 'log-meta';
+      meta.textContent = metaParts.join(' · ');
+      body.appendChild(meta);
+    }
+
+    var callSection = document.createElement('section');
+    callSection.className = 'tool-section';
+    var callLabel = document.createElement('div');
+    callLabel.className = 'tool-section-label';
+    callLabel.textContent = callEntry ? '调用参数' : '调用';
+    callSection.appendChild(callLabel);
+    var argsPre = document.createElement('pre');
+    argsPre.className = 'tool-args';
+    if (callEntry) {
+      var argsRaw = toolArgsText(callData);
+      argsPre.textContent = argsRaw === '' ? '（无参数）' : prettyArgs(argsRaw);
+    } else {
+      argsPre.textContent = '（无对应调用）';
+      argsPre.classList.add('tool-pending');
+    }
+    callSection.appendChild(argsPre);
+    body.appendChild(callSection);
+
+    var resultSection = document.createElement('section');
+    resultSection.className = 'tool-section';
+    var resultLabel = document.createElement('div');
+    resultLabel.className = 'tool-section-label';
+    var contentText = resultEntry ? asText(resultData.content) : '';
+    var wasTruncated = contentText.length > MAX_TOOL_TEXT;
+    if (!resultEntry) {
+      resultLabel.textContent = '结果';
+    } else if (wasTruncated) {
+      resultLabel.textContent = '结果（已截断，共 ' + contentText.length + ' 字）';
+    } else {
+      resultLabel.textContent = '结果';
+    }
+    if (isError) { resultLabel.textContent += ' · 错误'; resultLabel.classList.add('tool-error'); }
+    resultSection.appendChild(resultLabel);
+    var resultPre = document.createElement('pre');
+    resultPre.className = 'tool-result-text';
+    if (!resultEntry) {
+      resultPre.textContent = '（未收到结果）';
+      resultPre.classList.add('tool-pending');
+    } else if (contentText === '') {
+      resultPre.textContent = '（无输出）';
+    } else {
+      resultPre.textContent = truncate(contentText, MAX_TOOL_TEXT);
+    }
+    if (isError) { resultPre.classList.add('tool-error'); }
+    resultSection.appendChild(resultPre);
+    body.appendChild(resultSection);
+
+    details.appendChild(body);
+    return details;
+  }
+
+  function renderEntries(entries) {
+    var list = normalizeEntries(entries);
+    var frag = document.createDocumentFragment();
+    var usedResults = {};
+    for (var i = 0; i < list.length; i++) {
+      if (usedResults[i]) { continue; }
+      var entry = list[i];
+      var type = asText(entry.type);
+      var node = null;
+      if (type === 'user/message') {
+        node = renderTextEntry(entry, 'user', asText(parseEntryData(entry).text));
+      } else if (type === 'assistant/message') {
+        node = renderAssistantEntry(entry);
+      } else if (type === 'system/message') {
+        node = renderTextEntry(entry, 'system', asText(parseEntryData(entry).text));
+      } else if (type === 'tool/call') {
+        var callID = entryCallID(entry);
+        var matchIndex = -1;
+        if (callID !== '') {
+          for (var j = i + 1; j < list.length; j++) {
+            if (usedResults[j]) { continue; }
+            if (asText(list[j].type) !== 'tool/result') { continue; }
+            if (entryCallID(list[j]) === callID) { matchIndex = j; break; }
+          }
+        }
+        if (matchIndex >= 0) { usedResults[matchIndex] = true; }
+        node = renderToolGroup(entry, matchIndex >= 0 ? list[matchIndex] : null);
+      } else if (type === 'tool/result') {
+        node = renderToolGroup(null, entry);
+      } else {
+        node = renderUnknownEntry(entry);
+      }
+      if (node) { frag.appendChild(node); }
+    }
+    return frag;
   }
 
   function renderMessages() {
@@ -394,14 +611,12 @@
       showPlaceholder('还没有会话。点击「新建会话」，或直接在下方输入消息开始。');
       return;
     }
-    if (state.messages.length === 0) {
+    if (!state.entries || state.entries.length === 0) {
       showPlaceholder('这个会话还没有消息，在下方输入开始对话。');
       return;
     }
     els.messages.textContent = '';
-    var frag = document.createDocumentFragment();
-    state.messages.forEach(function (m) { frag.appendChild(renderMessage(m)); });
-    els.messages.appendChild(frag);
+    els.messages.appendChild(renderEntries(state.entries));
     els.messages.scrollTop = els.messages.scrollHeight;
   }
 
@@ -414,12 +629,12 @@
     showPlaceholder('正在加载消息…');
     return api('GET', '/api/ui/sessions/' + encodeURIComponent(id) + '/messages').then(function (data) {
       if (seq !== state.selectSeq) { return; }
-      state.messages = data && Array.isArray(data.messages) ? data.messages : [];
+      state.entries = data && Array.isArray(data.entries) ? data.entries : [];
       if (data && data.session) { updateSession(data.session); }
       renderMessages();
     }).catch(function (err) {
       if (seq !== state.selectSeq) { return; }
-      state.messages = [];
+      state.entries = [];
       renderMessages();
       showAlert(els.chatError, '加载消息失败：' + formatError(err));
     });
@@ -430,7 +645,7 @@
       state.sessions = data && Array.isArray(data.sessions) ? data.sessions : [];
       if (state.currentId && !state.sessions.some(function (s) { return s.id === state.currentId; })) {
         state.currentId = null;
-        state.messages = [];
+        state.entries = [];
       }
       hideAlert(els.sessionsError);
       renderSessions();
@@ -455,7 +670,7 @@
       var s = data.session;
       state.sessions.unshift(s);
       state.currentId = s.id;
-      state.messages = [];
+      state.entries = [];
       state.selectSeq++;
       renderSessions();
       renderMessages();
@@ -496,7 +711,7 @@
         var s = data.session;
         state.sessions.unshift(s);
         state.currentId = s.id;
-        state.messages = [];
+        state.entries = [];
         state.selectSeq++;
         sessionId = s.id;
         createdHere = true;
@@ -507,7 +722,7 @@
     return chain.then(function () {
       return api('POST', '/api/ui/sessions/' + encodeURIComponent(sessionId) + '/messages', { text: text });
     }).then(function (data) {
-      if (Array.isArray(data.messages)) { state.messages = data.messages; }
+      state.entries = data && Array.isArray(data.entries) ? data.entries : [];
       els.input.value = '';
       autoGrow();
       renderMessages();

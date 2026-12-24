@@ -18,6 +18,7 @@ import (
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/llm"
 	"github.com/qeggs-dev/mote/internal/llm/openai"
+	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/store"
 	"github.com/qeggs-dev/mote/internal/tools/files"
 	"github.com/qeggs-dev/mote/internal/version"
@@ -319,7 +320,7 @@ func (a *api) listMessages(id string) http.HandlerFunc {
 			writeFailure(w, err)
 			return
 		}
-		messages, err := a.store.ListMessages(r.Context(), id)
+		messages, err := a.store.ListModelMessages(r.Context(), id)
 		if err != nil {
 			writeFailure(w, err)
 			return
@@ -327,7 +328,15 @@ func (a *api) listMessages(id string) http.HandlerFunc {
 		if messages == nil {
 			messages = []llm.Message{}
 		}
-		writeJSON(w, http.StatusOK, wire.MessageListResponse{Session: sess, Messages: messages})
+		entries, err := a.store.ListLog(r.Context(), id)
+		if err != nil {
+			writeFailure(w, err)
+			return
+		}
+		if entries == nil {
+			entries = []sessionlog.Entry{}
+		}
+		writeJSON(w, http.StatusOK, wire.MessageListResponse{Session: sess, Messages: messages, Entries: entries})
 	}
 }
 
@@ -379,7 +388,7 @@ func (a *api) sendMessage(id string) http.HandlerFunc {
 			writeFailure(w, err)
 			return
 		}
-		messages, err := a.store.ListMessages(ctx, id)
+		messages, err := a.store.ListModelMessages(ctx, id)
 		if err != nil {
 			writeFailure(w, err)
 			return
@@ -387,12 +396,21 @@ func (a *api) sendMessage(id string) http.HandlerFunc {
 		if messages == nil {
 			messages = []llm.Message{}
 		}
+		entries, err := a.store.ListLog(ctx, id)
+		if err != nil {
+			writeFailure(w, err)
+			return
+		}
+		if entries == nil {
+			entries = []sessionlog.Entry{}
+		}
 		writeJSON(w, http.StatusOK, wire.SendMessageResponse{
 			Content:   result.Content,
 			Steps:     result.Steps,
 			ToolCalls: result.ToolCalls,
 			Usage:     result.Usage,
 			Messages:  messages,
+			Entries:   entries,
 		})
 	}
 }

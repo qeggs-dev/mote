@@ -35,7 +35,7 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 | `internal/clientcli` | CLI Client：启动配置摘要、命令解析/渲染、配置/会话/聊天/状态命令 |
 | `internal/clientweb` | WebUI Client：回环服务、cookie/CSRF 校验、浏览器 API、内嵌 HTML/JS/CSS |
 | `internal/apiclient` | Host HTTP 客户端：握手、状态、配置、会话、对话、错误映射 |
-| `internal/store` | SQLite 独占打开、schema v1→v2 迁移、会话/消息/设置存取 |
+| `internal/store` | SQLite 独占打开、schema v1→v2→v3 迁移、append-only `session_log`/设置存取、model-visible 投影 |
 | `internal/preflight` | Starter 的只读数据库检查包装 |
 | `internal/version` | 可读版本与协议三元组、兼容规则 |
 | `internal/failure` | 稳定错误码、错误信封与解析 |
@@ -43,7 +43,8 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 | `internal/childenv` | 去掉继承的 `MOTE_*` 再写入本次覆盖 |
 | `internal/wire` | HTTP 与就绪握手的 JSON 类型 |
 | `internal/llm` | Provider 无关的 Message/ToolCall/ToolSpec/Request/Response/Provider 接口 |
-| `internal/llm/openai` | OpenAI 兼容 `/chat/completions` 的非流式实现 |
+| `internal/llm/openai` | OpenAI 兼容 `/chat/completions` 的非流式实现；解析 `reasoning_content` 到 `llm.Message.Reasoning`（不回传） |
+| `internal/sessionlog` | 日志事件结构、类型校验与 model-visible `ModelMessages` 投影 |
 | `internal/tool` | `Tool` 与 `Registry` 接口 |
 | `internal/tools/files` | 有 root 边界的文件读取/写入/编辑工具 |
 | `internal/agent` | 带工具调用的有界 Agent 循环、系统提示注入、usage 累计；内存 `Registry` |
@@ -53,13 +54,14 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 ## 测试
 
 - 各包单测用 `t.TempDir()` 构造独立数据库与临时目录；不读取用户真实数据。
-- `internal/store` 有跨进程独占锁测试（用测试二进制自身作为 helper 子进程）和 schema v1→v2 迁移测试。
+- `internal/store` 有跨进程独占锁测试（测试二进制自身作为 helper 子进程）和 schema v1→v3 / v2→v3 迁移测试（含旧 messages → session_log 转换、append-only 触发器）；`internal/sessionlog` 独立测投影。
+- 会话日志与模型可见性：`internal/agent` 的新增测试证明 reasoning 会被写入日志但不会进入下一次 Provider 请求；`internal/llm/openai` 测 `reasoning_content`/`reasoning` 捕获和不回传；Host 测试检查 `messages` 与 `entries` 同时返回且 reasoning 不在 messages 里。
 - `internal/llm/openai` 用 `httptest` 假 OpenAI 服务验证请求形状、tool_calls 解析、错误与取消。
-- `internal/agent` 用 fake Provider + fake Store + fake tool 覆盖纯文本、工具调用、错误恢复、MaxSteps 与 usage。
+- `internal/agent` 用 fake Provider + fake Store + fake tool 覆盖纯文本、工具调用、错误恢复、MaxSteps、usage、日志事件顺序与 reasoning 投影排除。
 - `internal/mcp` 用 helper 子进程模拟 MCP server；不访问网络。
-- `internal/host` 的 `TestAgentSessionEditsWorkspaceFile` 用 `httptest` 假 OpenAI 服务驱动完整 Host API 并实际修改临时目录中的文件。
-- `internal/clientweb`：cookie 登录/CSRF/XSS、浏览器 API 全流程、静态资源、`Run` 的 URL 打印与停止。
-- `internal/e2e` 的 `TestMain` 在 Go 临时目录编译一次 `./cmd/mote`；现有测试含 CLI 全链路、预检失败、锁竞争、同 cwd 多数据库，`TestAgentEditsWorkspaceFileThroughCLI`（真实二进制 + CLI + 假 Provider → `edit_file` 改写文件并持久化四条消息）和 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`（真实 Host 进程 + WebUI 浏览器 API + 假 Provider → 编辑文件）。
+- `internal/host` 的 `TestAgentSessionEditsWorkspaceFile` 用 `httptest` 假 OpenAI 服务驱动完整 Host API 并实际修改临时目录中的文件；假响应含 `reasoning_content`，断言完整日志 `entries` 与不泄漏 reasoning 的 `messages`。
+- `internal/clientweb`：cookie 登录/CSRF/XSS、浏览器 API 全流程、静态资源、`Run` 的 URL 打印与停止；日志渲染测试检查工具调用+结果在同一折叠、思维链折叠、单调直角卡片。
+- `internal/e2e` 的 `TestMain` 在 Go 临时目录编译一次 `./cmd/mote`；现有测试含 CLI 全链路、预检失败、锁竞争、同 cwd 多数据库，`TestAgentEditsWorkspaceFileThroughCLI`（真实二进制 + CLI + 假 Provider → `edit_file` 改写文件，模型可见 4 条消息 + 5 行完整日志且 reasoning 不进入请求）和 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`（真实 Host 进程 + WebUI 浏览器 API + 假 Provider → 编辑文件，校验 entries）。
 - 可选真实浏览器冒烟：设置 `MOTE_EDGE_PATH`（以及可选的 `MOTE_WEBUI_SCREENSHOT`、`MOTE_EDGE_FORCE_DARK=1`）后只跑该测试；默认测试不依赖浏览器，未设置时该分支不执行。`internal/clientweb/theme_test.go` 校验 DSH 亮白/暗色 token 与旧暖色不得回归。
 - 测试里的错误码断言用 `failure.CodeOf`；不要匹配 message 文本。
 

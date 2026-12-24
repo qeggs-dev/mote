@@ -5,13 +5,11 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"strings"
 	"time"
 
 	"github.com/qeggs-dev/mote/internal/failure"
-	"github.com/qeggs-dev/mote/internal/llm"
 )
 
 // nowStamp returns the UTC RFC3339Nano timestamp used for persisted rows.
@@ -103,17 +101,14 @@ func (s *Store) RenameSession(ctx context.Context, id, title string) error {
 	return nil
 }
 
-// DeleteSession removes a session and all of its messages. A missing session
-// returns failure.NotFound.
+// DeleteSession removes a session and its append-only log via the ON DELETE
+// CASCADE foreign key. A missing session returns failure.NotFound.
 func (s *Store) DeleteSession(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return classifyOp(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ?`, id); err != nil {
-		return classifyOp(err)
-	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
 	if err != nil {
 		return classifyOp(err)
@@ -129,89 +124,6 @@ func (s *Store) DeleteSession(ctx context.Context, id string) error {
 		return classifyOp(err)
 	}
 	return nil
-}
-
-// AppendMessage stores one message in a session and refreshes the session's
-// updated_at in the same transaction. It returns the assigned seq.
-func (s *Store) AppendMessage(ctx context.Context, sessionID string, m llm.Message) (int64, error) {
-	toolCalls := m.ToolCalls
-	if len(toolCalls) == 0 {
-		toolCalls = []llm.ToolCall{}
-	}
-	encodedCalls, err := json.Marshal(toolCalls)
-	if err != nil {
-		return 0, failure.Wrap(failure.Internal, err, "encode tool calls")
-	}
-	now := nowStamp(time.Now())
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, classifyOp(err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var exists int
-	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&exists); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, sessionNotFound(sessionID)
-		}
-		return 0, classifyOp(err)
-	}
-	res, err := tx.ExecContext(ctx,
-		`INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		sessionID, string(m.Role), m.Content, string(encodedCalls), m.ToolCallID, m.Name, now)
-	if err != nil {
-		return 0, classifyOp(err)
-	}
-	seq, err := res.LastInsertId()
-	if err != nil {
-		return 0, classifyOp(err)
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, now, sessionID); err != nil {
-		return 0, classifyOp(err)
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, classifyOp(err)
-	}
-	return seq, nil
-}
-
-// ListMessages returns all messages of a session in ascending seq order.
-func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]llm.Message, error) {
-	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&exists); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, sessionNotFound(sessionID)
-		}
-		return nil, classifyOp(err)
-	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT role, content, tool_calls, tool_call_id, name FROM messages WHERE session_id = ? ORDER BY seq ASC`, sessionID)
-	if err != nil {
-		return nil, classifyOp(err)
-	}
-	defer rows.Close()
-	out := []llm.Message{}
-	for rows.Next() {
-		var role, content, calls, callID, name string
-		if err := rows.Scan(&role, &content, &calls, &callID, &name); err != nil {
-			return nil, classifyOp(err)
-		}
-		m := llm.Message{Role: llm.Role(role), Content: content, ToolCallID: callID, Name: name}
-		if strings.TrimSpace(calls) != "" && calls != "null" {
-			var tc []llm.ToolCall
-			if err := json.Unmarshal([]byte(calls), &tc); err != nil {
-				return nil, failure.Wrap(failure.Internal, err, "decode tool calls")
-			}
-			if len(tc) > 0 {
-				m.ToolCalls = tc
-			}
-		}
-		out = append(out, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, classifyOp(err)
-	}
-	return out, nil
 }
 
 // classifyOp maps a storage error to a mote failure, preserving context

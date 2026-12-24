@@ -7,7 +7,7 @@ mote 只有一个可执行文件。`--role` 选择要加载的模块，默认 `s
 | 角色 | 职责 |
 |---|---|
 | Starter | 读参数、只读预检、生成令牌、拉起 Host 与 Client、监督并在结束时清理 |
-| Host | 独占 SQLite 数据库；监听本机 HTTP；运行 Agent 循环与文件工具；保存会话 |
+| Host | 独占 SQLite 数据库；监听本机 HTTP；运行 Agent 循环与文件工具；保存 append-only 会话日志 |
 | CLI Client | 终端交互；配置、会话管理与自然语言对话 |
 | WebUI Client | 内嵌页面的完整聊天客户端；会话、消息、工具活动与配置；同源 cookie 鉴权 |
 
@@ -25,7 +25,7 @@ Starter (mote [flags])
 2. Starter 做只读预检：不存在则允许新建；已存在则检查 SQLite 头、application_id、元数据与 schema 版本、是否能取得独占权。失败立即返回，不启动任何子进程。
 3. Starter 生成 32 字节随机临时令牌（64 位十六进制）。
 4. Starter 拉起 Host：只传 `--role host` 与 `--db <path>`，令牌通过环境变量 `MOTE_HOST_TOKEN` 传入。
-5. Host 打开并独占数据库（必要时把旧 schema 迁移到 v2），绑定 `127.0.0.1:0`，开始服务后在 stdout 打印一行就绪 JSON：
+5. Host 打开并独占数据库（必要时把旧 schema 迁移到 v3），绑定 `127.0.0.1:0`，开始服务后在 stdout 打印一行就绪 JSON：
 
    ```json
    {"type":"ready","url":"http://127.0.0.1:PORT","pid":1234}
@@ -53,9 +53,11 @@ Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
 
 1. 从 SQLite `settings` 读取 `llm.base_url`、`llm.model`、`llm.api_key`；缺失或为空时返回 `CONFIG_REQUIRED`。
 2. 用 `internal/llm/openai` 创建 Provider（非流式 `/chat/completions`），注册文件工具并构造 `internal/agent.Agent`。
-3. Agent 把用户消息存入会话，把系统提示 + 历史发给 Provider，得到 assistant 消息（含可能的 `tool_calls`）并立即持久化。
-4. 有工具调用时逐个执行（当前为文件工具），把结果作为 `tool` 消息持久化，再进入下一轮；未知工具、非法参数或工具错误会写回 `error: ...` 让模型自行修正。
-5. 模型给出没有工具调用的回答后，返回最终文本、步数、工具调用次数、usage 与完整消息列表。
+3. Agent 向 append-only `session_log` 追加 `user/message`，再用 `ListModelMessages` 只加载模型可见的上下文投影（不含思维链），把系统提示 + 历史发给 Provider。
+4. 响应追加为 `assistant/message`（含 `content`、`reasoning`、`tool_calls`、`finish_reason`、`usage`）。有工具调用时，为每个 call 追加 `tool/call`，执行（当前为文件工具）后追加 `tool/result`，再把工具结果加入可见历史进入下一轮；未知工具、非法参数或工具错误会写回 `error: ...` 并标为 `is_error`。
+5. 模型给出没有工具调用的回答后，返回最终文本、步数、工具调用次数、usage 与完整消息列表；其中 `messages` 是模型可见投影，`entries` 是完整 append-only 日志。
+
+思维链只存在 `assistant/message` 的日志数据里，不进入下一轮 Provider 请求。完整事件类型、审计查询和迁移细节见 [session-log.md](session-log.md)。
 
 循环最多 16 步（Host 的 `defaultMaxSteps`）；`internal/agent` 自身默认 8 步。所有 Provider 调用与工具执行都传递 `context`，客户端断开时会取消。
 
@@ -65,12 +67,12 @@ Host 以进程 cwd 为 root 构造 `internal/tools/files.Toolkit`，只暴露四
 
 ### WebUI Client
 
-`internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面支持会话列表/新建/切换、消息历史、工具调用与结果展示、LLM 配置表单；`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。详见 [webui.md](webui.md)。
+`internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面用 `entries` 渲染日志：思维链默认折叠；同一工具调用的参数与结果放进同一个默认折叠的卡片组（更单调、直角），展开可看原文。另有会话列表/新建/切换、LLM 配置表单；`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。详见 [webui.md](webui.md)。
 
 ### 配置与存储
 
 - `settings` 表（key/value）：`llm.base_url`、`llm.model`、`llm.api_key`。API Key 和其他数据一样按设计明文存 SQLite；`GET /api/v1/config` 只返回 `api_key_set` 布尔值。
-- `sessions` 与 `messages` 表保存全部会话历史；`tool_calls` 以 JSON 文本存入消息行，重启后仍可继续会话。
+- `sessions` 与 append-only `session_log` 保存全部会话历史（schema v3）；日志事件、模型可见投影与审计查询见 [session-log.md](session-log.md)。
 - 配置 API：`GET /api/v1/config`、`PUT /api/v1/config`。
 
 ## 环境变量
@@ -100,14 +102,15 @@ internal/host/       HTTP API、就绪握手、数据库所有权、Agent 装配
 internal/clientcli/  CLI Client
 internal/clientweb/  WebUI Client：浏览器 API、内嵌页面与 JS/CSS 资源
 internal/apiclient/  Host HTTP 客户端
-internal/store/      SQLite 所有权、元数据、schema v2、会话/消息/设置
+internal/store/      SQLite 所有权、元数据、schema v3、append-only session_log/设置
 internal/preflight/  Starter 的只读预检包装
 internal/version/    可读版本与协议三元组
 internal/failure/    错误码与 JSON 错误信封
 internal/auth/       临时令牌生成、常数时间比较、Bearer 解析
 internal/childenv/   子进程环境净化
 internal/wire/       JSON 协议文档类型
-internal/llm/         Provider 无关的消息/工具/请求类型
+internal/llm/         Provider 无关的消息/工具/请求类型（含 reasoning 响应字段）
+internal/sessionlog/  会话日志事件结构、类型校验与 model-visible 投影
 internal/llm/openai/  OpenAI 兼容 /chat/completions Provider
 internal/tool/        Tool 与 Registry 接口
 internal/tools/files/ 文件读取、写入、编辑工具

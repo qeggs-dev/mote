@@ -17,7 +17,7 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 - `protocol` 是给程序判断的三元组字典，三个字段都是非负整数，描述 HTTP API 版本，与二进制版本解耦。
 - 兼容规则：`major` 必须相同；Host 的 `minor` 不得低于 Client 要求的 `minor`；`patch` 不参与兼容判断。
 - 同一 `major` 内只承诺加法兼容：新增字段/端点可以，修改既有语义或删除必须提升 `major`。
-- 版本三元组必须严格为 `MAJOR.MINOR.PATCH`；不符合视为畸形头。0.2.0 是加法扩展（config/session/chat 端点、schema v2），0.1.0 客户端仍被 0.2.0 Host 接受。
+- 版本三元组必须严格为 `MAJOR.MINOR.PATCH`；不符合视为畸形头。0.2.0 是加法扩展（config/session/chat 端点、`entries` 字段、schema v3），0.1.0 客户端仍被 0.2.0 Host 接受。
 
 ## 端点
 
@@ -30,7 +30,7 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 | `PUT /api/v1/config` | 是 | 写入模型配置；`api_key` 为空时保留原 key |
 | `GET /api/v1/sessions` | 是 | 会话列表（`updated_at` 降序） |
 | `POST /api/v1/sessions` | 是 | 创建会话；body 可选 `{"title":"..."}`；返回 201 |
-| `GET /api/v1/sessions/{id}/messages` | 是 | 会话元数据 + 全部消息（`seq` 升序） |
+| `GET /api/v1/sessions/{id}/messages` | 是 | 会话元数据 + 模型可见消息 `messages` + 完整日志 `entries`（`seq` 升序） |
 | `POST /api/v1/sessions/{id}/messages` | 是 | 运行一轮 Agent（同步，非流式），返回最终回答与历史 |
 
 受保护请求必须同时带：
@@ -55,7 +55,7 @@ X-Mote-Protocol: 0.2.0
   "started_at": "2026-01-02T03:04:05Z",
   "version": "0.2.0-dev",
   "protocol": { "major": 0, "minor": 2, "patch": 0 },
-  "schema_version": 2
+  "schema_version": 3
 }
 ```
 
@@ -85,12 +85,24 @@ X-Mote-Protocol: 0.2.0
 {"session":{"id":"ses_...","title":"New chat","created_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"}}
 ```
 
-消息使用 provider-neutral 结构（`internal/llm.Message`）：
+`messages` 是**模型可见上下文投影**，使用 provider-neutral 结构（`internal/llm.Message`）；它不包含思维链、usage 或 tool/call 审计行：
 
 ```json
 {"role":"assistant","content":"","tool_calls":[{"id":"call_1","name":"edit_file","arguments":"{\"path\":\"notes.txt\",\"old_text\":\"a\",\"new_text\":\"b\"}"}]}
 {"role":"tool","content":"edited notes.txt (1 replacement)","tool_call_id":"call_1","name":"edit_file"}
 ```
+
+`entries` 是完整的 append-only session log（schema v3 的 `session_log` 表），按 `seq` 升序，包含思维链与工具调用/结果：
+
+```json
+{"seq":1,"type":"user/message","time":"2026-01-02T03:04:05Z","data":{"text":"please edit notes.txt"}}
+{"seq":2,"type":"assistant/message","time":"2026-01-02T03:04:06Z","data":{"content":"","reasoning":"I should use edit_file.","tool_calls":[{"id":"call_1","name":"edit_file","arguments":"{...}"}],"finish_reason":"tool_calls","usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}}
+{"seq":3,"type":"tool/call","time":"2026-01-02T03:04:06Z","data":{"call_id":"call_1","name":"edit_file","arguments":"{...}"}}
+{"seq":4,"type":"tool/result","time":"2026-01-02T03:04:07Z","data":{"call_id":"call_1","name":"edit_file","content":"edited notes.txt (1 replacement)"}}
+{"seq":5,"type":"assistant/message","time":"2026-01-02T03:04:08Z","data":{"content":"final assistant text","finish_reason":"stop"}}
+```
+
+事件类型、只追加约束与审计 SQL 见 [session-log.md](session-log.md)。`assistant/message` 的 `reasoning` 会保存在日志里，但不会进入下一轮模型请求。
 
 `POST /api/v1/sessions/{id}/messages` 请求体：`{"text":"..."}`。成功返回 200：
 
@@ -100,7 +112,8 @@ X-Mote-Protocol: 0.2.0
   "steps": 2,
   "tool_calls": 1,
   "usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38},
-  "messages": ["...full conversation after the turn..."]
+  "messages": ["...model-visible projection after the turn..."],
+  "entries": ["...full append-only session log, seq ascending..."]
 }
 ```
 

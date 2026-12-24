@@ -85,9 +85,11 @@ type chatRequest struct {
 type chatResponse struct {
 	Choices []struct {
 		Message struct {
-			Role      string `json:"role"`
-			Content   string `json:"content"`
-			ToolCalls []struct {
+			Role             string `json:"role"`
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
+			ToolCalls        []struct {
 				ID       string `json:"id"`
 				Type     string `json:"type"`
 				Function struct {
@@ -213,8 +215,12 @@ func (p *Provider) Chat(ctx context.Context, req llm.Request) (llm.Response, err
 	}
 	chosen := decoded.Choices[0]
 	msg := llm.Message{
-		Role:    llm.RoleAssistant,
-		Content: chosen.Message.Content,
+		Role:      llm.RoleAssistant,
+		Content:   chosen.Message.Content,
+		Reasoning: chosen.Message.ReasoningContent,
+	}
+	if msg.Reasoning == "" {
+		msg.Reasoning = chosen.Message.Reasoning
 	}
 	if len(chosen.Message.ToolCalls) > 0 {
 		msg.ToolCalls = make([]llm.ToolCall, 0, len(chosen.Message.ToolCalls))

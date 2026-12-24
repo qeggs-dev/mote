@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/store"
 )
 
@@ -26,8 +27,8 @@ func TestAgentEditsWorkspaceFileThroughCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	toolCall := `{"id":"chatcmpl-tool","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_edit_1","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"greeting.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello mote\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
-	final := `{"id":"chatcmpl-final","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"I edited greeting.txt."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}`
+	toolCall := `{"id":"chatcmpl-tool","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"CLI test reasoning: edit greeting.txt.","tool_calls":[{"id":"call_edit_1","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"greeting.txt\",\"old_text\":\"hello world\",\"new_text\":\"hello mote\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+	final := `{"id":"chatcmpl-final","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"I edited greeting.txt.","reasoning_content":"CLI test reasoning: confirm edit."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}`
 
 	var mu sync.Mutex
 	var bodies []map[string]any
@@ -89,5 +90,16 @@ func TestAgentEditsWorkspaceFileThroughCLI(t *testing.T) {
 	}
 	if msgs[2].ToolCallID != "call_edit_1" || msgs[3].Content != "I edited greeting.txt." {
 		t.Fatalf("persisted messages = %+v", msgs)
+	}
+	if msgs[1].Reasoning != "" || msgs[3].Reasoning != "" {
+		t.Fatalf("model-visible messages leaked reasoning: %+v", msgs)
+	}
+	entries, err := s.ListLog(context.Background(), sessions[0].ID)
+	if err != nil || len(entries) != 5 {
+		t.Fatalf("session log entries = %d, %v", len(entries), err)
+	}
+	var first sessionlog.AssistantMessageData
+	if err := sessionlog.DecodeData(entries[1], &first); err != nil || first.Reasoning != "CLI test reasoning: edit greeting.txt." || len(first.ToolCalls) != 1 {
+		t.Fatalf("persisted reasoning log = %+v, %v", first, err)
 	}
 }

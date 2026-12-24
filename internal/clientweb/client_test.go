@@ -194,8 +194,8 @@ func TestStaticAssetsReachableAndSafe(t *testing.T) {
 	for _, want := range []string{
 		"X-Mote-Web", "/api/ui/status", "/api/ui/config", "/api/ui/sessions",
 		"textContent", "createElement", "scrollHeight", "shiftKey", "Escape",
-		"isComposing", "disabled", "encodeURIComponent", "tool_calls",
-		"api_key_set", "config-api-key",
+		"isComposing", "disabled", "encodeURIComponent",
+		"api_key_set", "config-api-key", "entries", "tool-group", "reasoning",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Errorf("app.js missing %q", want)

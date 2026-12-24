@@ -8,15 +8,18 @@ import (
 	"strings"
 
 	"github.com/qeggs-dev/mote/internal/llm"
+	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/store"
 	"github.com/qeggs-dev/mote/internal/tool"
 )
 
-// Store is the subset of the session store the agent loop needs.
+// Store is the subset of the session store the agent loop needs. The log is
+// append-only; ListModelMessages performs the SQL-level projection that keeps
+// reasoning and other audit lines out of the provider request.
 type Store interface {
 	GetSession(ctx context.Context, id string) (store.Session, error)
-	AppendMessage(ctx context.Context, sessionID string, m llm.Message) (int64, error)
-	ListMessages(ctx context.Context, sessionID string) ([]llm.Message, error)
+	AppendLog(ctx context.Context, sessionID string, typ sessionlog.Type, data any) (sessionlog.Entry, error)
+	ListModelMessages(ctx context.Context, sessionID string) ([]llm.Message, error)
 }
 
 // Options configures an Agent.
@@ -68,8 +71,11 @@ func New(opts Options) (*Agent, error) {
 	}, nil
 }
 
-// Send appends userText to the session, then drives the provider/tool loop
-// until the model returns a message without tool calls or MaxSteps is hit.
+// Send records the user message in the append-only session log, then drives
+// the provider/tool loop until the model returns a message without tool calls
+// or MaxSteps is hit. Each assistant step, reasoning block and tool call/result
+// is appended as its own log entry; only the model-visible projection is ever
+// loaded into llm.Request messages.
 func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, error) {
 	var result Result
 	if ctx == nil {
@@ -78,12 +84,15 @@ func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, e
 	if err := ctx.Err(); err != nil {
 		return result, fmt.Errorf("agent: send: %w", err)
 	}
-	if _, err := a.store.AppendMessage(ctx, sessionID, llm.Message{Role: llm.RoleUser, Content: userText}); err != nil {
+	if _, err := a.store.GetSession(ctx, sessionID); err != nil {
+		return result, fmt.Errorf("agent: get session: %w", err)
+	}
+	if _, err := a.store.AppendLog(ctx, sessionID, sessionlog.TypeUser, sessionlog.UserMessageData{Text: userText}); err != nil {
 		return result, fmt.Errorf("agent: append user message: %w", err)
 	}
-	history, err := a.store.ListMessages(ctx, sessionID)
+	history, err := a.store.ListModelMessages(ctx, sessionID)
 	if err != nil {
-		return result, fmt.Errorf("agent: list messages: %w", err)
+		return result, fmt.Errorf("agent: list model messages: %w", err)
 	}
 	history = append([]llm.Message(nil), history...)
 
@@ -127,10 +136,22 @@ func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, e
 		assistant := resp.Message
 		assistant.Role = llm.RoleAssistant
 		assistant.ToolCalls = append([]llm.ToolCall(nil), assistant.ToolCalls...)
-		if _, err := a.store.AppendMessage(ctx, sessionID, assistant); err != nil {
+		usage := resp.Usage
+		assistantEntry := sessionlog.AssistantMessageData{
+			Content:      assistant.Content,
+			Reasoning:    assistant.Reasoning,
+			ToolCalls:    append([]llm.ToolCall(nil), assistant.ToolCalls...),
+			FinishReason: resp.FinishReason,
+			Usage:        &usage,
+		}
+		if _, err := a.store.AppendLog(ctx, sessionID, sessionlog.TypeAssistant, assistantEntry); err != nil {
 			return result, fmt.Errorf("agent: append assistant message: %w", err)
 		}
-		history = append(history, assistant)
+		visible := llm.Message{Role: llm.RoleAssistant, Content: assistant.Content}
+		if len(assistant.ToolCalls) > 0 {
+			visible.ToolCalls = append([]llm.ToolCall(nil), assistant.ToolCalls...)
+		}
+		history = append(history, visible)
 
 		if len(assistant.ToolCalls) == 0 {
 			result.Content = assistant.Content
@@ -142,18 +163,21 @@ func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, e
 				return result, fmt.Errorf("agent: tool %q: %w", call.Name, err)
 			}
 			result.ToolCalls++
-			content, err := a.executeTool(ctx, call)
+			if _, err := a.store.AppendLog(ctx, sessionID, sessionlog.TypeToolCall, sessionlog.ToolCallData{CallID: call.ID, Name: call.Name, Arguments: call.Arguments}); err != nil {
+				return result, fmt.Errorf("agent: append tool call: %w", err)
+			}
+			content, isErr, err := a.executeTool(ctx, call)
 			if err != nil {
 				return result, fmt.Errorf("agent: tool %q: %w", call.Name, err)
+			}
+			if _, err := a.store.AppendLog(ctx, sessionID, sessionlog.TypeToolResult, sessionlog.ToolResultData{CallID: call.ID, Name: call.Name, Content: content, IsError: isErr}); err != nil {
+				return result, fmt.Errorf("agent: append tool result: %w", err)
 			}
 			toolMsg := llm.Message{
 				Role:       llm.RoleTool,
 				Content:    content,
 				ToolCallID: call.ID,
 				Name:       call.Name,
-			}
-			if _, err := a.store.AppendMessage(ctx, sessionID, toolMsg); err != nil {
-				return result, fmt.Errorf("agent: append tool message: %w", err)
 			}
 			history = append(history, toolMsg)
 		}
@@ -166,8 +190,9 @@ func (a *Agent) Send(ctx context.Context, sessionID, userText string) (Result, e
 }
 
 // executeTool runs one tool call. Invalid arguments and tool failures become
-// model-visible error text; only context cancellation is returned as an error.
-func (a *Agent) executeTool(ctx context.Context, call llm.ToolCall) (string, error) {
+// model-visible error text and isErr=true; only context cancellation is
+// returned as an error.
+func (a *Agent) executeTool(ctx context.Context, call llm.ToolCall) (content string, isErr bool, err error) {
 	argsText := strings.TrimSpace(call.Arguments)
 	if argsText == "" {
 		argsText = "{}"
@@ -175,20 +200,20 @@ func (a *Agent) executeTool(ctx context.Context, call llm.ToolCall) (string, err
 	args := json.RawMessage(argsText)
 	var probe any
 	if err := json.Unmarshal(args, &probe); err != nil {
-		return fmt.Sprintf("error: invalid arguments JSON for tool %q: %v", call.Name, err), nil
+		return fmt.Sprintf("error: invalid arguments JSON for tool %q: %v", call.Name, err), true, nil
 	}
 	if a.tools == nil {
-		return fmt.Sprintf("error: unknown tool %q", call.Name), nil
+		return fmt.Sprintf("error: unknown tool %q", call.Name), true, nil
 	}
 	out, err := a.tools.Execute(ctx, call.Name, args)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return "", ctxErr
+			return "", false, ctxErr
 		}
-		return "error: " + err.Error(), nil
+		return "error: " + err.Error(), true, nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", ctxErr
+		return "", false, ctxErr
 	}
-	return out, nil
+	return out, false, nil
 }

@@ -25,7 +25,7 @@ const (
 	// ApplicationID is PRAGMA application_id for mote: the ASCII bytes "mote".
 	ApplicationID = 0x6d6f7465
 	// SchemaVersion is the newest schema this binary can open or migrate to.
-	SchemaVersion = 2
+	SchemaVersion = 3
 	// MinSchemaVersion is the oldest schema this binary can still migrate.
 	MinSchemaVersion = 1
 )
@@ -192,6 +192,9 @@ func (s *Store) initialize(ctx context.Context) error {
 	if err := applySchemaV2(ctx, tx); err != nil {
 		return err
 	}
+	if err := migrateMessagesToLog(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
 		return classify(err, failure.DBCorrupt)
 	}
@@ -251,6 +254,10 @@ func (s *Store) migrateTo(ctx context.Context, v int) error {
 	switch v {
 	case 2:
 		if err := applySchemaV2(ctx, tx); err != nil {
+			return err
+		}
+	case 3:
+		if err := migrateMessagesToLog(ctx, tx); err != nil {
 			return err
 		}
 	default:

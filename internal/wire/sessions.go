@@ -2,6 +2,7 @@ package wire
 
 import (
 	"github.com/qeggs-dev/mote/internal/llm"
+	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/store"
 )
 
@@ -38,8 +39,13 @@ type SessionResponse struct {
 
 // MessageListResponse is the GET /api/v1/sessions/{id}/messages body.
 type MessageListResponse struct {
-	Session  store.Session `json:"session"`
+	Session store.Session `json:"session"`
+	// Messages is the model-visible context projection of the log: only
+	// user, assistant (without reasoning) and tool messages.
 	Messages []llm.Message `json:"messages"`
+	// Entries is the complete append-only session log (including reasoning,
+	// tool/call audit lines, and tool results) for UI/history display.
+	Entries []sessionlog.Entry `json:"entries"`
 }
 
 // SendMessageRequest is the POST /api/v1/sessions/{id}/messages body.
@@ -48,11 +54,13 @@ type SendMessageRequest struct {
 }
 
 // SendMessageResponse is returned after an agent turn completes. Messages is
-// the full persisted conversation after the turn so clients can redraw it.
+// the model-visible context; Entries is the full append-only session log for
+// UI redraw.
 type SendMessageResponse struct {
-	Content   string        `json:"content"`
-	Steps     int           `json:"steps"`
-	ToolCalls int           `json:"tool_calls"`
-	Usage     llm.Usage     `json:"usage"`
-	Messages  []llm.Message `json:"messages"`
+	Content   string             `json:"content"`
+	Steps     int                `json:"steps"`
+	ToolCalls int                `json:"tool_calls"`
+	Usage     llm.Usage          `json:"usage"`
+	Messages  []llm.Message      `json:"messages"`
+	Entries   []sessionlog.Entry `json:"entries"`
 }
