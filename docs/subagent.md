@@ -20,7 +20,7 @@ JSON Schema 的 `required` 为 `["description", "prompt"]`，`additionalProperti
 
 ## 执行语义
 
-1. 父 Agent 自己的 registry 有 13 个工具：四个文件工具 + `shell` + `read_shell_log` + `glob` + `grep` + `memory_write` + `memory_search` + `memory_read` + `memory_list` + `subagent`。
+1. 父 Agent 自己的 registry 有 18 个工具：13 个普通工具（四个文件工具 + `shell` + `read_shell_log` + `glob` + `grep` + `memory_write` + `memory_search` + `memory_read` + `memory_list` + `subagent`）加 5 个任务控制工具（`async_run`/`wait_task`/`task_status`/`task_list`/`cancel_task`）。子代理仍只有四个文件工具；它的文件调用也经共享 TaskPool 提交为 foreground 任务（嵌套提交不另占并发槽），父可以用 `async_run(tool:"subagent", ...)` 把委派放到后台（要在同一回合 `wait_task` 才能参与审批）。见 [tasks.md](tasks.md)。
 2. `subagent.Execute` 校验参数后回调 Host 闭包；回调直接用当前轮构建好的 Provider、Store 与文件工具 registry，**不经过 Host HTTP，也不获取 `host.turnMu`**，所以不会与父回合的全局锁死锁。
 3. Host 在共享 Store 中 `CreateSession` 一个新会话，标题为 `Subagent: <name>`；`name` 省略时为 `Subagent: <prompt 的简短单行摘要>`。该 session 与普通会话完全同构，出现在 `GET /api/v1/sessions` 与 WebUI 会话列表，可由用户切换、看历史、导出。
 4. 子 Agent 用相同 Provider/Store 和同一个以 Host Workspace 为 root 的文件工具集合（仍是四个文件工具，带 `read_file` 的 `offset`/`limit` 分片与 `write_file` 的 `append` 参数，**不含 `shell`**、搜索、日志或记忆工具），系统提示为「父系统提示 + 子代理角色说明」：明确它是受委托的子代理、拥有全新上下文、仅文件工具、不能向用户提问也不能再委派，完成任务后给简短报告。它沿用父调用传入的 ctx，**继承父回合的审批 gate**：子的越界文件调用会阻塞在同一个 gate 上，待审批请求显示在**父会话**的 approval 端点/UI 上（子 session 的 approval 端点为 `pending:null`），决定也只从父会话提交。

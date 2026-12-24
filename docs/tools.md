@@ -1,6 +1,6 @@
 # 工具：文件、搜索、shell 日志、记忆与子代理
 
-Host 以 **Workspace**（`--workspace DIR`，缺省为启动 cwd，规范化为绝对且解析 symlink 的目录）为根。父 Agent 的 registry 注册 **13 个工具**：
+Workspace 沙盒有三种状态：`workspace`（显式有效 `--workspace DIR` 或用户同意建立，规范化为绝对且解析 symlink 的目录）、`pending`（未设置/无效且未持久同意，第一次文件/shell/搜索工具调用前先询问）、`none`（用户拒绝后进入 **no-sandbox 模式**：无边界、无路径审批）。父 Agent 的 registry 注册 **18 个工具**：13 个普通工具（下表，最后 5 个是任务控制工具）——
 
 | 工具 | 必需参数 | 可选参数 | 行为 |
 |---|---|---|---|
@@ -17,6 +17,11 @@ Host 以 **Workspace**（`--workspace DIR`，缺省为启动 cwd，规范化为�
 | `memory_read` | `description`、`id` | — | 返回一条记忆的完整内容、tags 与时间 |
 | `memory_list` | `description` | `limit`（默认 20，最大 50） | 按最新在前列出 id、tags、时间与摘要 |
 | `subagent` | `description`、`prompt` | `name` | 委派独立子 session 同步执行；见 [subagent.md](subagent.md) |
+| `async_run` | `description`、`tool`、`arguments` | — | 把任一正常工具作为后台任务提交，立刻返回 `task_id`；不能以任务控制工具为 target；见 [tasks.md](tasks.md) |
+| `wait_task` | `description`、`task_id` | `timeout_seconds`（1..600，默认 30） | 阻塞等待后台任务完成并返回目标结果/错误；超时返回仍 running；见 [tasks.md](tasks.md) |
+| `task_status` | `description`、`task_id` | — | 非阻塞任务状态与有界摘要 |
+| `task_list` | `description` | `session_id`、`limit`（默认 20，最大 100） | 列出 Host 内存中保留的任务（最新在前） |
+| `cancel_task` | `description`、`task_id` | — | 取消 queued/running 任务；终态为 no-op |
 
 **子代理**的 registry 仍然只有四个文件工具（`list_dir`、`read_file`、`write_file`、`edit_file`，自动带有新的分片参数），不含 `shell`、`glob`/`grep`、`read_shell_log`、`memory_*` 与 `subagent`。父 Agent 的完整工具集在 `internal/host/api.go` 的 `buildAgent` 组装；搜索在 `internal/tools/search`，记忆在 `internal/tools/memory`，`read_shell_log` 在 `internal/tools/shell/logtool.go`。
 
@@ -24,11 +29,13 @@ Host 以 **Workspace**（`--workspace DIR`，缺省为启动 cwd，规范化为�
 
 ## 必填操作描述（`description`）
 
-每个工具调用都必须带非空的 `description` 字符串，用来说明**这次调用要做什么/为什么需要它**（用户规则 R-005）。所有 13 个工具的 schema 都把 `description` 列入 `required`，并在 `Execute` 的任何副作用之前用 `internal/tool.RequireDescription` 校验：`strings.TrimSpace` 后非空；不得含任何 Unicode 控制字符（换行、制表符、NUL 等）；按 rune 计最多 500 字符。失败返回英文错误（`description is required` / `description must be a single line without control characters` / `description must be at most 500 characters`）。
+每个工具调用都必须带非空的 `description` 字符串，用来说明**这次调用要做什么/为什么需要它**（用户规则 R-005）。所有 18 个工具的 schema 都把 `description` 列入 `required`，并在 `Execute` 的任何副作用之前用 `internal/tool.RequireDescription` 校验：`strings.TrimSpace` 后非空；不得含任何 Unicode 控制字符（换行、制表符、NUL 等）；按 rune 计最多 500 字符。失败返回英文错误（`description is required` / `description must be a single line without control characters` / `description must be at most 500 characters`）。
 
 Agent 对带有效 `description` 的工具调用，在模型可见的工具结果前加一行 `Purpose: <description>`（成功和工具执行错误都带；description 无效/缺失时只有 error）。该行进入下一轮模型历史与 append-only 会话日志的 `tool/result.content`。UI 折叠摘要直接展示该描述。
 
 ## Workspace 边界与审批
+
+> **阶段 12B 更新**：`--workspace` 缺省/无效不再默认 cwd 或报 usage；Host 进入 `pending` 沙盒状态并在首次工作区工具调用前通过 approval 协议询问（`Tool:"workspace"`, `Action:"sandbox"`），批准则创建/规范化目录并启用 `workspace` 模式，拒绝进入 `none`（no-sandbox）模式。工具的动态 `workspace.Accessor` 读取该状态：`pending` 时 fail closed，`none` 时文件/shell/搜索工具不做边界检查也不调用 `approval.Ask`。详见 [workspace-approval.md](workspace-approval.md)。
 
 - 文件、搜索与 shell 工具都接受相对路径和绝对路径；用 `internal/workspace.Resolve` 解析（最长已存在前缀 `EvalSymlinks`，缺失尾部拼回）。**最终目标在 Workspace 内**（包括绝对路径、`../root/inside` 回绕、指向内部的 symlink）→ 直接执行、不询问。
 - **目标在 Workspace 外**（含 symlink 指向外面）→ `approval.Ask` 阻塞等用户决定：`Tool` 是工具名，`Action` 为 `list` / `read` / `write` / `edit` / `search` / `shell`，`Target` 为解析后的绝对路径（shell 是完整命令），`Description` 是模型的必填描述，`Reason` 说明越界，`Workspace` 是根。批准后**重新解析并比对目标**再执行（审批期间目标改变会拒绝）；拒绝/取消/无 approver 则不执行并返回明确错误。
@@ -99,7 +106,7 @@ line4
 - Windows：`cmd.exe /d /s /c "<command>"`；Unix：`/bin/sh -c <command>`；stdin 为 null。子进程环境经 `childenv.Sanitized` 删除**所有 `MOTE_*`**（含 `MOTE_HOST_TOKEN`），PATH 等保留。
 - 超时/ctx 取消杀整个进程树：Unix 进程组 SIGKILL，Windows Job Object（`KILL_ON_JOB_CLOSE` + `TerminateJobObject`）。
 - **捕获与预览是两层上限**：每流硬捕获上限 `DefaultMaxCaptureBytes = 4 MiB`（`Tool.maxOutputBytes` 测试可覆盖），**捕获到的全部字节**（含两个流分开）保存到 `shell_logs`；返回给模型的预览每流默认 `DefaultPreviewBytes = 64 KiB`。超过捕获上限时终止命令、置 `truncated=true` 并记录已捕获的 4 MiB（因此日志本身可能不完整，文档与 `read_shell_log` 都以 `truncated` 明确标注）。预览被截断不影响完整捕获落库。
-- **每次实际启动的 shell 执行都会自动保存日志**：成功、非零退出、超时、输出截断，以及调用方 `ctx` 取消（取消时仍先用脱离取消的 5 秒上下文保存已捕获的 stdout/stderr，然后把 `ctx.Err()` 返回给 Agent）。参数错误、审批拒绝/取消、进程无法启动不会产生日志。Host 通过 `shell.NewWithLogStore(a.workdir, a.store)` 注入 `*store.Store`；独立单测用的 `shell.New(root)` 不持久化（保持旧输出形状，无 `shell_log_id` 行）。
+- **每次实际启动的 shell 执行都会自动保存日志**：成功、非零退出、超时、输出截断，以及调用方 `ctx` 取消（取消时仍先用脱离取消的 5 秒上下文保存已捕获的 stdout/stderr，然后把 `ctx.Err()` 返回给 Agent）。参数错误、审批拒绝/取消、进程无法启动不会产生日志。Host 通过 `shell.NewWithAccess(workspaceAccessor{a: a}, a.store)` 注入动态沙盒状态与 `*store.Store`；独立单测用的 `shell.New(root)` 不持久化（保持旧输出形状，无 `shell_log_id` 行）。
 - 正常结果文本（未超时/未截断捕获时）：
 
   ```text
@@ -117,7 +124,7 @@ line4
   结果保留 `exit_code` / `duration_ms` / `timed_out` / `stdout:` / `stderr:` 字段。超时是正常结果（`timed_out: true`、`exit_code: -1`）；输出超过捕获上限是正常结果（`timed_out: false`、`exit_code: -1`、`note: ...`）；非零退出也是正常结果。只有启动失败、参数错误、审批拒绝/取消才返回 Go error。
 - 预览截断标记：`[stdout preview truncated: showing first 65536 of 123456 captured bytes; use read_shell_log(id=7, stream="stdout", offset=65536) to read more]`；捕获上限标记：`[stdout truncated at 4194304 bytes: per-stream capture limit reached]`。
 - 保存失败（磁盘/DB 错误）不会吞掉命令输出：结果改带 `shell_log_id: unavailable` 与 `shell_log_error: ...`，命令输出仍正常返回；此时不会有可查询的日志。
-- 日志的 `created_at` 是 UTC RFC3339Nano；`duration_ms` 是命令实际耗时。`task_id` 列可空，留给将来的后台任务池。
+- 日志的 `created_at` 是 UTC RFC3339Nano；`duration_ms` 是命令实际耗时。`task_id` 列可空保留；阶段 12B 的任务池是纯内存的，不写 `shell_logs.task_id`（后台 shell 仍通过返回的 `shell_log_id` + `read_shell_log` 查看输出）。
 - 静态外部路径扫描与审批行为见 [workspace-approval.md](workspace-approval.md)（该扫描是启发式，不是沙箱）。
 - SQLite 中可直接查完整日志：`SELECT id, command, cwd, exit_code, timed_out, truncated, length(stdout), length(stderr), CAST(stdout AS TEXT) FROM shell_logs ORDER BY id DESC;`；`stdout`/`stderr` 为 BLOB 原始字节；完整 schema 见 [database.md](database.md)。
 
@@ -133,6 +140,10 @@ line4
 ## 记忆工具（有限接口）
 
 `memory_write` / `memory_search` / `memory_read` / `memory_list` 让模型把跨 session、跨重启的笔记写入**同一个 `mote.db`** 的 `memories` 表并用结构化参数读取；模型**不能执行任意 SQL**——没有任何接受 SQL 的参数，查询全部用参数绑定（`LIKE ... ESCAPE '!'`，对 `%`、`_`、`!` 做字面转义）。完整语义、限制、schema 与示例见 [memory.md](memory.md)。
+
+## 后台任务工具
+
+`async_run` / `wait_task` / `task_status` / `task_list` / `cancel_task` 的完整语义、schema、示例、并发/取消/审批约束与内存上限见 [tasks.md](tasks.md)。要点：所有非控制工具调用都经 Host TaskPool 提交为任务（普通调用隐式等待）；`async_run` 立刻返回 `task_id` 且后台任务在原 SendMessage 返回后继续运行；`wait_task` 返回目标的结果/错误（幂等），失败时是 `is_error` 工具错误；任务只在 Host 内存，重启/锁定即丢，关机取消全部；需要审批的后台任务须在原回合内用 `wait_task` 保持 gate 打开。
 
 ## 失败语义
 

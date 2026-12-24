@@ -12,7 +12,7 @@ mote web: http://127.0.0.1:<port>/?key=<browser-key>
 
 ## 界面
 
-- 顶部：Host 状态条（版本、协议、schema、PID、启动时间、**Workspace 路径** \(#host-workspace\)）与「导出会话日志」按钮（有当前会话时可用）。「设置」入口位于**左下角会话侧边栏底部**（`.sidebar-foot` 内、配置摘要下方），不再占用顶栏。
+- 顶部：Host 状态条（版本、协议、schema、PID、启动时间、**Workspace 路径** \(#host-workspace\)、**沙盒状态徽标** `#host-sandbox`，以及 pending/none 时的 `#sandbox-banner` 警告条）与「导出会话日志」按钮（有当前会话时可用）。「设置」入口位于**左下角会话侧边栏底部**（`.sidebar-foot` 内、配置摘要下方），不再占用顶栏。
 - 左侧：会话列表、新建会话、模型配置摘要。
 - 主区：按 `seq` 渲染完整 `session_log` 的 `entries`（不是只用模型可见的 `messages`）：`user/message` 为用户气泡；`assistant/message` 显示正文，并在 `reasoning` 非空时先显示一个默认折叠的「思维链 · 单行预览」块：summary 展示推理原文的**单行预览**（所有换行/连续空白折叠为空格，所以换行后直接接着显示下一行开头），超宽时用省略号截断且不换行；点击展开后显示原始多行全文（保留换行）。`tool/call` 用 `call_id` 找对应的 `tool/result`，把调用名、参数、结果全文放进**同一个**默认折叠的 `<details class="tool-group">` 卡片组；summary 形如「工具调用 · 编辑文件 · 更新 greeting.txt 的问候语」（工具名按界面语言本地化；操作描述取 `tool/call.data.arguments` JSON 的必填 `description` 字段，旧日志没有时回退「工具调用 · 工具名 · 参数摘要」），展开后包含「操作描述 / 调用参数 / 结果」三段、seq/time/call id 与错误/未完成/无对应调用的状态标注。没有对应结果的 call 和没有对应 call 的 result 都不会被丢弃。未知类型的未来日志行仍以折叠的原始 JSON 显示，便于审计。
 - 输入区：多行 textarea，`Enter` 发送、`Shift+Enter` 换行；`Esc` 关闭配置面板，或在输入框聚焦时清空草稿；输入框随内容自动长高（上限 200px 后内部滚动）。 回合进行中（发送按钮显示「插话」）输入框与按钮保持可用：按 Enter 不再开第二个回合，而是 `POST /api/ui/sessions/{id}/steer`；成功后清空输入、在消息末尾乐观显示带「插话」标签的用户气泡，等待原回合的最终响应返回后再按完整 `entries` 重绘。若回合刚好结束（409 `CONFLICT`）则显示提示并保留输入。
@@ -89,7 +89,7 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /api/ui/status` | Host 状态 + WebUI 版本 + **`workspace`** |
+| `GET /api/ui/status` | Host 状态 + WebUI 版本 + **`workspace`** + **`sandbox_mode`**（pending/workspace/none） |
 | `GET /api/ui/config` | 脱敏配置（`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、`context_limit_tokens`、`compact_after_tokens`、`keep_recent_messages`、`send_reasoning`、`password_set`） |
 | `PUT /api/ui/config` | 配置更新请求代理到 Host `/api/v1/config`（上下文/推理开关等指针字段原样转发）；返回新的脱敏生效 config |
 | `GET /api/ui/sessions` | `{sessions:[Session...]}` |
@@ -110,3 +110,10 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 `go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程（含 `entries`）、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env；`theme_test.go` 固定 DSH 亮/暗 token；`log_render_test.go` 同时做源码级断言和 Node 最小 DOM harness（node 不存在时跳过），验证工具调用+结果在同一 `<details class="tool-group">` 默认折叠、思维链默认折叠且 summary 为折叠空白后的单行预览（含换行后下一行开头、无实际换行符）、展开 pre 的原文精确保留、孤儿/未完成/错误/截断标注、seq 顺序、summary 的单行省略 CSS、直角单调样式、折叠摘要中 description 展示和旧数据回退、底部统计栏的 `computeSessionStats`/渲染断言；i18n 测试见下节；`settings_runtime_test.go` 的 Node harness 在 mock DOM 上覆盖设置字段回填与保存、主题切换持久化、密码/锁定/解锁、锁定态启动、插话乐观气泡、导出下载，以及三项上下文输入/`send_reasoning` 开关的默认/回填、保存 payload、阈值 0 自动 75% 回写、三段前端校验、模型切换省略未改字段与 per-model 互不影响；并新增两段**审批卡片**真实 app.js 场景（poll → 显示 description/tool/target/reason/workspace → 输入禁用 → 批准、提交中按钮禁用与不重复 POST → 原 SendMessage 仍挂起 → 同回合第二个审批拒绝 → 外部取消清理 → 完成恢复输入；以及 409 过期提示、500 可重试保留卡片、503 poll 瞬时失败后恢复）。`approval_proxy_test.go` 覆盖审批代理的 GET/POST/CSRF/400/409/502/无 cookie 与 status.workspace；`approval_runtime_test.go` 做审批 HTML/CSS/i18n/key 静态断言并重跑 DOM harness 校验两段审批场景确实执行。`api_test.go` 另验证浏览器 API 对 4 个新配置字段的转发、默认值、切换模型独立性、省略字段保持与 Host 错误透传。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图；设置 `MOTE_EDGE_FORCE_DARK=1` 会加 `--force-dark-mode` 验证暗色主题；设置 `MOTE_WEBUI_LANG`（如 `en`、`ja`、`zh-CN`）会加到 WebUI URL 的 `lang` 查询参数并在 DOM 中断言相应语言的标签。2026-12-24 已用此方式在 Edge headless 下验证 zh-CN 亮色、en 亮色与 ja 暗色界面（含操作描述摘要与底部统计栏的本地化数值），并保存截图。2026-12-24 亮色与暗色都在本机 Edge headless 下通过了 DOM 冒烟并截图检查（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动差异回归。
 
 `internal/e2e.TestWebUIBrowserAPIDrivesRealHostAndEditsFile` 用真实编译的 `mote` Host 进程 + 回环 WebUI 运行 + `httptest` 假 OpenAI 服务验证：cookie 登录 → 配置 → 创建会话 → 发消息 → Agent 调用 `edit_file` 改写工作目录文件 → 历史持久化；假 Provider 的 usage 带 `prompt_cache_hit_tokens`，并验证 `duration_ms`、cache 聚合和浏览器 DOM 中的统计栏（1 轮 2 步、80% 缓存命中、总计 38、上下文 20 tok）。
+
+## 阶段 12B：沙盒状态显示
+
+- `GET /api/ui/status` 透传 Host 的 `sandbox_mode`；WebUI 顶栏 `#host-sandbox` 显示本地化状态（workspace sandbox / sandbox consent pending / NO-SANDBOX MODE）。
+- pending 时页面顶部 `#sandbox-banner`（role=status）显示黄色提示：尚未建立沙盒，首次 file/shell/search 调用会请求同意，拒绝则进入无沙盒模式；none 时显示红色加粗 **NO-SANDBOX MODE** 警告：文件与 shell 工具可无审批访问任意路径，工作区边界不生效。workspace 模式隐藏 banner。`handleLocaleChange` 会重绘这两处文字。
+- i18n 新增 12 语言 key：`host.sandbox`、`sandbox.mode.workspace`、`sandbox.mode.pending`、`sandbox.mode.none`、`sandbox.pending.detail`、`sandbox.none.detail`。测试：`internal/clientweb/sandbox_ui_test.go` 静态检查标记/CSS/i18n/状态 DTO，`approval_proxy_test.go` 断言 status 代理带 `sandbox_mode`。
+- 审批卡片无需新字段：沙盒同意请求的 `tool:"workspace"`、`action:"sandbox"`、`target`/`workspace` 候选路径、description 与 reason 都走现有卡片显示。

@@ -59,6 +59,7 @@ type pageData struct {
 	StartedAt     string
 	WebVersion    string
 	Workspace     string
+	SandboxMode   string
 }
 
 // Run verifies the Host, then serves a browser chat client on an ephemeral
@@ -230,6 +231,7 @@ func (h *webHandler) servePage(w http.ResponseWriter, r *http.Request) {
 	data.HostPID = status.PID
 	data.StartedAt = status.StartedAt
 	data.Workspace = status.Workspace
+	data.SandboxMode = status.SandboxMode
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_ = pageTemplate.Execute(w, data)

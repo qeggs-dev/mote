@@ -24,7 +24,7 @@ type globArgs struct {
 func (t *globTool) Definition() llm.ToolSpec {
 	return llm.ToolSpec{
 		Name:        GlobToolName,
-		Description: "Find files by filename pattern inside the workspace. Returns workspace-relative paths sorted lexicographically. Supports *, ?, [...] and ** for any number of directories; a pattern without '/' matches the basename at any depth. Traversal skips .git, .hg, .svn and node_modules (unless that directory is the explicit path) and never follows symlinks. Paths outside the workspace require approval. Use limit (default 200, max 2000) and check the truncated marker when more matches exist.",
+		Description: "Find files by filename pattern inside the workspace. Returns workspace-relative paths sorted lexicographically. Supports *, ?, [...] and ** for any number of directories; a pattern without '/' matches the basename at any depth. Traversal skips .git, .hg, .svn and node_modules (unless that directory is the explicit path) and never follows symlinks. Paths outside the workspace require approval; in no-sandbox mode any start path is allowed without approval. Use limit (default 200, max 2000) and check the truncated marker when more matches exist.",
 		Parameters:  json.RawMessage(globSchema),
 	}
 }
@@ -58,7 +58,7 @@ func (t *globTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	if pathArg == "" {
 		pathArg = "."
 	}
-	root, err := t.tk.resolveRoot()
+	root, _, err := t.tk.accessRoot()
 	if err != nil {
 		return "", err
 	}

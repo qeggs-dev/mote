@@ -58,6 +58,10 @@
       hostPid: byId('host-pid'),
       hostStarted: byId('host-started'),
       hostWorkspace: byId('host-workspace'),
+      hostSandbox: byId('host-sandbox'),
+      sandboxBanner: byId('sandbox-banner'),
+      sandboxBannerTitle: byId('sandbox-banner-title'),
+      sandboxBannerDetail: byId('sandbox-banner-detail'),
       webVersion: byId('web-version'),
       configOpen: byId('config-open'),
       configPanel: byId('config-panel'),
@@ -281,12 +285,46 @@
     }
   }
 
+  function sandboxModeOf(st) {
+    var mode = st && st.sandbox_mode ? String(st.sandbox_mode) : 'workspace';
+    if (mode !== 'pending' && mode !== 'none') { mode = 'workspace'; }
+    return mode;
+  }
+
+  function sandboxLabel(mode) {
+    if (mode === 'none') { return t('sandbox.mode.none'); }
+    if (mode === 'pending') { return t('sandbox.mode.pending'); }
+    return t('sandbox.mode.workspace');
+  }
+
+  function sandboxDetail(mode) {
+    if (mode === 'none') { return t('sandbox.none.detail'); }
+    return t('sandbox.pending.detail');
+  }
+
+  function renderSandboxState(st) {
+    var mode = sandboxModeOf(st);
+    var label = sandboxLabel(mode);
+    setText(els.hostSandbox, label);
+    if (els.hostSandbox) { els.hostSandbox.className = 'sandbox-badge sandbox-' + mode; }
+    if (els.sandboxBanner) {
+      var show = mode === 'none' || mode === 'pending';
+      els.sandboxBanner.hidden = !show;
+      els.sandboxBanner.className = 'sandbox-banner sandbox-' + mode;
+      if (show) {
+        setText(els.sandboxBannerTitle, label);
+        setText(els.sandboxBannerDetail, sandboxDetail(mode));
+      }
+    }
+  }
+
   function refreshStatus() {
     return api('GET', '/api/ui/status').then(function (st) {
       state.hostChecked = true;
       state.hostConnected = true;
       state.hostError = null;
       state.locked = !!(st && st.locked);
+      state.hostStatus = st;
       renderHostState();
       setText(els.hostVersion, st && st.version);
       setText(els.hostProtocol, st && st.protocol);
@@ -294,6 +332,7 @@
       setText(els.hostPid, st && st.pid);
       setText(els.hostStarted, st && st.started_at);
       setText(els.hostWorkspace, st && st.workspace);
+      renderSandboxState(st);
       setText(els.webVersion, st && st.web_version);
       return state.locked;
     }).catch(function (err) {
@@ -1594,7 +1633,7 @@
 
   function handleLocaleChange() {
     syncLanguageSelect();
-    if (state.hostChecked) { renderHostState(); }
+    if (state.hostChecked) { renderHostState(); renderSandboxState(state.hostStatus); }
     if (state.config || state.configError) { renderConfigSummary(); }
     updateConfigMeta();
     refreshAlert(els.chatError);

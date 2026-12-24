@@ -230,8 +230,8 @@ func TestAgentSessionEditsWorkspaceFile(t *testing.T) {
 		t.Fatalf("provider saw %d requests", len(requests))
 	}
 	tools, _ := requests[0]["tools"].([]any)
-	if len(tools) != 13 {
-		t.Fatalf("first request tools = %d, want 13", len(tools))
+	if len(tools) != 18 {
+		t.Fatalf("first request tools = %d, want 18", len(tools))
 	}
 	names := map[string]bool{}
 	for _, raw := range tools {
@@ -240,7 +240,7 @@ func TestAgentSessionEditsWorkspaceFile(t *testing.T) {
 		name, _ := fn["name"].(string)
 		names[name] = true
 	}
-	for _, name := range []string{"list_dir", "read_file", "write_file", "edit_file", "shell", "subagent", "read_shell_log", "glob", "grep", "memory_write", "memory_search", "memory_read", "memory_list"} {
+	for _, name := range []string{"list_dir", "read_file", "write_file", "edit_file", "shell", "subagent", "read_shell_log", "glob", "grep", "memory_write", "memory_search", "memory_read", "memory_list", "async_run", "wait_task", "task_status", "task_list", "cancel_task"} {
 		if !names[name] {
 			t.Errorf("tool %s missing from provider request", name)
 		}

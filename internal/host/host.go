@@ -11,13 +11,12 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/store"
+	"github.com/qeggs-dev/mote/internal/tasks"
 	"github.com/qeggs-dev/mote/internal/wire"
-	"github.com/qeggs-dev/mote/internal/workspace"
 )
 
 // Options configures a Host process.
@@ -53,17 +52,17 @@ func Run(ctx context.Context, opts Options) error {
 		opts.Stderr = os.Stderr
 	}
 
-	ws := strings.TrimSpace(opts.Workspace)
-	if ws == "" {
-		wd, werr := os.Getwd()
-		if werr != nil {
-			return failure.Wrap(failure.Internal, werr, "resolve workspace working directory")
-		}
-		ws = wd
-	}
-	workspaceDir, err := workspace.Canonical(ws)
+	// --workspace is optional. A valid explicit path enables the workspace
+	// sandbox immediately; a missing or invalid one leaves the sandbox pending
+	// (the first workspace-scoped tool call asks the user for consent) rather
+	// than silently treating a default directory as an approved sandbox.
+	start, err := resolveSandboxStartup(opts.Workspace)
 	if err != nil {
-		return failure.New(failure.Usage, "invalid workspace: %v", err)
+		return failure.Wrap(failure.Internal, err, "resolve workspace working directory")
+	}
+	poolOpts, err := taskPoolOptionsFromOS()
+	if err != nil {
+		return failure.New(failure.Usage, "invalid task pool configuration: %v", err)
 	}
 
 	encrypted, err := store.IsEncryptedFile(opts.DBPath)
@@ -75,14 +74,21 @@ func Run(ctx context.Context, opts Options) error {
 		// A locked database is waiting for POST /api/v1/unlock before any
 		// SQLite connection is opened. /status still works while locked.
 		api = newLockedAPI(opts.DBPath, opts.Token, time.Now().UTC())
-		api.workdir = workspaceDir
+		api.initSandbox(start)
 	} else {
 		st, err := store.Open(opts.DBPath)
 		if err != nil {
 			return err
 		}
-		api = newAPIWithWorkdir(st, opts.Token, time.Now().UTC(), workspaceDir)
+		api = newAPIWithWorkdir(st, opts.Token, time.Now().UTC(), start.Candidate)
+		api.initSandbox(start)
+		api.pool = tasks.New(poolOpts)
+		api.applyWorkspaceOnStoreOpen(context.Background())
 	}
+	if encrypted {
+		api.pool = tasks.New(poolOpts)
+	}
+	api.poolOptions = poolOpts
 	storageClosed := false
 	closeStorage := func() {
 		if storageClosed {

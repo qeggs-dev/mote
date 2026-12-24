@@ -25,12 +25,18 @@
         <div><dt data-i18n="host.pid">Host PID</dt><dd id="host-pid">{{.HostPID}}</dd></div>
         <div><dt data-i18n="host.started">启动时间</dt><dd id="host-started">{{.StartedAt}}</dd></div>
         <div><dt data-i18n="host.workspace">工作区</dt><dd id="host-workspace">{{.Workspace}}</dd></div>
+        <div><dt data-i18n="host.sandbox">沙盒</dt><dd><span id="host-sandbox" class="sandbox-badge">{{.SandboxMode}}</span></dd></div>
         <div><dt data-i18n="host.web_version">WebUI 版本</dt><dd id="web-version">{{.WebVersion}}</dd></div>
       </dl>
     </div>
     <select id="lang-select" class="lang-select" aria-label="语言" data-i18n-aria-label="lang.label"></select>
     <button type="button" id="export-log" class="btn ghost" disabled data-i18n="export.button">导出会话日志</button>
   </header>
+
+  <div class="sandbox-banner" id="sandbox-banner" role="status" hidden>
+    <strong id="sandbox-banner-title"></strong>
+    <span id="sandbox-banner-detail"></span>
+  </div>
 
   <div class="workspace">
     <aside class="sidebar" aria-label="会话侧栏" data-i18n-aria-label="sessions.sidebar">

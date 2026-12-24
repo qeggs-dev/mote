@@ -29,6 +29,10 @@ type StatusResponse struct {
 	SchemaVersion int              `json:"schema_version"`
 	Locked        bool             `json:"locked"`
 	Workspace     string           `json:"workspace"`
+	// SandboxMode is the Host workspace sandbox state: "pending" (consent has
+	// not been asked yet), "workspace" (sandbox enforced) or "none" (the user
+	// declined the sandbox; file and shell tools are unrestricted).
+	SandboxMode string `json:"sandbox_mode"`
 }
 
 // ShutdownResponse is the POST /api/v1/shutdown body.

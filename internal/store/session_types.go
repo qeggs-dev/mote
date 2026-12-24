@@ -20,4 +20,7 @@ const (
 	SettingSystemPrompt         = "system.prompt"
 	SettingModelContextProfiles = "llm.model_context_profiles"
 	SettingPasswordSet          = "security.password_set"
+	// SettingWorkspaceSandbox stores the persisted workspace sandbox choice
+	// (JSON: {"mode":"workspace","root":"..."} or {"mode":"none"}).
+	SettingWorkspaceSandbox = "workspace.sandbox"
 )

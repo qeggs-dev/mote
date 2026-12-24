@@ -24,7 +24,7 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 | 方法与路径 | 鉴权 | 说明 |
 |---|---|---|
 | `GET /version` | 无 | 可读版本与协议三元组；也是就绪探针 |
-| `GET /api/v1/status` | 是 | Host 状态：PID、启动时间、版本、协议、schema 版本、`locked`、**`workspace`**（规范绝对路径；锁定时仍可用） |
+| `GET /api/v1/status` | 是 | Host 状态：PID、启动时间、版本、协议、schema 版本、`locked`、**`workspace`**（基/候选路径；锁定时仍可用）、**`sandbox_mode`**（`pending` | `workspace` | `none`） |
 | `POST /api/v1/shutdown` | 是 | 请求 Host 优雅关停，返回 202 与 `{"status":"shutting_down"}` |
 | `GET /api/v1/config` | 是 | 脱敏配置：`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、当前模型生效的 `context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning`、`password_set` |
 | `PUT /api/v1/config` | 是 | 写入模型/协议/思考强度/初始提示词及该模型的上下文/推理回传设置；`api_key` 为空时保留原 key |
@@ -64,7 +64,8 @@ X-Mote-Protocol: 0.2.0
   "protocol": { "major": 0, "minor": 2, "patch": 0 },
   "schema_version": 4,
   "locked": false,
-  "workspace": "C:\\work\\repo"
+  "workspace": "C:\\work\\repo",
+  "sandbox_mode": "workspace"
 }
 ```
 
@@ -105,6 +106,8 @@ Workspace 内的工具操作直接执行；Workspace 外的访问先由工具调
 - 决定会解除 `POST /api/v1/sessions/{id}/messages` 的阻塞：批准 → 工具继续执行并把结果写入日志；拒绝 → 工具返回 `approval denied by user: ... <description> ... <target>` 的 `is_error=true` 结果，模型可以继续或改方案。客户端取消 SendMessage HTTP 请求 → 回合 ctx 取消 → 清 pending 并取消 Ask（返回 ctx 错误，不是正常结果）；回合结束时 gate 关闭。
 - 子代理共享父回合 gate：子代理触发的 pending 只出现在**父会话**的 approval 端点。
 - 错误码：沿用 `CONFLICT`（409，区分 no pending / stale id）。`GET/POST` 都走既有 Bearer + `X-Mote-Protocol` + 锁定 423 保护。
+- **Workspace 沙盒同意**（阶段 12B）复用同一个 pending 协议：`sandbox_mode=pending` 时第一次文件/shell/搜索工具调用前会出现 `tool:"workspace"`、`action:"sandbox"`、`target`/`workspace`=候选路径的请求；`description` 说明候选路径与拒绝后为 no-sandbox，`reason` 给出未设置/无效原因及触发工具。`approve:true` 建立目录并进入 workspace 模式；`approve:false` 进入 `none`（no-sandbox）模式并让当前工具调用继续。无 approver / gate 关闭 / ctx 取消保持 pending 并 fail closed。
+- **后台任务池**（阶段 12B）不新增 HTTP 端点：`async_run`/`wait_task`/`task_status`/`task_list`/`cancel_task` 是普通模型工具，走 `POST .../messages` 的同一条回合链路；任务只在 Host 内存，重启/锁定即丢；关机取消全部。详见 [tasks.md](tasks.md)。
 - 详细设计与客户端见 [workspace-approval.md](workspace-approval.md)。
 
 ### 插话、导出与锁定

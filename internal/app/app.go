@@ -32,8 +32,11 @@ Usage:
 
 Flags:
   --db PATH       SQLite database file (default "mote.db", relative to cwd)
-  --workspace DIR Host workspace (default: current directory). Operations inside it
-                  run freely; anything outside needs user approval.
+  --workspace DIR Workspace sandbox root. Operations inside it run freely; anything
+                  outside needs user approval. Omit it (or give an invalid path) and
+                  the Host asks for consent before the first file/shell/search
+                  call: approve creates the sandbox, reject runs in NO-SANDBOX
+                  mode (unrestricted file and shell access).
   --client LIST   Clients to start: cli, web, cli,web, or none (default "cli")
   --role ROLE     Module to load: starter (default), host, client-cli, client-web
   --cli-mode MODE  CLI interface: tui (default full-screen conversational prompt

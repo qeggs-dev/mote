@@ -60,6 +60,7 @@ var skipDirs = map[string]bool{
 type Toolkit struct {
 	root         string
 	err          error
+	access       workspace.Accessor
 	maxScanFiles int // test hook; <= 0 means MaxScanFiles
 }
 
@@ -68,6 +69,18 @@ func New(root string) *Toolkit {
 	t := &Toolkit{root: root}
 	if strings.TrimSpace(root) == "" {
 		t.err = errors.New("search: workspace root is required")
+	}
+	return t
+}
+
+// NewWithAccess returns a search Toolkit whose root and boundary enforcement
+// follow a dynamic access policy. In no-sandbox mode any start path is allowed
+// without approval; in pending mode the Host resolves consent before the tool
+// runs.
+func NewWithAccess(access workspace.Accessor) *Toolkit {
+	t := &Toolkit{access: access}
+	if access == nil {
+		t.err = errors.New("search: workspace access is required")
 	}
 	return t
 }
@@ -99,40 +112,87 @@ func (t *Toolkit) effectiveMaxScanFiles() int {
 	return MaxScanFiles
 }
 
-func (t *Toolkit) resolveRoot() (string, error) {
+func (t *Toolkit) currentAccess() (workspace.Access, error) {
 	if t == nil {
-		return "", errors.New("search: toolkit is nil")
+		return workspace.Access{}, errors.New("search: toolkit is nil")
 	}
 	if t.err != nil {
-		return "", t.err
+		return workspace.Access{}, t.err
 	}
-	abs, err := filepath.Abs(t.root)
+	if t.access != nil {
+		return t.access.Current(), nil
+	}
+	return workspace.Access{Mode: workspace.ModeWorkspace, Root: t.root}, nil
+}
+
+func searchCanonicalRoot(raw string) (string, error) {
+	abs, err := filepath.Abs(raw)
 	if err != nil {
-		return "", fmt.Errorf("invalid workspace root %q: %w", t.root, err)
+		return "", fmt.Errorf("invalid workspace root %q: %w", raw, err)
 	}
 	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		return "", fmt.Errorf("workspace root %q is not accessible: %w", t.root, err)
+		return "", fmt.Errorf("workspace root %q is not accessible: %w", raw, err)
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", fmt.Errorf("workspace root %q is not accessible: %w", t.root, err)
+		return "", fmt.Errorf("workspace root %q is not accessible: %w", raw, err)
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("workspace root %q is not a directory", t.root)
+		return "", fmt.Errorf("workspace root %q is not a directory", raw)
 	}
 	return resolved, nil
+}
+
+func (t *Toolkit) resolveRoot() (string, error) {
+	access, err := t.currentAccess()
+	if err != nil {
+		return "", err
+	}
+	return searchCanonicalRoot(access.Root)
+}
+
+// accessRoot returns the base directory search results are reported relative
+// to and whether the workspace boundary applies. No-sandbox mode uses the
+// working directory as the base without enforcing a boundary.
+func (t *Toolkit) accessRoot() (root string, enforced bool, err error) {
+	access, err := t.currentAccess()
+	if err != nil {
+		return "", false, err
+	}
+	switch access.Mode {
+	case workspace.ModeWorkspace:
+		root, err := searchCanonicalRoot(access.Root)
+		if err != nil {
+			return "", false, err
+		}
+		return root, true, nil
+	case workspace.ModeNone:
+		base := strings.TrimSpace(access.Root)
+		if base == "" {
+			return "", false, errors.New("search: workspace root is required")
+		}
+		abs, err := filepath.Abs(base)
+		if err != nil {
+			return "", false, fmt.Errorf("invalid working directory %q: %w", base, err)
+		}
+		return filepath.Clean(abs), false, nil
+	case workspace.ModePending:
+		return "", false, errors.New("workspace sandbox consent is pending: the Host must resolve the workspace sandbox before this tool can run")
+	default:
+		return "", false, fmt.Errorf("unknown workspace sandbox mode %q", access.Mode)
+	}
 }
 
 // resolveAccess resolves a model-supplied start path relative to the workspace
 // root. A target inside the root proceeds immediately; an outside target goes
 // through approval.Ask and is re-resolved after approval to avoid a swapped
-// symlink redirecting the search.
+// symlink redirecting the search. In no-sandbox mode the path is unrestricted.
 func (t *Toolkit) resolveAccess(ctx context.Context, input, toolName, description string) (string, error) {
 	if err := checkContext(ctx); err != nil {
 		return "", err
 	}
-	root, err := t.resolveRoot()
+	root, enforced, err := t.accessRoot()
 	if err != nil {
 		return "", err
 	}
@@ -140,7 +200,7 @@ func (t *Toolkit) resolveAccess(ctx context.Context, input, toolName, descriptio
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve path %q: %w", input, err)
 	}
-	if workspace.Within(root, target) {
+	if !enforced || workspace.Within(root, target) {
 		return target, nil
 	}
 	req := approval.Request{

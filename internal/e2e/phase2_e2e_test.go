@@ -50,7 +50,7 @@ func TestAgentEditsWorkspaceFileThroughCLI(t *testing.T) {
 	defer llmSrv.Close()
 
 	input := fmt.Sprintf("/config set %s/v1 model-edit sk-e2e-test\nplease edit greeting.txt\n/quit\n", llmSrv.URL)
-	res := runMote(t, dir, input)
+	res := runMote(t, dir, input, "--workspace", dir)
 	if res.code != 0 {
 		t.Fatalf("mote exit=%d\nstdout=%s\nstderr=%s", res.code, res.stdout, res.stderr)
 	}

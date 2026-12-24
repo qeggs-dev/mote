@@ -43,7 +43,7 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 | `internal/childenv` | 去掉继承的 `MOTE_*` 再写入本次覆盖 |
 | `internal/wire` | HTTP 与就绪握手的 JSON 类型（含 ApprovalRequest/Response/Decision） |
 | `internal/approval` | 每回合审批 Gate（唯一 id、只接受一次、ctx 取消、Close）、`Request`/`Approver` 与 context 绑定 |
-| `internal/workspace` | Workspace 规范化、`Within`（Windows 大小写不敏感 + Rel）、symlink 感知的 `Resolve` |
+| `internal/workspace` | Workspace 规范化、`Within`（Windows 大小写不敏感 + Rel）、symlink 感知的 `Resolve`、`Mode`/`Access`/`Accessor` 动态沙盒状态 |
 | `internal/llm` | Provider 无关的 Message/ToolCall/ToolSpec/Request/Response/Provider 接口 |
 | `internal/llm/openai` | OpenAI 兼容 `/chat/completions` 的非流式实现；解析 `reasoning_content` 到 `llm.Message.Reasoning`（不回传） |
 | `internal/sessionlog` | 日志事件结构、类型校验与 model-visible `ModelMessages` 投影 |
@@ -53,7 +53,9 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 | `internal/tools/shell` | `shell` 工具：schema、静态外部路径扫描、执行、超时/每流 4 MiB 捕获/64 KiB 预览/进程树清理、环境净化、`shell_logs` 持久化；`read_shell_log` 分页读取 |
 | `internal/tools/memory` | `memory_write/search/read/list` 有限记忆工具：schema、tags 规范化、摘要、参数化 LIKE 搜索（无任意 SQL） |
 | `internal/tools/subagent` | 一跳 `subagent` 工具的 schema、参数校验与 Host 注入的同步回调（子代理仅四个文件工具） |
-| `internal/agent` | 带工具调用的有界 Agent 循环、系统提示注入、usage 累计、上下文预算/自动压缩；内存 `Registry` |
+| `internal/agent` | 带工具调用的有界 Agent 循环、系统提示注入、usage 累计、上下文预算/自动压缩；内存 `Registry`；`Options.TaskPool` 时所有非控制工具调用经任务池提交并隐式等待 |
+| `internal/tasks` | Host 级有界任务池：Submit/Wait/Snapshot/Snapshots/Cancel/Shutdown，queued/running/终态，并发/队列/保留上限、嵌套调用不另占槽 |
+| `internal/tools/taskpool` | 五个任务控制工具 `async_run`/`wait_task`/`task_status`/`task_list`/`cancel_task` 的 schema、校验与格式化 |
 | `internal/mcp` | MCP stdio 客户端库（尚未接入 Host） |
 | `internal/e2e` | 构建真二进制的端到端测试 |
 
@@ -87,7 +89,7 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 
 ## 新增工具
 
-实现 `internal/tool.Tool` 的两个方法：`Definition() llm.ToolSpec` 与 `Execute(ctx, json.RawMessage) (string, error)`。在 Host 的 `buildAgent` 中用 `agent.NewRegistry(...)` 注册（当前父 Agent 共 13 个工具；子代理仍只拿四个文件工具，若要扩展子代理需同步 `subagent_test.go` 与文档），把 `description` 放进 schema 的 `required` 并在 `Execute` 开头调用 `tool.RequireDescription`，同时把工具实现的行为、参数与边界补进 `docs/tools.md` 和单测。新增持久化能力时通过 Store 方法注入（如 `shell.NewWithLogStore`、`memory.New`），不要在工具里自己打开数据库或执行模型拼接的 SQL。
+实现 `internal/tool.Tool` 的两个方法：`Definition() llm.ToolSpec` 与 `Execute(ctx, json.RawMessage) (string, error)`。在 Host 的 `buildAgent` 中用 `agent.NewRegistry(...)` 注册（当前父 Agent 共 18 个工具 = 13 个普通 + 5 个任务控制；子代理仍只拿四个文件工具，若要扩展子代理需同步 `subagent_test.go` 与文档），把 `description` 放进 schema 的 `required` 并在 `Execute` 开头调用 `tool.RequireDescription`，同时把工具实现的行为、参数与边界补进 `docs/tools.md` 和单测。新增持久化能力时通过 Store 方法注入（如 `shell.NewWithLogStore`、`memory.New`），不要在工具里自己打开数据库或执行模型拼接的 SQL。
 
 需要访问 Workspace 之外的工具必须调用 `approval.Ask(ctx, approval.Request{...})`（从回合 context 取 gate），不要自己绕过审批；没有 approver 时要失败关闭。不得在 shell 子进程环境里保留 `MOTE_*`/token（用 `childenv.Sanitized`）。
 
@@ -98,3 +100,13 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 - 所有状态写入都由 Host 执行；Client 无状态、只走 HTTP。
 - 启动预检只读；任何写 schema 的动作在 Host 取到独占锁后进行。
 - 不设置密码时数据库和 Key 按设计为明文（删除数据库文件仍清空全部）；只有用户显式设置 Host 密码后才在锁定/正常退出时加密整个数据库文件（`internal/store/encrypt.go`，AES-256-GCM + PBKDF2），不要改成默认隐式加密。
+
+## 阶段 12B（任务池与 Workspace 沙盒同意）测试
+
+- `internal/tasks/pool_test.go`：并发上限/排队/队列满、ID 唯一、Wait 超时后再等、幂等重复 Wait、取消 queued/running、终态 Cancel no-op、未知 id、后台任务跨调用方取消、前台跟随取消、嵌套提交不死锁、Shutdown 全取消、保留上限、panic 转失败、并发提交/取消。
+- `internal/tools/taskpool/taskpool_test.go`：五个工具 schema（`description` 必填、`additionalProperties:false`、`timeout_seconds` 边界、`arguments` 示例）、缺 description 拒绝、元工具递归 target 拒绝、未知工具/参数错误、async_run→wait_task 目标结果与 `Purpose:` 行、超时仍 running、失败/取消错误、task_status 摘要、task_list 排序/session 过滤/limit、cancel_task、nil pool。
+- `internal/host/taskpool_test.go`（httptest 假 Provider 驱动真实回合）：`async_run(shell)` 跨回合继续并 `wait_task` 取回结果、同一回合 `wait_task` 期间审批通过、回合结束 gate 关闭后后台任务失败而非挂起/绕过（wait_task 为 is_error）、task_status/cancel_task（杀长 shell）/wait_task cancelled/task_list、关闭 Host 存储时取消后台任务、HOST 环境配置、普通 foreground 调用也留任务记录、控制工具错误。
+- `internal/host/sandbox_test.go`：`resolveSandboxStartup`、status `sandbox_mode`、pending→批准→workspace→之后外部读取仍需审批、pending→拒绝→none（触发调用即越界、后续 shell/write_file 免审批）、无 approver fail closed、持久化/重启（workspace/none/显式 flag 覆盖）、pending 下 memory 工具不被阻塞、显式有效 workspace 免同意。
+- `internal/tools/{files,search,shell}/sandbox_mode_test.go`：none 模式下越界读写/编辑/搜索/shell 无审批，pending 模式 fail closed，workspace 模式仍走审批。
+- `internal/clientcli/sandbox_test.go`、`internal/clientweb/sandbox_ui_test.go`、`internal/app`、`internal/starter`：CLI 启动//status 三种文案、WebUI 标记/i18n/状态代理字段、无效 `--workspace` 启动 pending、starter 不再注入默认 cwd、任务池 env 白名单。
+- 文档：新增 [tasks.md](tasks.md)，更新 [workspace-approval.md](workspace-approval.md)、[tools.md](tools.md)、[protocol.md](protocol.md) 等。

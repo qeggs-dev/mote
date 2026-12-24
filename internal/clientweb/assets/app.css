@@ -438,3 +438,13 @@ pre {
 html[data-theme="dark"] .approval-card { background: #1b1f27; border-color: #3a4150; }
 html[data-theme="dark"] .approval-badge { color: #ffd8a8; background: #5a3a12; }
 html[data-theme="dark"] .approval-message { color: #ff9c8f; }
+
+/* Workspace sandbox state (pending consent / no-sandbox warning) */
+.sandbox-badge { font-family: var(--font-mono); font-size: 11px; }
+.sandbox-badge.sandbox-pending { color: var(--warn); font-weight: 600; }
+.sandbox-badge.sandbox-none { color: var(--err); font-weight: 700; }
+.sandbox-banner { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; padding: 7px 14px; border-bottom: 1px solid var(--line); font-size: 12px; background: var(--surface-subtle); color: var(--ink); }
+.sandbox-banner[hidden] { display: none; }
+.sandbox-banner.sandbox-pending { background: var(--surface-subtle); }
+.sandbox-banner.sandbox-none { background: var(--err-soft); color: var(--err); font-weight: 600; border-bottom: 2px solid var(--err); }
+.sandbox-banner strong { font-weight: 700; }

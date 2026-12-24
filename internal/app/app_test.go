@@ -1,11 +1,14 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/version"
@@ -91,14 +94,42 @@ func TestClientRoleRequiresEnvironment(t *testing.T) {
 		t.Fatalf("client without environment: %s (%v)", failure.CodeOf(err), err)
 	}
 }
-func TestHostRoleRejectsMissingWorkspace(t *testing.T) {
+func TestHostRoleTreatsInvalidWorkspaceAsPending(t *testing.T) {
+	// An invalid --workspace is no longer a usage error: the Host starts in the
+	// pending sandbox state and will ask for consent on the first workspace
+	// tool call (see internal/host sandbox tests).
 	t.Setenv("MOTE_HOST_TOKEN", "test-token-for-flag-check")
 	missing := filepath.Join(t.TempDir(), "does-not-exist")
-	_, _, err := runApp(t, "--role", "host", "--db", filepath.Join(t.TempDir(), "never.db"), "--workspace", missing)
-	if failure.CodeOf(err) != failure.Usage {
-		t.Fatalf("missing workspace: code=%s err=%v, want USAGE", failure.CodeOf(err), err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pr, pw := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(ctx, []string{"--role", "host", "--db", filepath.Join(t.TempDir(), "pending.db"), "--workspace", missing}, Streams{Stdout: pw, Stderr: io.Discard})
+		_ = pw.Close()
+	}()
+	lineCh := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(pr).ReadString('\n')
+		lineCh <- strings.TrimSpace(line)
+	}()
+	select {
+	case line := <-lineCh:
+		if !strings.Contains(line, "\"type\":\"ready\"") {
+			t.Fatalf("ready line = %q", line)
+		}
+	case err := <-errCh:
+		t.Fatalf("Host role exited before ready: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Host did not become ready with an invalid --workspace")
 	}
-	if !strings.Contains(err.Error(), "invalid workspace") {
-		t.Fatalf("missing workspace error = %v", err)
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Host role returned error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Host did not stop after cancel")
 	}
 }

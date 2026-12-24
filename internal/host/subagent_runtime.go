@@ -6,6 +6,7 @@ import (
 
 	"github.com/qeggs-dev/mote/internal/agent"
 	"github.com/qeggs-dev/mote/internal/llm"
+	"github.com/qeggs-dev/mote/internal/tool"
 	"github.com/qeggs-dev/mote/internal/tools/subagent"
 )
 
@@ -15,7 +16,7 @@ const subagentRolePrompt = "You are a delegated subagent working in the same wor
 // system prompt and context budget as the parent turn. Each invocation creates
 // an ordinary session and runs a normal child Agent synchronously from a fresh
 // context. The child registry intentionally has no subagent tool (one level).
-func (a *api) buildSubagentTool(provider llm.Provider, fileTools *agent.Registry, systemPrompt string, budget contextBudget) *subagent.Tool {
+func (a *api) buildSubagentTool(provider llm.Provider, fileTools tool.Registry, systemPrompt string, budget contextBudget) *subagent.Tool {
 	childSystemPrompt := systemPrompt + "\n\n" + subagentRolePrompt
 	return subagent.New(func(ctx context.Context, req subagent.Request) (subagent.Result, error) {
 		childSess, err := a.store.CreateSession(ctx, subagent.TitleFor(req.Name, req.Prompt))
@@ -27,6 +28,7 @@ func (a *api) buildSubagentTool(provider llm.Provider, fileTools *agent.Registry
 			Provider:           provider,
 			Store:              a.store,
 			Tools:              fileTools,
+			TaskPool:           a.pool,
 			SystemPrompt:       childSystemPrompt,
 			MaxSteps:           defaultMaxSteps,
 			ContextLimitTokens: budget.ContextLimitTokens,

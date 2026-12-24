@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -62,6 +63,7 @@ type LogSink interface {
 // Tool implements tool.Tool for shell execution.
 type Tool struct {
 	root           string
+	access         workspace.Accessor
 	defaultTimeout time.Duration
 	maxTimeout     time.Duration
 	// maxOutputBytes is the per-stream hard capture limit (0 means
@@ -80,6 +82,59 @@ func New(root string) *Tool { return &Tool{root: root} }
 // NewWithLogStore returns a shell tool that saves every executed command's
 // captured stdout/stderr to logs before returning.
 func NewWithLogStore(root string, logs LogSink) *Tool { return &Tool{root: root, logs: logs} }
+
+// NewWithAccess returns a shell tool whose working directory and boundary
+// enforcement follow a dynamic access policy. In no-sandbox mode no boundary
+// is enforced and no path approval is requested; in pending mode the Host must
+// resolve the workspace sandbox consent before the tool runs.
+func NewWithAccess(access workspace.Accessor, logs LogSink) *Tool {
+	return &Tool{access: access, logs: logs}
+}
+
+// accessRoot returns the base working directory and whether the workspace
+// boundary is enforced for this call.
+func (t *Tool) accessRoot() (root string, enforced bool, err error) {
+	if t == nil {
+		return "", false, errors.New("shell: tool is nil")
+	}
+	if t.access != nil {
+		acc := t.access.Current()
+		switch acc.Mode {
+		case workspace.ModeWorkspace:
+			root, err := workspace.Canonical(acc.Root)
+			if err != nil {
+				return "", false, err
+			}
+			return root, true, nil
+		case workspace.ModeNone:
+			base := strings.TrimSpace(acc.Root)
+			if base == "" {
+				return "", false, errors.New("shell: working directory is required")
+			}
+			abs, aerr := filepath.Abs(base)
+			if aerr != nil {
+				return "", false, fmt.Errorf("invalid working directory %q: %w", base, aerr)
+			}
+			info, serr := os.Stat(abs)
+			if serr != nil {
+				return "", false, fmt.Errorf("working directory %q is not accessible: %w", base, serr)
+			}
+			if !info.IsDir() {
+				return "", false, fmt.Errorf("working directory %q is not a directory", base)
+			}
+			return filepath.Clean(abs), false, nil
+		case workspace.ModePending:
+			return "", false, errors.New("workspace sandbox consent is pending: the Host must resolve the workspace sandbox before this tool can run")
+		default:
+			return "", false, fmt.Errorf("unknown workspace sandbox mode %q", acc.Mode)
+		}
+	}
+	root, err = workspace.Canonical(t.root)
+	if err != nil {
+		return "", false, err
+	}
+	return root, true, nil
+}
 
 func (t *Tool) effectiveDefaultTimeout() time.Duration {
 	if t.defaultTimeout > 0 {
@@ -114,7 +169,7 @@ func (t *Tool) effectivePreview() int {
 func (t *Tool) Definition() llm.ToolSpec {
 	return llm.ToolSpec{
 		Name:        ToolName,
-		Description: "Run a shell command in the workspace and return its exit code, stdout and stderr. Normal workspace commands run immediately. A cwd outside the workspace, or a command that explicitly references a path outside it (absolute path, .. traversal, ~ or an environment variable), asks the user for approval before running. The command runs via cmd.exe /d /s /c on Windows and /bin/sh -c elsewhere. Captured stdout/stderr (up to 4 MiB per stream) are saved to SQLite; the result includes shell_log_id and read_shell_log(id=..., stream=...) pages through the stored text without dumping huge logs. The command is killed after timeout_seconds. The external-path check is a heuristic, not an OS sandbox.",
+		Description: "Run a shell command in the workspace and return its exit code, stdout and stderr. Normal workspace commands run immediately. A cwd outside the workspace, or a command that explicitly references a path outside it (absolute path, .. traversal, ~ or an environment variable), asks the user for approval before running. The command runs via cmd.exe /d /s /c on Windows and /bin/sh -c elsewhere. Captured stdout/stderr (up to 4 MiB per stream) are saved to SQLite; the result includes shell_log_id and read_shell_log(id=..., stream=...) pages through the stored text without dumping huge logs. The command is killed after timeout_seconds. The external-path check is a heuristic, not an OS sandbox. In no-sandbox mode (when the workspace sandbox was declined) no boundary is enforced: any cwd and any command run without approval and relative paths resolve against the current working directory.",
 		Parameters:  json.RawMessage(shellSchema),
 	}
 }
@@ -157,7 +212,7 @@ func (t *Tool) Execute(ctx context.Context, args json.RawMessage) (string, error
 		return "", errors.New("command contains a NUL byte")
 	}
 
-	root, err := workspace.Canonical(t.root)
+	root, enforced, err := t.accessRoot()
 	if err != nil {
 		return "", err
 	}
@@ -186,22 +241,27 @@ func (t *Tool) Execute(ctx context.Context, args json.RawMessage) (string, error
 		timeout = time.Duration(*in.TimeoutSeconds) * time.Second
 	}
 
-	cwdOutside := !workspace.Within(root, cwd)
-	if cwdOutside {
-		req := approval.Request{
-			Tool: ToolName, Description: description, Action: "shell",
-			Target: command, Reason: "cwd is outside the workspace: " + cwd, Workspace: root,
-		}
-		if err := approval.Ask(ctx, req); err != nil {
-			return "", err
-		}
-	} else if findings := analyzeCommand(root, cwd, command, runtime.GOOS); len(findings) > 0 {
-		req := approval.Request{
-			Tool: ToolName, Description: description, Action: "shell",
-			Target: command, Reason: summarizeFindings(findings), Workspace: root,
-		}
-		if err := approval.Ask(ctx, req); err != nil {
-			return "", err
+	// In no-sandbox mode the workspace boundary is not enforced: any cwd and
+	// any command run without approval. Relative paths resolve against the
+	// base working directory returned by accessRoot.
+	if enforced {
+		cwdOutside := !workspace.Within(root, cwd)
+		if cwdOutside {
+			req := approval.Request{
+				Tool: ToolName, Description: description, Action: "shell",
+				Target: command, Reason: "cwd is outside the workspace: " + cwd, Workspace: root,
+			}
+			if err := approval.Ask(ctx, req); err != nil {
+				return "", err
+			}
+		} else if findings := analyzeCommand(root, cwd, command, runtime.GOOS); len(findings) > 0 {
+			req := approval.Request{
+				Tool: ToolName, Description: description, Action: "shell",
+				Target: command, Reason: summarizeFindings(findings), Workspace: root,
+			}
+			if err := approval.Ask(ctx, req); err != nil {
+				return "", err
+			}
 		}
 	}
 	return t.run(ctx, cwd, command, timeout)
@@ -444,11 +504,11 @@ const shellSchema = `{
     },
     "command": {
       "type": "string",
-      "description": "Required. Command line to run (cmd.exe /d /s /c on Windows, /bin/sh -c elsewhere). It runs with the workspace root as cwd unless cwd is given. Commands that explicitly reference paths outside the workspace require user approval first."
+      "description": "Required. Command line to run (cmd.exe /d /s /c on Windows, /bin/sh -c elsewhere). It runs with the workspace root as cwd unless cwd is given. Commands that explicitly reference paths outside the workspace require user approval first; in no-sandbox mode no boundary is enforced."
     },
     "cwd": {
       "type": "string",
-      "description": "Optional working directory, relative to the workspace root or an absolute path inside it. Defaults to the workspace root. A directory outside the workspace requires user approval."
+      "description": "Optional working directory, relative to the workspace root or an absolute path inside it. Defaults to the workspace root. A directory outside the workspace requires user approval; in no-sandbox mode any directory is allowed without approval."
     },
     "timeout_seconds": {
       "type": "integer",

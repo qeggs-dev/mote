@@ -4,7 +4,7 @@
 
 ## Workspace 与外部访问审批
 
-- Host 的工作目录即 **Workspace**（`--workspace DIR`，缺省 cwd；规范化为绝对路径并解析 symlink）。**Workspace 内的操作直接执行**，视为用户已授权；**Workspace 之外的访问必须暂停并请用户审批**。`GET /api/v1/status` 的 `workspace` 字段对所有已认证客户端可见。
+- **Workspace 沙盒**由显式有效 `--workspace DIR` 或用户对沙盒同意的批准建立（规范化为绝对路径并解析 symlink）。未给/无效 `--workspace` 时 Host 为 `pending`，首次工作区工具调用先请用户同意；拒绝即 **no-sandbox 模式**（`sandbox_mode: none`）：没有边界保护，文件与 shell 工具可无审批访问任意路径（CLI/WebUI 显著警告）。**workspace 模式下 Workspace 内的操作直接执行**，视为用户已授权；**Workspace 之外的访问必须暂停并请用户审批**。`GET /api/v1/status` 的 `workspace` 与 `sandbox_mode` 字段对所有已认证客户端可见；同意结果持久化在 `settings.workspace.sandbox`。
 - 边界判定用真实路径：`internal/workspace.Resolve` 解析最长已存在前缀的 symlink；`Within` 用 `filepath.Rel`（Windows 大小写不敏感），绝不做字符串前缀比较；`..`、驱动器相对路径、UNC、绝对路径、symlink 逃逸都被正确归类。文件工具在审批通过后会重新解析目标，目标在审批期间改变则拒绝执行。仍不能完全消除 TOCTOU（检查与真实 I/O 之间）。
 - 每回合一个 `approval.Gate`，经回合 context 传给文件工具、shell 工具，以及**子代理**（子代理的越界调用显示在父会话的审批 UI，子会话的 approval 端点没有 pending）。最多一个 pending；唯一 id；决定只接受一次；过期 id → 409 且不清 pending；无 pending → 409；`approve` 缺省不会被当作 false（400）；ctx 取消清 pending 并中止回合；回合结束 `Close`。拒绝是普通工具错误（`is_error=true`，含 description 与 target），不会自动继续执行；通过后工具才真正执行。**没有 approver 时文件/shell 工具失败关闭（`ErrUnavailable`），不会默认放行。**
 - WebUI：`/api/ui/sessions/{id}/approval` 的 POST 与其他写请求一样要求 `X-Mote-Web: 1` + 同源（缺头/跨源 403 且不触达 Host）、cookie 鉴权；Host bearer 只留在 WebUI 服务端。审批期间 composer 被卡片替换，不能普通输入/发送/插话；按钮提交中禁用、重复点击不会重复 POST；409 清卡片显示过期提示、其他错误保留卡片可重试。轮询网络错误不会清输入或卡死界面。没有 `window.confirm`。

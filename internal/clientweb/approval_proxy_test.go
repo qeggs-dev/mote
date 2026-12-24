@@ -155,12 +155,16 @@ func TestApprovalStatusExposesWorkspace(t *testing.T) {
 		t.Fatalf("status = %d %s", w.Code, w.Body.String())
 	}
 	var st struct {
-		Workspace string `json:"workspace"`
+		Workspace   string `json:"workspace"`
+		SandboxMode string `json:"sandbox_mode"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
 		t.Fatal(err)
 	}
 	if st.Workspace != "/workspace/fake" {
 		t.Fatalf("status workspace = %q, want /workspace/fake", st.Workspace)
+	}
+	if st.SandboxMode != "workspace" {
+		t.Fatalf("status sandbox_mode = %q, want workspace", st.SandboxMode)
 	}
 }

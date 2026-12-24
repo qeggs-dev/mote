@@ -246,7 +246,7 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeTestJSON(w, http.StatusOK, wire.StatusResponse{
 			Status: "ok", PID: fakeHostPID, StartedAt: "2026-01-02T03:04:05Z",
 			Version: fakeHostVer, Protocol: version.Current, SchemaVersion: schema, Locked: locked,
-			Workspace: "/workspace/fake",
+			Workspace: "/workspace/fake", SandboxMode: "workspace",
 		})
 	case r.Method == http.MethodGet && path == "/api/v1/config":
 		f.mu.Lock()

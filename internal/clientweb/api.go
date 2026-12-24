@@ -55,6 +55,7 @@ type statusAPIResponse struct {
 	WebVersion    string `json:"web_version"`
 	Locked        bool   `json:"locked"`
 	Workspace     string `json:"workspace"`
+	SandboxMode   string `json:"sandbox_mode"`
 }
 
 type sessionsAPIResponse struct {
@@ -329,6 +330,7 @@ func (h *webHandler) handleStatus(w http.ResponseWriter, r *http.Request) {
 		WebVersion:    version.App,
 		Locked:        st.Locked,
 		Workspace:     st.Workspace,
+		SandboxMode:   st.SandboxMode,
 	})
 }
 

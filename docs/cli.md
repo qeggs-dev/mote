@@ -281,7 +281,8 @@ Ctrl+C/D/? 等全局键与 INSERT 相同。
 
 ## Workspace 与审批输入
 
-- 启动摘要会显示 Host 的 Workspace：`workspace: <path> (outside access requires approval)`；`/status` 也输出 `workspace: ...`。Workspace 内的文件工具与 shell 命令直接运行；Workspace 外访问（文件越界/symlink 逃逸、shell cwd 越界或命令明显引用外部路径）使原 SendMessage 等待用户审批。
+- 启动摘要与 `/status` 显示 Host 的 Workspace 与 **沙盒状态**：workspace 模式打印 `workspace: <path> (outside access requires approval)` 与 `sandbox mode: workspace`；pending 打印 `workspace: <path> (sandbox pending consent)` 与 `sandbox mode: pending — ...`（说明首次 file/shell/search 调用会询问，拒绝即 NO-SANDBOX）；none 打印 `workspace: <path> (NO-SANDBOX mode)` 与 `WARNING: NO-SANDBOX MODE — file and shell tools have unrestricted access without approval; the workspace boundary is not enforced`。workspace 模式内的文件工具与 shell 命令直接运行；Workspace 外访问使原 SendMessage 等待用户审批。沙盒同意请求的审批也走同一套 y/n 输入（`tool: workspace`, `action: sandbox`）。
+- 没有 `--workspace` 启动时候选路径是 cwd 的 `pending` 状态；首次工作区工具调用会在 CLI 审批提示里询问是否创建沙盒，回答 `y` 建立 / `n` 进入无沙盒模式（无交互脚本应显式传 `--workspace`）。
 - **TUI（默认）**：回合忙时事件循环每个 spinner tick（约 120ms）后台轮询 approval（有 in-flight 与 `activeSeq` 保护，旧响应丢弃，网络错误下个 tick 重试）。有待审批时整个输入区变成**审批卡片**（`layout` 的审批模式；聊天草稿保留但打字/发送/命令/NORMAL 均不可用）：
   - 加粗 `需要审批: <description>`；`工具: <tool> · 操作: <action>`；`目标: <target>`（shell 为完整命令）；可选 `原因: ...`、`工作区: ...`；
   - 黄色提示「审批模式 · 输入 y/yes 批准 或 n/no 拒绝（不分大小写）· Enter 提交 · Esc/Ctrl+C 取消本轮」；

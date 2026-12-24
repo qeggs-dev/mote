@@ -1,15 +1,42 @@
 # Workspace、审批与 shell 工具
 
-用户要求：**Workspace 内自由操作，Workspace 之外必须经用户审批**。WebUI 的输入框在待审批时变为审批卡片（「审批通过」「审批拒绝」），CLI 的输入区域变为审批输入（输入 `y` / `yes` / `n` / `no`，不区分大小写，Enter 提交）。本文是这条链路的实现、协议、客户端与安全边界说明。
+用户要求（阶段 12B 追加）：**Workspace 路径没有设置好时，先请用户同意建立沙盒；不同意则以无沙盒模式运行**。加上原要求：**Workspace 内自由操作，Workspace 之外必须经用户审批**。WebUI 的输入框在待审批时变为审批卡片（「审批通过」「审批拒绝」），CLI 的输入区域变为审批输入（输入 `y` / `yes` / `n` / `no`，不区分大小写，Enter 提交）。本文是这条链路的实现、协议、客户端与安全边界说明。
 
 ## Workspace 是什么
 
-- **Workspace = Host 的工作目录**：顶层 `--workspace DIR` 指定，缺省是 Host 进程的 cwd（Starter 启动时缺省为当前目录）。Starter 在自己的 `withDefaults` 里把路径转为绝对路径，并把它通过 `--workspace` 传给 Host 子进程；`--role host` 也接受该 flag。`--role host --workspace <不存在或非目录>` 在打开数据库前返回 usage 错误。
-- Host 启动时用 `internal/workspace.Canonical` 把目录绝对化并 `EvalSymlinks`，验证它存在且是目录。之后 `api.workdir` 就是这个规范路径。
-- `GET /api/v1/status` 新增 `workspace` 字段；WebUI 顶部状态条显示 `host.workspace`（`#host-workspace`），CLI 启动摘要打印 `workspace: <path> (outside access requires approval)`，`/status` 也打印 `workspace: ...`。
+- **Workspace 沙盒**由顶层 `--workspace DIR` 直接建立（有效目录）；未给或给的是无效路径时 Host 进入 `pending`，候选路径为 cwd（或给出的无效路径），等首次工作区工具调用时征求同意（见下一节）。
+- Host 用 `internal/workspace.Canonical` 把有效目录绝对化并 `EvalSymlinks`；`workspace` 模式下 `api.workdir` 是该规范路径。
+- `GET /api/v1/status` 有 `workspace`（基/候选路径）与 **`sandbox_mode`**（`pending` | `workspace` | `none`）字段；WebUI 顶部状态条显示 `host.workspace`（`#host-workspace`）与 `#host-sandbox` 徽标，并显示 `#sandbox-banner` 警告条；CLI 启动摘要与 `/status` 打印 `workspace: ...` 和 sandbox 行（none 时显示 `WARNING: NO-SANDBOX MODE ...`）。
 - 所有路径判定都用**解析后的绝对路径**，不是字符串前缀：`internal/workspace.Within` 用 `filepath.Rel`（Windows 下先 case-fold），所以 `C:\work\root-evil` 不属于 `C:\work\root`；Windows 大小写不敏感比较、`C:foo` 驱动器相对路径、`\\server\share` UNC、根相对 `\foo` 都有明确处理。
 - **符号链接**：`internal/workspace.Resolve` 从目标向上找到最长的已存在前缀，对它 `EvalSymlinks`，再把不存在的尾部拼回去。于是 Workspace 里的 symlink 指向外面会被识别为外部目标；悬空 symlink 会报错而不是被写穿。审批通过后还会重新解析一次，若目标被换掉（例如审批期间 symlink 被改指向另一个外部文件）则拒绝执行（file tools 的 "changed while awaiting approval"）。\* 这不是 TOCTOU 的完全消除（真实文件系统操作仍是路径检查后的另一步），但挡住了“审批一个目标、执行另一个目标”的常见技巧。
 - Workspace 内（含绝对路径/带 `..` 但最终解析回 Workspace 内的路径）的文件操作和 shell 命令**直接执行，不询问**。
+
+
+## 阶段 12B：Workspace 沙盒同意 / 无沙盒模式
+
+状态：`sandbox_mode` = `pending`（尚未决定）| `workspace`（沙盒已启用，原有边界行为）| `none`（用户拒绝 → **无沙盒模式**）。`workspace` 字段在 pending 时是候选路径，在 workspace 时是规范根目录，在 none 时是相对路径的基准目录（存在的候选目录，否则 Host cwd）。
+
+启动决策（`resolveSandboxStartup` + `initSandbox` + `applyWorkspaceOnStoreOpen`）：
+
+- 显式 `--workspace DIR` 且有效 → 立即 `workspace` 模式（根为 canonical 目录，保持旧行为），并写入 `settings.workspace.sandbox = {"mode":"workspace","root":"..."}` 供以后无 flag 启动沿用。
+- 未给 `--workspace` → 先把候选设为 cwd：读取持久决定；`workspace` root 仍存在 → 恢复 workspace 模式；`none` → 恢复 no-sandbox；没有或 root 已失效 → 保持 `pending`（失效时 `sandboxNote` 记原因）。
+- 显式 `--workspace` 但路径不存在/不是目录 → **不再报 usage**，而是 `pending`，候选即该绝对路径。
+- 显式 flag 优先于持久决定。Starter 不再在缺少 flag 时把 cwd 作为 `--workspace` 注入 Host。
+- 锁定 Host 时取消并丢弃内存任务池，解锁后若有需要重新读持久 choice；任务池本来就不持久。
+
+同意流程（`api.ensureWorkspaceConsent`；在 `sandboxGatedRegistry.Execute` 中对 `list_dir`/`read_file`/`write_file`/`edit_file`/`glob`/`grep`/`shell` 执行前调用）：
+
+- 处于 pending 时，通过本回合的 approval gate 发一条**复用现有协议**的请求：`tool:"workspace"`、`action:"sandbox"`、`target` 与 `workspace` 都是候选路径、`description` 文案包含候选路径并说明「批准=建立沙盒；拒绝=NO-SANDBOX（不受限的 file/shell 访问）」、`reason` 说明路径未设置/不可用以及触发本次请求的工具调用。CLI 与 WebUI 的既有审批卡片/提示可直接显示并回答（`y`/`n`、审批按钮），无需新增 wire 字段。
+- **批准**（`Ask` 返回 nil）→ `os.MkdirAll(candidate)`（缺失目录会创建）+ `workspace.Canonical` → `workspace` 模式、`workdir=根`，持久化 `{mode:"workspace",root}`；触发审批的这次工具调用继续正常执行。
+- **拒绝**（`*approval.DeniedError`）→ 切换到 `none`（`workdir` = 存在的候选目录，否则 Host cwd），持久化 `{mode:"none"}`；**当前这次工具调用接着按无沙盒模式执行**，之后文件/shell/搜索工具都不再检查边界、不调用 approval.Ask（shell 静态扫描也不执行）。
+- **没有 approver / gate 已关闭 / ctx 取消** → 返回原错误（fail closed），保持 pending；不会把未批准当同意，也不会自动进入 none。非交互脚本需给显式有效 `--workspace`，否则首次工作区工具调用会得到 approval unavailable 的工具错误。
+- 只有工作区相关工具触发同意；`memory_*` 与 `read_shell_log` 不访问工作区，pending 下可直接使用。若 pending 时绕过 consent 直接调用工作区工具，工具的 `workspace.Accessor` 返回 `workspace sandbox consent is pending` 错误（fail closed）。
+- 子代理文件工具经同一个 `sandboxGatedRegistry` / 父回合 gate：pending 时同意请求显示在父会话。
+- `workspace` 模式下原有行为不变：内部直接执行；外部（绝对路径、`..`、symlink 逃逸、shell cwd 或静态路径命中）再次经 `approval.Ask`。
+- `none` 模式：files/search/shell 不受 Workspace 边界约束、不需要审批；相对路径按 `workdir` 解析。仍受参数校验与自身错误约束；它不是 OS 级沙盒，进程还是同一用户权限。
+- 持久化 key：`settings.workspace.sandbox`（JSON）。
+
+测试：`internal/host/sandbox_test.go` 覆盖显式 `--workspace` → workspace；pending → 批准 → 创建目录 → workspace（之后外部读取仍需审批）；pending → 拒绝 → none（触发调用本身即可越界，后续 shell/write_file 无审批）；无 approver fail closed，保持 pending 且不创建目录；持久化/重启（批准→workspace、拒绝→none、显式 flag 覆盖 none）；status 的 `sandbox_mode`/`workspace`；pending 下 memory 工具不被阻塞。`internal/tools/{files,search,shell}/sandbox_mode_test.go` 覆盖 none 模式越界读写/搜索/命令免审批与 pending fail closed。`internal/clientcli/sandbox_test.go` 与 `internal/clientweb/sandbox_ui_test.go` 覆盖 CLI 文案、WebUI 标记/i18n/状态代理。`internal/app` 覆盖无效 `--workspace` 不再立即 USAGE（Host 可 ready）；`internal/starter` 覆盖不再默认注入 cwd。
 
 ## 审批基础设施：`internal/approval`
 
@@ -81,7 +108,7 @@ type Approver interface {
 
 ## shell 工具（`internal/tools/shell`）
 
-模型可见工具名 `shell`。**父 Agent** 的 registry 现在有 13 个工具：四个文件工具 + `shell` + `read_shell_log` + `glob` + `grep` + `memory_write` + `memory_search` + `memory_read` + `memory_list` + `subagent`；子代理仍只有四个文件工具（带新的分片参数）。新工具的越界审批与日志/记忆语义见 [tools.md](tools.md) 与 [memory.md](memory.md)。
+模型可见工具名 `shell`。**父 Agent** 的 registry 现在有 18 个工具：13 个普通工具（四个文件工具 + `shell` + `read_shell_log` + `glob` + `grep` + `memory_write` + `memory_search` + `memory_read` + `memory_list` + `subagent`）加 5 个任务控制工具（`async_run`/`wait_task`/`task_status`/`task_list`/`cancel_task`，见 [tasks.md](tasks.md)）；子代理仍只有四个文件工具。新工具的越界审批与日志/记忆语义见 [tools.md](tools.md) 与 [memory.md](memory.md)。
 
 ### 参数（schema：required、additionalProperties=false、英文参数说明）
 
@@ -185,5 +212,6 @@ type Approver interface {
 - `internal/apiclient/approval_test.go`: Get/Decide 请求形状、approve=false 仍显式发送、409→CONFLICT、context 取消、ApprovalContext 的 5 秒默认 deadline 与保留更早 deadline。
 - WebUI：`approval_proxy_test.go`（代理 GET/POST、CSRF 缺失/跨源 403 不触达 Host、缺字段 400、409/502 映射、无 cookie 401、status.workspace）；`approval_runtime_test.go` + settings Node DOM harness 新增两段真实 app.js 测试：poll → 卡片显示各字段/输入禁用 → 批准按钮（提交中禁用、二次点击不重复 POST）→ 原 SendMessage 仍挂起 → 同回合第二个审批拒绝 → 外部取消清理 → 完成恢复；以及 409 过期提示、500 可重试并保留卡片、poll 瞬断后恢复。新增 12 语言 key 的 i18n 静态检查与 HTML/CSS 断言。
 - CLI：`clientcli/approval_test.go` 覆盖 y/yes/n/no 大小写、非法输入不清卡片、审批模式输入不污染正常 buffer、审批渲染多字段/小终端、Ctrl+C/Esc 取消、poll 生命周期/过期 seq/网络错误、决定成功/409/可重试失败/重复 Enter、finishChat 清卡片恢复普通输入；`approval_line_test.go` 用 httptest 假 Host（SendMessage 被 approval 阻塞）跑真实 line-mode：提示、非法输入、批准/拒绝、多个串行审批、poll 失败重试、EOF 取消不产生决定、无审批普通聊天回归、无 ESC 输出、workspace 启动摘要。
-- `internal/app` / `internal/starter`: `--workspace` 缺失目录返回 usage；`withDefaults` 让 workspace 绝对化；`hostCommandArgs` 把 `--workspace` 交给 Host。
+- `internal/app` / `internal/starter`: 无效 `--workspace` 不再返回 usage（Host 以 pending 启动并可 ready）；`withDefaults` 只在显式给出时把 workspace 绝对化；`hostCommandArgs` 只在显式给出时传 `--workspace`；任务池 env 白名单。
+- 阶段 12B 的沙盒同意/无沙盒测试见上文「阶段 12B」一节的清单；任务池测试见 [tasks.md](tasks.md)。
 - 完整验收：`gofmt -w`、`go vet ./...`、`go test ./... -count=1`、`GOOS=linux GOARCH=amd64 go build ./...`、`git diff --check`。

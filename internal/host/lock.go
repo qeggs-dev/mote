@@ -9,6 +9,7 @@ import (
 
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/store"
+	"github.com/qeggs-dev/mote/internal/tasks"
 	"github.com/qeggs-dev/mote/internal/wire"
 )
 
@@ -28,6 +29,9 @@ func newLockedAPI(dbPath, token string, startedAt time.Time) *api {
 func (a *api) shutdownStorage() error {
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
+	// Cancel every queued/running background task before the database closes so
+	// no task outlives the Host or writes to a closed store.
+	a.shutdownTaskPool()
 	if a.store == nil {
 		return nil
 	}
@@ -117,6 +121,10 @@ func (a *api) handleLock(w http.ResponseWriter, r *http.Request) {
 	}
 	a.locked = true
 	a.password = ""
+	// Locking drops in-memory task state together with the closed store: queued
+	// and running tasks are cancelled and the pool is recreated on unlock.
+	a.shutdownTaskPool()
+	a.pool = nil
 	writeJSON(w, http.StatusOK, wire.LockResponse{Locked: true})
 }
 
@@ -155,5 +163,9 @@ func (a *api) handleUnlock(w http.ResponseWriter, r *http.Request) {
 	a.locked = false
 	a.password = in.Password
 	a.passwordSet = true
+	if a.pool == nil {
+		a.pool = tasks.New(a.poolOptions)
+	}
+	a.applyWorkspaceOnStoreOpen(r.Context())
 	writeJSON(w, http.StatusOK, wire.UnlockResponse{Locked: false})
 }

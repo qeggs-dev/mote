@@ -48,8 +48,9 @@ const (
 
 // Toolkit exposes file tools confined to one workspace root.
 type Toolkit struct {
-	root string
-	err  error
+	root   string
+	err    error
+	access workspace.Accessor
 
 	// writeMu serializes in-process overwrite/append/edit mutations so a
 	// read-modify-write chunk append cannot lose another call's content.
@@ -63,6 +64,18 @@ func New(root string) *Toolkit {
 	t := &Toolkit{root: root}
 	if strings.TrimSpace(root) == "" {
 		t.err = errors.New("files: workspace root is required")
+	}
+	return t
+}
+
+// NewWithAccess returns a Toolkit whose root and boundary enforcement follow a
+// dynamic access policy. The Host uses it so the pending -> workspace/none
+// sandbox decision is observed by the very call that triggered it. In
+// no-sandbox mode paths are unrestricted and no approval is requested.
+func NewWithAccess(access workspace.Accessor) *Toolkit {
+	t := &Toolkit{access: access}
+	if access == nil {
+		t.err = errors.New("files: workspace access is required")
 	}
 	return t
 }
@@ -92,43 +105,107 @@ func (d describedTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	return d.inner.Execute(ctx, args)
 }
 
-// resolveRoot makes the configured root absolute, follows symlinks on it and
-// verifies it is a directory.
-func (t *Toolkit) resolveRoot() (string, error) {
+// currentAccess returns the access policy for this call.
+func (t *Toolkit) currentAccess() (workspace.Access, error) {
 	if t == nil {
-		return "", errors.New("files: toolkit is nil")
+		return workspace.Access{}, errors.New("files: toolkit is nil")
 	}
 	if t.err != nil {
-		return "", t.err
+		return workspace.Access{}, t.err
 	}
-	abs, err := filepath.Abs(t.root)
+	if t.access != nil {
+		return t.access.Current(), nil
+	}
+	return workspace.Access{Mode: workspace.ModeWorkspace, Root: t.root}, nil
+}
+
+// canonicalRoot validates and canonicalizes a workspace-mode root directory.
+func canonicalRoot(raw string) (string, error) {
+	abs, err := filepath.Abs(raw)
 	if err != nil {
-		return "", fmt.Errorf("invalid workspace root %q: %w", t.root, err)
+		return "", fmt.Errorf("invalid workspace root %q: %w", raw, err)
 	}
 	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		return "", fmt.Errorf("workspace root %q is not accessible: %w", t.root, err)
+		return "", fmt.Errorf("workspace root %q is not accessible: %w", raw, err)
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", fmt.Errorf("workspace root %q is not accessible: %w", t.root, err)
+		return "", fmt.Errorf("workspace root %q is not accessible: %w", raw, err)
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("workspace root %q is not a directory", t.root)
+		return "", fmt.Errorf("workspace root %q is not a directory", raw)
 	}
 	return resolved, nil
 }
 
+// resolveRoot makes the configured root absolute, follows symlinks on it and
+// verifies it is a directory.
+func (t *Toolkit) resolveRoot() (string, error) {
+	access, err := t.currentAccess()
+	if err != nil {
+		return "", err
+	}
+	return canonicalRoot(access.Root)
+}
+
+// accessRoot returns the base directory relative paths resolve against and
+// whether the workspace boundary is enforced. In no-sandbox mode the base is
+// just the working directory and the boundary is not enforced.
+func (t *Toolkit) accessRoot() (root string, enforced bool, err error) {
+	access, err := t.currentAccess()
+	if err != nil {
+		return "", false, err
+	}
+	switch access.Mode {
+	case workspace.ModeWorkspace:
+		root, err := canonicalRoot(access.Root)
+		if err != nil {
+			return "", false, err
+		}
+		return root, true, nil
+	case workspace.ModeNone:
+		base := strings.TrimSpace(access.Root)
+		if base == "" {
+			return "", false, errors.New("files: workspace root is required")
+		}
+		abs, err := filepath.Abs(base)
+		if err != nil {
+			return "", false, fmt.Errorf("invalid working directory %q: %w", base, err)
+		}
+		return filepath.Clean(abs), false, nil
+	case workspace.ModePending:
+		return "", false, errors.New("workspace sandbox consent is pending: the Host must resolve the workspace sandbox before this tool can run")
+	default:
+		return "", false, fmt.Errorf("unknown workspace sandbox mode %q", access.Mode)
+	}
+}
+
+// isWorkspaceRoot reports whether target is the canonical sandbox root. In
+// no-sandbox mode there is no protected root path.
+func (t *Toolkit) isWorkspaceRoot(target string) bool {
+	access, err := t.currentAccess()
+	if err != nil || access.Mode != workspace.ModeWorkspace {
+		return false
+	}
+	root, err := canonicalRoot(access.Root)
+	if err != nil {
+		return false
+	}
+	return workspace.Same(target, root)
+}
+
 // resolveAccess resolves a model-supplied path relative to the workspace root
-// (absolute paths are accepted too) and enforces the workspace boundary. A
-// target that resolves outside the root requires approval; without an
-// approver the operation fails closed. Symlinks on the longest existing
-// prefix are followed before containment is evaluated.
+// (absolute paths are accepted too) and enforces the workspace boundary when a
+// sandbox is active. A target that resolves outside the root requires approval;
+// without an approver the operation fails closed. In no-sandbox mode the path
+// is unrestricted and no approval is requested. Symlinks on the longest
+// existing prefix are followed before containment is evaluated.
 func (t *Toolkit) resolveAccess(ctx context.Context, input, toolName, action, description string) (string, error) {
 	if err := checkContext(ctx); err != nil {
 		return "", err
 	}
-	root, err := t.resolveRoot()
+	root, enforced, err := t.accessRoot()
 	if err != nil {
 		return "", err
 	}
@@ -136,7 +213,7 @@ func (t *Toolkit) resolveAccess(ctx context.Context, input, toolName, action, de
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve path %q: %w", input, err)
 	}
-	if workspace.Within(root, target) {
+	if !enforced || workspace.Within(root, target) {
 		return target, nil
 	}
 	req := approval.Request{
@@ -157,6 +234,7 @@ func (t *Toolkit) resolveAccess(ctx context.Context, input, toolName, action, de
 	}
 	return target, nil
 }
+
 func decodeArgs(args json.RawMessage, dst any) error {
 	trimmed := strings.TrimSpace(string(args))
 	if trimmed == "" {
@@ -186,7 +264,7 @@ type listDirArgs struct {
 func (t *listDirTool) Definition() llm.ToolSpec {
 	return llm.ToolSpec{
 		Name:        toolListDir,
-		Description: "List the entries of a directory inside the workspace. Entries are sorted by name; directory names end with '/'. Paths are relative to the workspace root.",
+		Description: "List the entries of a directory inside the workspace. Entries are sorted by name; directory names end with '/'. Paths are relative to the workspace root. In no-sandbox mode any directory on the machine may be listed without approval.",
 		Parameters:  json.RawMessage(listDirSchema),
 	}
 }
@@ -250,7 +328,7 @@ type readFileArgs struct {
 func (t *readFileTool) Definition() llm.ToolSpec {
 	return llm.ToolSpec{
 		Name:        toolReadFile,
-		Description: "Read a text file inside the workspace. Without offset/limit the raw file contents are returned verbatim (no line numbers) and files over 1 MiB are rejected. With offset (1-based line number) and/or limit (1..1000 lines; default 200 in chunk mode) the result is one header line beginning [read_file chunk] followed by a --- separator line and then the raw text of those lines including original line endings. The header reports the line range, total_lines, bytes, next_offset (or none) and byte_limit_hit. For edit_file old_text use only the raw text after the --- line, never the header. An offset beyond the end is an error; offset 1 of an empty file returns an empty chunk.",
+		Description: "Read a text file inside the workspace. Without offset/limit the raw file contents are returned verbatim (no line numbers) and files over 1 MiB are rejected. With offset (1-based line number) and/or limit (1..1000 lines; default 200 in chunk mode) the result is one header line beginning [read_file chunk] followed by a --- separator line and then the raw text of those lines including original line endings. The header reports the line range, total_lines, bytes, next_offset (or none) and byte_limit_hit. For edit_file old_text use only the raw text after the --- line, never the header. An offset beyond the end is an error; offset 1 of an empty file returns an empty chunk. In no-sandbox mode any file on the machine may be read without approval.",
 		Parameters:  json.RawMessage(readFileSchema),
 	}
 }
@@ -420,7 +498,7 @@ type writeFileArgs struct {
 func (t *writeFileTool) Definition() llm.ToolSpec {
 	return llm.ToolSpec{
 		Name:        toolWriteFile,
-		Description: "Create, overwrite, or append to a file inside the workspace. By default (append false) the file is overwritten with content. With append true the content is appended atomically to the existing file (or a new file is created), preserving its permission bits; use repeated append calls for large content. Missing parent directories are created, writes are atomic (same-directory temp file + rename), and concurrent in-process writes are serialized so appended chunks are not lost. The path is relative to the workspace root and must not be the root itself.",
+		Description: "Create, overwrite, or append to a file inside the workspace. By default (append false) the file is overwritten with content. With append true the content is appended atomically to the existing file (or a new file is created), preserving its permission bits; use repeated append calls for large content. Missing parent directories are created, writes are atomic (same-directory temp file + rename), and concurrent in-process writes are serialized so appended chunks are not lost. The path is relative to the workspace root and must not be the root itself. In no-sandbox mode any path on the machine may be written without approval.",
 		Parameters:  json.RawMessage(writeFileSchema),
 	}
 }
@@ -439,15 +517,11 @@ func (t *writeFileTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	if a.Content == nil {
 		return "", errors.New("content is required")
 	}
-	root, err := t.tk.resolveRoot()
-	if err != nil {
-		return "", err
-	}
 	target, err := t.tk.resolveAccess(ctx, a.Path, toolWriteFile, "write", tool.Purpose(args))
 	if err != nil {
 		return "", err
 	}
-	if workspace.Same(target, root) {
+	if t.tk.isWorkspaceRoot(target) {
 		return "", fmt.Errorf("path %q refers to the workspace root; a file path is required", a.Path)
 	}
 	t.tk.writeMu.Lock()
@@ -502,7 +576,7 @@ type editFileArgs struct {
 func (t *editFileTool) Definition() llm.ToolSpec {
 	return llm.ToolSpec{
 		Name:        toolEditFile,
-		Description: "Replace exact literal text in a file inside the workspace. By default old_text must occur exactly once; set replace_all to true to replace every occurrence. The path is relative to the workspace root.",
+		Description: "Replace exact literal text in a file inside the workspace. By default old_text must occur exactly once; set replace_all to true to replace every occurrence. The path is relative to the workspace root. In no-sandbox mode any file on the machine may be edited without approval.",
 		Parameters:  json.RawMessage(editFileSchema),
 	}
 }

@@ -61,7 +61,7 @@ func TestWebUIBrowserAPIDrivesRealHostAndEditsFile(t *testing.T) {
 	const hostToken = "web-e2e-host-token"
 	hostCtx, cancelHost := context.WithCancel(context.Background())
 	defer cancelHost()
-	host := exec.CommandContext(hostCtx, moteBin, "--role", "host", "--db", filepath.Join(dir, "webui.db"))
+	host := exec.CommandContext(hostCtx, moteBin, "--role", "host", "--db", filepath.Join(dir, "webui.db"), "--workspace", dir)
 	host.Dir = dir
 	host.Env = childenv.Sanitized(os.Environ(), map[string]string{"MOTE_HOST_TOKEN": hostToken})
 	stdout, err := host.StdoutPipe()

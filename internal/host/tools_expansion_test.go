@@ -248,6 +248,7 @@ func TestHostWiresSearchChunkMemoryAndShellLogTools(t *testing.T) {
 	allNames := []string{
 		"list_dir", "read_file", "write_file", "edit_file", "glob", "grep", "shell", "read_shell_log",
 		"memory_write", "memory_search", "memory_read", "memory_list", "subagent",
+		"async_run", "wait_task", "task_status", "task_list", "cancel_task",
 	}
 	if len(firstToolNames) != len(allNames) {
 		t.Fatalf("first provider request exposes %d tools, want %d: %v", len(firstToolNames), len(allNames), firstToolNames)

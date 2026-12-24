@@ -70,8 +70,8 @@ func (r *repl) command(line string) (quit bool, err error) {
 			return false, err
 		}
 		fmt.Fprintf(r.out, "status: %s\nhost version: %s\nprotocol: %s\nschema version: %d\nhost pid: %d\nstarted at: %s\n", st.Status, st.Version, st.Protocol, st.SchemaVersion, st.PID, st.StartedAt)
-		if st.Workspace != "" {
-			fmt.Fprintf(r.out, "workspace: %s\n", st.Workspace)
+		for _, line := range sandboxSummaryLines(st) {
+			fmt.Fprintln(r.out, line)
 		}
 		return false, nil
 	case "/version":

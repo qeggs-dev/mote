@@ -11,6 +11,7 @@ import (
 	"github.com/qeggs-dev/mote/internal/llm"
 	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/store"
+	"github.com/qeggs-dev/mote/internal/tasks"
 	"github.com/qeggs-dev/mote/internal/tool"
 )
 
@@ -47,6 +48,14 @@ type Options struct {
 	// SendReasoning replays previous assistant reasoning on subsequent provider
 	// requests when true. The zero value false preserves the default behavior.
 	SendReasoning bool
+
+	// TaskPool, when non-nil, routes every non-control tool call through the
+	// Host's shared TaskPool: the call becomes a task and the agent implicitly
+	// waits for it, returning the same result/error as a direct call. The
+	// task-control tools (async_run, wait_task, task_status, task_list,
+	// cancel_task) always execute inline through Tools so they can never
+	// recurse into or deadlock the pool. nil preserves direct execution.
+	TaskPool *tasks.Pool
 }
 
 // Result summarises one completed Send.
@@ -71,6 +80,7 @@ type Agent struct {
 	compactAfterTokens int
 	keepRecentMessages int
 	sendReasoning      bool
+	taskPool           *tasks.Pool
 }
 
 // New validates opts and returns an Agent. MaxSteps <= 0 defaults to 8. The
@@ -106,6 +116,7 @@ func New(opts Options) (*Agent, error) {
 		compactAfterTokens: compactAfter,
 		keepRecentMessages: keepRecent,
 		sendReasoning:      opts.SendReasoning,
+		taskPool:           opts.TaskPool,
 	}, nil
 }
 
@@ -310,7 +321,7 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 			if _, err := a.store.AppendLog(ctx, sessionID, sessionlog.TypeToolCall, sessionlog.ToolCallData{CallID: call.ID, Name: call.Name, Arguments: call.Arguments}); err != nil {
 				return result, fmt.Errorf("agent: append tool call: %w", err)
 			}
-			content, isErr, err := a.executeTool(ctx, call)
+			content, isErr, err := a.executeTool(ctx, sessionID, call)
 			if err != nil {
 				return result, fmt.Errorf("agent: tool %q: %w", call.Name, err)
 			}
@@ -335,8 +346,9 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 
 // executeTool runs one tool call. Invalid arguments and tool failures become
 // model-visible error text and isErr=true; only context cancellation is
-// returned as an error.
-func (a *Agent) executeTool(ctx context.Context, call llm.ToolCall) (content string, isErr bool, err error) {
+// returned as an error. When a TaskPool is configured, every non-control tool
+// call is submitted to it as a foreground task and awaited implicitly.
+func (a *Agent) executeTool(ctx context.Context, sessionID string, call llm.ToolCall) (content string, isErr bool, err error) {
 	argsText := strings.TrimSpace(call.Arguments)
 	if argsText == "" {
 		argsText = "{}"
@@ -349,6 +361,9 @@ func (a *Agent) executeTool(ctx context.Context, call llm.ToolCall) (content str
 	purpose := tool.Purpose(args)
 	if a.tools == nil {
 		return withPurpose(purpose, fmt.Sprintf("error: unknown tool %q", call.Name)), true, nil
+	}
+	if a.taskPool != nil && !tasks.IsControlTool(call.Name) {
+		return a.executePooledTool(ctx, sessionID, call.Name, args, purpose)
 	}
 	out, err := a.tools.Execute(ctx, call.Name, args)
 	if err != nil {
@@ -363,13 +378,48 @@ func (a *Agent) executeTool(ctx context.Context, call llm.ToolCall) (content str
 	return withPurpose(purpose, out), false, nil
 }
 
+// executePooledTool submits one foreground task to the Host TaskPool and waits
+// for it. The task's result (or error) is rendered exactly like a direct tool
+// call: errors become model-visible error text with the call's Purpose line.
+func (a *Agent) executePooledTool(ctx context.Context, sessionID, name string, args json.RawMessage, purpose string) (string, bool, error) {
+	snap, err := a.taskPool.Submit(ctx, tasks.Request{
+		Tool:        name,
+		Description: purpose,
+		SessionID:   sessionID,
+		Run: func(taskCtx context.Context) (string, error) {
+			return a.tools.Execute(taskCtx, name, args)
+		},
+	})
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", false, ctxErr
+		}
+		return withPurpose(purpose, "error: "+err.Error()), true, nil
+	}
+	res, err := a.taskPool.Wait(ctx, snap.ID)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", false, ctxErr
+		}
+		return withPurpose(purpose, "error: "+err.Error()), true, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	switch res.Status {
+	case tasks.StatusSucceeded:
+		return withPurpose(purpose, res.Content), false, nil
+	case tasks.StatusCancelled:
+		return withPurpose(purpose, fmt.Sprintf("error: task %s (%s) was cancelled", res.ID, res.Tool)), true, nil
+	default:
+		return withPurpose(purpose, "error: "+res.Error), true, nil
+	}
+}
+
 // withPurpose prefixes the model-visible tool result with the compliance
 // Purpose line required for every tool call that carries a valid description.
 func withPurpose(purpose, content string) string {
-	if purpose == "" {
-		return content
-	}
-	return "Purpose: " + purpose + "\n" + content
+	return tool.WithPurpose(purpose, content)
 }
 
 func addUsage(dst *llm.Usage, add llm.Usage) {

@@ -60,7 +60,7 @@ BEGIN
 END;
 ```
 
-- `settings`：`llm.base_url`、`llm.model`、`llm.api_key`、`llm.protocol`、`llm.reasoning_effort`、`system.prompt`。未设置 Host 密码时为明文；设置密码并锁定/正常退出后整个数据库文件加密（见 [security.md](security.md)）。
+- `settings`：`llm.base_url`、`llm.model`、`llm.api_key`、`llm.protocol`、`llm.reasoning_effort`、`system.prompt`、`llm.model_context_profiles`、`workspace.sandbox`（阶段 12B，JSON `{mode:"workspace",root}` 或 `{mode:"none"}`：持久化的 Workspace 沙盒同意结果）。未设置 Host 密码时为明文；设置密码并锁定/正常退出后整个数据库文件加密（见 [security.md](security.md)）。
 - `sessions.id` 形如 `ses_<24 hex>`；`session_log` 是完整的 append-only 会话日志（推理、工具调用/结果与模型可见消息都在其中），详见 [session-log.md](session-log.md)。
 - 时间戳为 UTC RFC3339Nano 文本；`Store.AppendLog` 在同一事务中插入一行并更新 `sessions.updated_at`。没有修改或删除单条日志的 API（数据库触发器拒绝 UPDATE）；删除整个 session 会级联删除其日志。
 - 旧的 `messages` 表已由 schema v3 移除；模型上下文由 `ListModelMessages` 从日志投影得到。
@@ -126,3 +126,9 @@ schema 1 的数据库由新 Host 依次在各自事务中迁移到 2、3、4；s
 ## 安全边界（刻意选择）
 
 未设置 Host 密码时，所有数据（包括 model API Key、完整日志、思维链、shell 的 stdout/stderr 与记忆）按原设计以明文保存在数据库文件中，不做静态加密。设置密码并锁定或带密码正常退出后，整个数据库文件为 AES-256-GCM 密文（`MOTEDB01` 信封）；解锁后运行的连接使用原路径明文文件，因此仍请依靠文件系统和用户账户权限保护数据库，不要提交数据库或把它放进共享目录。不要手动编辑/复制运行中的数据库；边界说明见 [security.md](security.md)。密码与临时 Host 令牌不写入数据库。
+
+## 阶段 12B：任务池与沙盒设置
+
+- **没有新表、没有 schema 迁移**（SchemaVersion 仍为 4）。任务池（`internal/tasks`）完全在 Host 内存中：任务 id、状态、结果、取消由 Go 结构保护；Host 重启/锁定即丢，关机会取消全部任务。
+- `settings` 新 key `workspace.sandbox`：用户同意建立 Workspace 沙盒时写 `{"mode":"workspace","root":"<canonical root>"}`；拒绝时写 `{"mode":"none"}`；之后无显式 `--workspace` 启动（或解锁）时据此恢复。显式有效 `--workspace` 优先并写回 workspace 选择。`sandbox_mode=pending` 从不持久化。
+- `shell_logs.task_id` 保持可空且暂不写入（后台 shell 通过 `shell_log_id` + `read_shell_log` 查看输出）。

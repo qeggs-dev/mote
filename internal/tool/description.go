@@ -68,3 +68,13 @@ func Purpose(args json.RawMessage) string {
 	}
 	return desc
 }
+
+// WithPurpose prefixes a model-visible tool result with the compliance Purpose
+// line carried by the call's validated description. An empty purpose leaves
+// content unchanged.
+func WithPurpose(purpose, content string) string {
+	if purpose == "" {
+		return content
+	}
+	return "Purpose: " + purpose + "\n" + content
+}

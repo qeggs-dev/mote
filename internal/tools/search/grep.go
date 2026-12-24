@@ -36,7 +36,7 @@ type grepMatch struct {
 func (t *grepTool) Definition() llm.ToolSpec {
 	return llm.ToolSpec{
 		Name:        GrepToolName,
-		Description: "Search file contents inside the workspace with a Go RE2 regular expression and return matches as path:line:col: excerpt (1-based line and byte column, first match per line, sorted by path then line). Optional include is a glob filter relative to path (e.g. *.go or **/*.ts); case_sensitive defaults to true. Skips binary files, files over 2 MiB, lines over 64 KiB, .git/.hg/.svn/node_modules and symlinks. A start path outside the workspace requires approval. limit defaults to 100 and is capped at 1000; truncation and skipped files are marked in the result.",
+		Description: "Search file contents inside the workspace with a Go RE2 regular expression and return matches as path:line:col: excerpt (1-based line and byte column, first match per line, sorted by path then line). Optional include is a glob filter relative to path (e.g. *.go or **/*.ts); case_sensitive defaults to true. Skips binary files, files over 2 MiB, lines over 64 KiB, .git/.hg/.svn/node_modules and symlinks. A start path outside the workspace requires approval; in no-sandbox mode any start path is allowed without approval. limit defaults to 100 and is capped at 1000; truncation and skipped files are marked in the result.",
 		Parameters:  json.RawMessage(grepSchema),
 	}
 }
@@ -85,7 +85,7 @@ func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	if pathArg == "" {
 		pathArg = "."
 	}
-	root, err := t.tk.resolveRoot()
+	root, _, err := t.tk.accessRoot()
 	if err != nil {
 		return "", err
 	}

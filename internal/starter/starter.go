@@ -79,9 +79,11 @@ type Options struct {
 	// passed to the CLI child as MOTE_CLI_MODE.
 	CLIMode string
 
-	// Workspace is the Host working directory (--workspace). Empty uses the
-	// current directory. Starter resolves it to an absolute path and passes it
-	// to the Host child; clients read it from /api/v1/status.
+	// Workspace is the explicit --workspace path. Empty means no workspace was
+	// chosen: the Host starts with the sandbox pending and asks for consent on
+	// the first workspace-scoped tool call (rejecting means no-sandbox mode).
+	// An explicit path is resolved to an absolute path and passed to the Host
+	// child; clients read the resulting state from /api/v1/status.
 	Workspace string
 
 	// DisableCLIVim is the legacy switch kept for existing callers: when
@@ -120,19 +122,17 @@ func (o *Options) withDefaults() error {
 		return err
 	}
 	o.CLIMode = mode
-	ws := strings.TrimSpace(o.Workspace)
-	if ws == "" {
-		wd, werr := os.Getwd()
-		if werr != nil {
-			return failure.Wrap(failure.Usage, werr, "resolve workspace working directory")
+	// --workspace is optional. It is NOT defaulted to the cwd: with no
+	// explicit path the Host starts with the workspace sandbox pending and
+	// asks the user for consent before the first workspace-scoped tool call.
+	// A relative explicit path is resolved against the starter's cwd.
+	if ws := strings.TrimSpace(o.Workspace); ws != "" {
+		abs, aerr := filepath.Abs(ws)
+		if aerr != nil {
+			return failure.New(failure.Usage, "invalid workspace %q: %v", ws, aerr)
 		}
-		ws = wd
+		o.Workspace = abs
 	}
-	abs, aerr := filepath.Abs(ws)
-	if aerr != nil {
-		return failure.New(failure.Usage, "invalid workspace %q: %v", ws, aerr)
-	}
-	o.Workspace = abs
 	return nil
 }
 
@@ -296,7 +296,7 @@ func clientEnvironmentMode(base []string, hostURL, token, mode string) []string 
 // normally strip them as inherited internal state. The starter explicitly
 // forwards only these two allow-listed operator overrides to the Host;
 // Clients never need them.
-var hostBudgetEnvNames = []string{"MOTE_CONTEXT_LIMIT_TOKENS", "MOTE_COMPACT_AFTER_TOKENS"}
+var hostBudgetEnvNames = []string{"MOTE_CONTEXT_LIMIT_TOKENS", "MOTE_COMPACT_AFTER_TOKENS", "MOTE_TASK_MAX_CONCURRENCY", "MOTE_TASK_MAX_QUEUED"}
 
 func hostEnvironment(base []string, token string) []string {
 	overrides := map[string]string{"MOTE_HOST_TOKEN": token}

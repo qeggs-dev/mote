@@ -125,8 +125,8 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	fmt.Fprintf(startupOut, "mote %s connected to host %s (protocol %s, schema %d, pid %d)\n", version.App, v.Version, v.Protocol, st.SchemaVersion, st.PID)
-	if st.Workspace != "" {
-		fmt.Fprintf(startupOut, "workspace: %s (outside access requires approval)\n", st.Workspace)
+	for _, line := range sandboxSummaryLines(st) {
+		fmt.Fprintln(startupOut, line)
 	}
 	fmt.Fprintln(startupOut, "Type /help for commands, or type a message to start chatting.")
 

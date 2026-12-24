@@ -23,11 +23,13 @@ import (
 	"github.com/qeggs-dev/mote/internal/llm/openai"
 	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/store"
+	"github.com/qeggs-dev/mote/internal/tasks"
 	"github.com/qeggs-dev/mote/internal/tool"
 	"github.com/qeggs-dev/mote/internal/tools/files"
 	"github.com/qeggs-dev/mote/internal/tools/memory"
 	"github.com/qeggs-dev/mote/internal/tools/search"
 	"github.com/qeggs-dev/mote/internal/tools/shell"
+	"github.com/qeggs-dev/mote/internal/tools/taskpool"
 	"github.com/qeggs-dev/mote/internal/version"
 	"github.com/qeggs-dev/mote/internal/wire"
 	"github.com/qeggs-dev/mote/internal/workspace"
@@ -35,7 +37,7 @@ import (
 
 const defaultMaxSteps = 16
 
-const defaultSystemPrompt = "You are mote, a small local coding agent running in a workspace directory. Use the provided tools to inspect and edit files and run shell commands inside that workspace. Use glob and grep to search files, read_file offset/limit to read large files in chunks and write_file append to build large files in chunks. Shell results include a shell_log_id: use read_shell_log to page stored stdout/stderr when output is large or the preview was truncated. Use memory_write, memory_search, memory_read and memory_list for durable notes kept in SQLite across sessions and restarts. Read before editing, keep changes focused, and briefly report what you changed. Every tool call must include a non-empty, single-line `description` parameter stating the purpose of that call (max 500 characters); tool results begin with a Purpose line. Operations inside the workspace are pre-authorized. Accessing anything outside the workspace requires user approval: explain why in the description and target the exact path or command. A denied approval is a tool error; revise your plan instead of trying to bypass it."
+const defaultSystemPrompt = "You are mote, a small local coding agent running in a workspace directory. Use the provided tools to inspect and edit files and run shell commands inside that workspace. Use glob and grep to search files, read_file offset/limit to read large files in chunks and write_file append to build large files in chunks. Shell results include a shell_log_id: use read_shell_log to page stored stdout/stderr when output is large or the preview was truncated. Use memory_write, memory_search, memory_read and memory_list for durable notes kept in SQLite across sessions and restarts. Read before editing, keep changes focused, and briefly report what you changed. Every tool call must include a non-empty, single-line `description` parameter stating the purpose of that call (max 500 characters); tool results begin with a Purpose line. Operations inside the workspace are pre-authorized. Accessing anything outside the workspace requires user approval: explain why in the description and target the exact path or command. A denied approval is a tool error; revise your plan instead of trying to bypass it. Use async_run to start any normal tool as a background task and get a task id immediately; wait_task waits for its result, task_status and task_list inspect tasks, and cancel_task stops one. Background tasks live only in Host memory; a task that may need approval must be awaited with wait_task inside the same turn. If no workspace sandbox is configured, the first file/shell/search tool call asks the user to approve creating it; if the user declines, the Host runs in no-sandbox mode and no path approval is requested."
 
 type api struct {
 	token        string
@@ -45,7 +47,24 @@ type api struct {
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
 	turnMu       sync.Mutex
-	workdir      string
+
+	// workdir is the base directory for relative paths: the canonical workspace
+	// root in workspace mode, the candidate path while pending, and the working
+	// directory in no-sandbox mode. Guarded by sandboxMu.
+	workdir string
+	// sandboxMu protects the workspace sandbox state. workspaceAccessor reads
+	// it on every workspace-scoped tool call so a consent decision applies
+	// immediately to the call that triggered it.
+	sandboxMu        sync.RWMutex
+	sandboxMode      workspace.Mode
+	sandboxCandidate string
+	sandboxNote      string
+	sandboxExplicit  bool
+	hostCwd          string
+
+	// pool is the Host-level task pool shared by every turn and agent.
+	pool        *tasks.Pool
+	poolOptions tasks.Options
 
 	// stateMu protects store/locked/passwordSet/password across state changes.
 	// Normal request handlers hold RLock for the whole request; lock/unlock and
@@ -82,12 +101,18 @@ func newAPIWithWorkdir(st *store.Store, token string, startedAt time.Time, workd
 		workdir = abs
 	}
 	a := &api{
-		token:       token,
-		store:       st,
-		startedAt:   startedAt,
-		shutdownCh:  make(chan struct{}),
-		workdir:     workdir,
-		activeTurns: map[string]*activeTurn{},
+		token:            token,
+		store:            st,
+		startedAt:        startedAt,
+		shutdownCh:       make(chan struct{}),
+		workdir:          workdir,
+		sandboxMode:      workspace.ModeWorkspace,
+		sandboxCandidate: workdir,
+		activeTurns:      map[string]*activeTurn{},
+		pool:             tasks.New(tasks.Options{}),
+	}
+	if wd, err := os.Getwd(); err == nil {
+		a.hostCwd = wd
 	}
 	if st != nil {
 		a.dbPath = st.Path()
@@ -293,6 +318,7 @@ func (a *api) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	if a.store != nil {
 		schema = a.store.SchemaVersion()
 	}
+	sandboxMode, workspacePath := a.sandboxStatus()
 	writeJSON(w, http.StatusOK, wire.StatusResponse{
 		Status:        "ok",
 		PID:           os.Getpid(),
@@ -301,7 +327,8 @@ func (a *api) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		Protocol:      version.Current,
 		SchemaVersion: schema,
 		Locked:        a.locked,
-		Workspace:     a.workdir,
+		Workspace:     workspacePath,
+		SandboxMode:   sandboxMode,
 	})
 }
 
@@ -613,7 +640,7 @@ func buildLLMProvider(cfg llmConfig) (llm.Provider, error) {
 	}
 }
 
-func (a *api) buildAgent(ctx context.Context) (*agent.Agent, error) {
+func (a *api) buildAgent(ctx context.Context, sessionID string) (*agent.Agent, error) {
 	cfg, err := a.readLLMConfig(ctx)
 	if err != nil {
 		return nil, err
@@ -635,19 +662,29 @@ func (a *api) buildAgent(ctx context.Context) (*agent.Agent, error) {
 		// but the tool-call description requirement still applies.
 		systemPrompt = custom + "\n\n" + toolDescriptionRequirement
 	}
-	fileTools := files.New(a.workdir).Tools()
+	access := workspaceAccessor{a: a}
+	fileTools := files.NewWithAccess(access).Tools()
 	fileRegistry := agent.NewRegistry(fileTools...)
-	parentTools := append(append([]tool.Tool{}, fileTools...), shell.NewWithLogStore(a.workdir, a.store))
+	childFileRegistry := &sandboxGatedRegistry{inner: fileRegistry, api: a}
+	parentTools := append([]tool.Tool{}, fileTools...)
+	parentTools = append(parentTools, shell.NewWithAccess(access, a.store))
 	parentTools = append(parentTools, shell.NewLogTool(a.store))
-	parentTools = append(parentTools, search.New(a.workdir).Tools()...)
+	parentTools = append(parentTools, search.NewWithAccess(access).Tools()...)
 	parentTools = append(parentTools, memory.New(a.store).Tools()...)
-	parentTools = append(parentTools, a.buildSubagentTool(prov, fileRegistry, systemPrompt, budget))
-	registry := agent.NewRegistry(parentTools...)
+	parentTools = append(parentTools, a.buildSubagentTool(prov, childFileRegistry, systemPrompt, budget))
+	// baseRegistry exposes exactly the normal tools async_run may submit;
+	// baseGated runs the pending-sandbox consent gate before execution.
+	baseRegistry := agent.NewRegistry(parentTools...)
+	baseGated := &sandboxGatedRegistry{inner: baseRegistry, api: a}
+	taskTools := taskpool.New(taskpool.Options{Pool: a.pool, Targets: baseGated, SessionID: sessionID}).Tools()
+	allTools := append(append([]tool.Tool{}, parentTools...), taskTools...)
+	registry := &sandboxGatedRegistry{inner: agent.NewRegistry(allTools...), api: a}
 	keepRecent := budget.KeepRecentMessages
 	return agent.New(agent.Options{
 		Provider:           prov,
 		Store:              a.store,
 		Tools:              registry,
+		TaskPool:           a.pool,
 		SystemPrompt:       systemPrompt,
 		MaxSteps:           defaultMaxSteps,
 		ContextLimitTokens: budget.ContextLimitTokens,
@@ -682,7 +719,7 @@ func (a *api) sendMessage(id string) http.HandlerFunc {
 		turn := a.registerTurn(id)
 		defer a.unregisterTurn(id, turn)
 		ctx := approval.WithApprover(r.Context(), turn.gate)
-		ag, err := a.buildAgent(ctx)
+		ag, err := a.buildAgent(ctx, id)
 		if err != nil {
 			writeFailure(w, err)
 			return
