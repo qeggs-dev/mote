@@ -230,7 +230,7 @@ func TestAgentSessionEditsWorkspaceFile(t *testing.T) {
 		t.Fatalf("provider saw %d requests", len(requests))
 	}
 	tools, _ := requests[0]["tools"].([]any)
-	if len(tools) != 4 {
+	if len(tools) != 5 {
 		t.Fatalf("first request tools = %d", len(tools))
 	}
 	names := map[string]bool{}
@@ -240,7 +240,7 @@ func TestAgentSessionEditsWorkspaceFile(t *testing.T) {
 		name, _ := fn["name"].(string)
 		names[name] = true
 	}
-	for _, name := range []string{"list_dir", "read_file", "write_file", "edit_file"} {
+	for _, name := range []string{"list_dir", "read_file", "write_file", "edit_file", "subagent"} {
 		if !names[name] {
 			t.Errorf("tool %s missing from provider request", name)
 		}

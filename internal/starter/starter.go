@@ -228,6 +228,32 @@ func clientEnvironment(base []string, hostURL, token string, disableCLIVim bool)
 	})
 }
 
+// The host's context-budget overrides use MOTE_* names, so childenv would
+// normally strip them as inherited internal state. The starter explicitly
+// forwards only these two allow-listed operator overrides to the Host;
+// Clients never need them.
+var hostBudgetEnvNames = []string{"MOTE_CONTEXT_LIMIT_TOKENS", "MOTE_COMPACT_AFTER_TOKENS"}
+
+func hostEnvironment(base []string, token string) []string {
+	overrides := map[string]string{"MOTE_HOST_TOKEN": token}
+	for _, key := range hostBudgetEnvNames {
+		if value, ok := lookupEnvValue(base, key); ok {
+			overrides[key] = value
+		}
+	}
+	return childenv.Sanitized(base, overrides)
+}
+
+func lookupEnvValue(environ []string, key string) (string, bool) {
+	for i := len(environ) - 1; i >= 0; i-- {
+		name, value, ok := strings.Cut(environ[i], "=")
+		if ok && strings.EqualFold(name, key) {
+			return value, true
+		}
+	}
+	return "", false
+}
+
 func clientFailure(kind Client, err error) error {
 	if exitErr, ok := err.(*exec.ExitError); ok {
 		return failure.New(failure.ClientFailed, "%s client exited with code %d", kind, exitErr.ExitCode())
@@ -237,7 +263,7 @@ func clientFailure(kind Client, err error) error {
 
 func startHost(ctx context.Context, opts Options, dbPath, token string) (*hostProcess, error) {
 	cmd := exec.Command(opts.Executable, "--role", "host", "--db", dbPath)
-	cmd.Env = childenv.Sanitized(opts.Env, map[string]string{"MOTE_HOST_TOKEN": token})
+	cmd.Env = hostEnvironment(opts.Env, token)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, failure.Wrap(failure.HostStartFailed, err, "capture host stdout")

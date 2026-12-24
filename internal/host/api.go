@@ -556,19 +556,28 @@ func (a *api) buildAgent(ctx context.Context) (*agent.Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	registry := agent.NewRegistry(files.New(a.workdir).Tools()...)
+	budget, err := contextBudgetFromOS()
+	if err != nil {
+		return nil, failure.New(failure.ConfigurationRequired, "invalid context budget environment: %v", err)
+	}
 	systemPrompt := defaultSystemPrompt
 	if custom := strings.TrimSpace(cfg.SystemPrompt); custom != "" {
 		// A custom initial prompt replaces the default persona/workspace text
 		// but the tool-call description requirement still applies.
 		systemPrompt = custom + "\n\n" + toolDescriptionRequirement
 	}
+	fileTools := files.New(a.workdir).Tools()
+	fileRegistry := agent.NewRegistry(fileTools...)
+	parentTools := append(fileTools, a.buildSubagentTool(prov, fileRegistry, systemPrompt, budget))
+	registry := agent.NewRegistry(parentTools...)
 	return agent.New(agent.Options{
-		Provider:     prov,
-		Store:        a.store,
-		Tools:        registry,
-		SystemPrompt: systemPrompt,
-		MaxSteps:     defaultMaxSteps,
+		Provider:           prov,
+		Store:              a.store,
+		Tools:              registry,
+		SystemPrompt:       systemPrompt,
+		MaxSteps:           defaultMaxSteps,
+		ContextLimitTokens: budget.ContextLimitTokens,
+		CompactAfterTokens: budget.CompactAfterTokens,
 	})
 }
 
@@ -620,12 +629,13 @@ func (a *api) sendMessage(id string) http.HandlerFunc {
 			entries = []sessionlog.Entry{}
 		}
 		writeJSON(w, http.StatusOK, wire.SendMessageResponse{
-			Content:   result.Content,
-			Steps:     result.Steps,
-			ToolCalls: result.ToolCalls,
-			Usage:     result.Usage,
-			Messages:  messages,
-			Entries:   entries,
+			Content:     result.Content,
+			Steps:       result.Steps,
+			ToolCalls:   result.ToolCalls,
+			Compactions: result.Compactions,
+			Usage:       result.Usage,
+			Messages:    messages,
+			Entries:     entries,
 		})
 	}
 }

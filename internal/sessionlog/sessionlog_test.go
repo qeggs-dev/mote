@@ -70,6 +70,71 @@ func TestModelMessagesRejectsMalformedKnownData(t *testing.T) {
 	}
 }
 
+func TestModelMessagesRebuildsFromLatestCompactionBoundary(t *testing.T) {
+	summaryUsage := llm.Usage{PromptTokens: 90, CompletionTokens: 12, TotalTokens: 102}
+	entries := []Entry{
+		entry(t, 1, TypeSystem, SystemMessageData{Text: "legacy system note"}),
+		entry(t, 2, TypeUser, UserMessageData{Text: "OLD USER"}),
+		entry(t, 3, TypeAssistant, AssistantMessageData{Content: "OLD ASSISTANT", Reasoning: "OLD THOUGHT", ToolCalls: []llm.ToolCall{{ID: "old_call", Name: "read_file", Arguments: "{}"}}}),
+		entry(t, 4, TypeToolResult, ToolResultData{CallID: "old_call", Name: "read_file", Content: "OLD RESULT"}),
+		entry(t, 5, TypeSystem, SystemMessageData{
+			Text: "SUMMARY ONE", Compaction: true, OriginalMessages: 4, OriginalTokens: 5000,
+			TriggerTokens: 4000, Strategy: CompactionStrategySummary, Usage: &summaryUsage,
+		}),
+		entry(t, 6, TypeUser, UserMessageData{Text: "after one"}),
+		entry(t, 7, TypeAssistant, AssistantMessageData{Content: "answer one"}),
+		entry(t, 8, TypeSystem, SystemMessageData{Text: "ORDINARY NOTE"}),
+		entry(t, 9, TypeSystem, SystemMessageData{Text: "SUMMARY TWO", Compaction: true, Strategy: CompactionStrategySummary}),
+		entry(t, 10, TypeUser, UserMessageData{Text: "after two"}),
+		entry(t, 11, TypeAssistant, AssistantMessageData{Content: "answer two", Reasoning: "SECRET TWO"}),
+	}
+	got, err := ModelMessages(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("projected %d messages, want 3 (latest summary + subsequent): %+v", len(got), got)
+	}
+	if got[0].Role != llm.RoleSystem || got[0].Content != "SUMMARY TWO" {
+		t.Errorf("got[0] = %+v, want latest summary first", got[0])
+	}
+	if got[1].Role != llm.RoleUser || got[1].Content != "after two" {
+		t.Errorf("got[1] = %+v, want post-boundary user", got[1])
+	}
+	if got[2].Role != llm.RoleAssistant || got[2].Content != "answer two" || got[2].Reasoning != "" {
+		t.Errorf("got[2] = %+v, want post-boundary assistant without reasoning", got[2])
+	}
+	raw, _ := json.Marshal(got)
+	for _, old := range []string{"OLD USER", "OLD ASSISTANT", "OLD THOUGHT", "OLD RESULT", "SUMMARY ONE", "ORDINARY NOTE", "SECRET TWO"} {
+		if strings.Contains(string(raw), old) {
+			t.Errorf("projection retained pre-boundary text %q: %s", old, raw)
+		}
+	}
+}
+
+func TestModelMessagesOrdinarySystemNoteDoesNotReset(t *testing.T) {
+	entries := []Entry{
+		entry(t, 1, TypeUser, UserMessageData{Text: "before"}),
+		entry(t, 2, TypeSystem, SystemMessageData{Text: "ordinary system note"}),
+		entry(t, 3, TypeUser, UserMessageData{Text: "after"}),
+	}
+	got, err := ModelMessages(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[0].Content != "before" || got[1].Role != llm.RoleSystem || got[1].Content != "ordinary system note" || got[2].Content != "after" {
+		t.Fatalf("ordinary system note changed projection: %+v", got)
+	}
+	// Encoding a non-compaction note must not accidentally mark it as a boundary.
+	raw, err := json.Marshal(SystemMessageData{Text: "legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "compaction") {
+		t.Fatalf("legacy system data contains compaction marker: %s", raw)
+	}
+}
+
 func TestTypesValid(t *testing.T) {
 	for _, typ := range []Type{TypeSystem, TypeUser, TypeAssistant, TypeToolCall, TypeToolResult} {
 		if !typ.Valid() {

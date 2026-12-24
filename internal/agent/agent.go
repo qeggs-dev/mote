@@ -30,28 +30,43 @@ type Options struct {
 	Tools        tool.Registry
 	SystemPrompt string
 	MaxSteps     int
+
+	// ContextLimitTokens is the prompt budget the agent tries to stay within
+	// (system prompt + tool schemas + visible history). <=0 uses
+	// DefaultContextLimitTokens (128000).
+	ContextLimitTokens int
+	// CompactAfterTokens is the prompt-token threshold at which history is
+	// summarized before the next provider call. <=0 defaults to 75% of the
+	// context limit (96000 for the default 128000 budget).
+	CompactAfterTokens int
 }
 
 // Result summarises one completed Send.
 type Result struct {
-	Content   string
-	Steps     int
-	ToolCalls int
-	Usage     llm.Usage
+	Content     string
+	Steps       int
+	ToolCalls   int
+	Compactions int
+	Usage       llm.Usage
 }
 
 const defaultMaxSteps = 8
 
 // Agent runs a bounded provider/tool conversation loop over a session.
 type Agent struct {
-	provider     llm.Provider
-	store        Store
-	tools        tool.Registry
-	systemPrompt string
-	maxSteps     int
+	provider           llm.Provider
+	store              Store
+	tools              tool.Registry
+	systemPrompt       string
+	maxSteps           int
+	contextLimitTokens int
+	compactAfterTokens int
 }
 
-// New validates opts and returns an Agent. MaxSteps <= 0 defaults to 8.
+// New validates opts and returns an Agent. MaxSteps <= 0 defaults to 8. The
+// context budget defaults to DefaultContextLimitTokens and its compaction
+// threshold to 75% of the limit; explicit CompactAfterTokens cannot exceed an
+// explicit ContextLimitTokens.
 func New(opts Options) (*Agent, error) {
 	if opts.Provider == nil {
 		return nil, fmt.Errorf("agent: provider is required")
@@ -63,12 +78,18 @@ func New(opts Options) (*Agent, error) {
 	if maxSteps <= 0 {
 		maxSteps = defaultMaxSteps
 	}
+	limit, compactAfter, err := resolveContextBudget(opts.ContextLimitTokens, opts.CompactAfterTokens)
+	if err != nil {
+		return nil, fmt.Errorf("agent: %w", err)
+	}
 	return &Agent{
-		provider:     opts.Provider,
-		store:        opts.Store,
-		tools:        opts.Tools,
-		systemPrompt: opts.SystemPrompt,
-		maxSteps:     maxSteps,
+		provider:           opts.Provider,
+		store:              opts.Store,
+		tools:              opts.Tools,
+		systemPrompt:       opts.SystemPrompt,
+		maxSteps:           maxSteps,
+		contextLimitTokens: limit,
+		compactAfterTokens: compactAfter,
 	}, nil
 }
 
@@ -135,6 +156,10 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 	if a.tools != nil {
 		definitions = a.tools.Definitions()
 	}
+	lastPromptTokens := 0
+	lastEstimatedTokens := 0
+	compactionsLeft := maxCompactionsPerSend
+	allowCompaction := true
 
 	for step := 0; step < a.maxSteps; step++ {
 		if err := ctx.Err(); err != nil {
@@ -142,6 +167,37 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 		}
 		if _, err := drainSteer(); err != nil {
 			return result, err
+		}
+
+		// The budget check happens before each main provider call. Provider-
+		// reported prompt usage calibrates the fallback estimate from the
+		// previous call; new tool results/steer messages since then are added
+		// through the estimate. One summary replaces the entire visible history
+		// at the append-only Compaction boundary.
+		currentEstimate := a.estimateContextTokens(history, definitions)
+		effectiveTokens := calibratedPromptTokens(currentEstimate, lastPromptTokens, lastEstimatedTokens)
+		compactedThisStep := false
+		if allowCompaction && compactionsLeft > 0 && effectiveTokens >= a.compactAfterTokens {
+			summary, usage, err := a.compactSession(ctx, sessionID, history, effectiveTokens)
+			if err != nil {
+				return result, err
+			}
+			result.Compactions++
+			addUsage(&result.Usage, usage)
+			compactionsLeft--
+			history = []llm.Message{{Role: llm.RoleSystem, Content: summary}}
+			lastPromptTokens = 0
+			lastEstimatedTokens = 0
+			allowCompaction = false
+			compactedThisStep = true
+			currentEstimate = a.estimateContextTokens(history, definitions)
+			effectiveTokens = currentEstimate
+			if effectiveTokens >= a.contextLimitTokens {
+				return result, fmt.Errorf("agent: context limit exceeded after compaction: estimated %d prompt tokens, limit %d", effectiveTokens, a.contextLimitTokens)
+			}
+		}
+		if !compactedThisStep && effectiveTokens >= a.contextLimitTokens {
+			return result, fmt.Errorf("agent: context limit exceeded: estimated %d prompt tokens, limit %d", effectiveTokens, a.contextLimitTokens)
 		}
 
 		messages := make([]llm.Message, 0, len(history)+1)
@@ -169,10 +225,10 @@ func (a *Agent) SendWithSteer(ctx context.Context, sessionID, userText string, s
 		}
 
 		result.Steps++
-		result.Usage.PromptTokens += resp.Usage.PromptTokens
-		result.Usage.CompletionTokens += resp.Usage.CompletionTokens
-		result.Usage.TotalTokens += resp.Usage.TotalTokens
-		result.Usage.CacheHitTokens += resp.Usage.CacheHitTokens
+		addUsage(&result.Usage, resp.Usage)
+		lastPromptTokens = resp.Usage.PromptTokens
+		lastEstimatedTokens = currentEstimate
+		allowCompaction = true
 
 		assistant := resp.Message
 		assistant.Role = llm.RoleAssistant
@@ -281,4 +337,11 @@ func withPurpose(purpose, content string) string {
 		return content
 	}
 	return "Purpose: " + purpose + "\n" + content
+}
+
+func addUsage(dst *llm.Usage, add llm.Usage) {
+	dst.PromptTokens += add.PromptTokens
+	dst.CompletionTokens += add.CompletionTokens
+	dst.TotalTokens += add.TotalTokens
+	dst.CacheHitTokens += add.CacheHitTokens
 }

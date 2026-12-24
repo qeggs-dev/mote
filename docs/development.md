@@ -47,7 +47,8 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 | `internal/sessionlog` | 日志事件结构、类型校验与 model-visible `ModelMessages` 投影 |
 | `internal/tool` | `Tool` 与 `Registry` 接口；必填 `description` 校验（非空、单行、≤500 字符） |
 | `internal/tools/files` | 有 root 边界的文件读取/写入/编辑工具 |
-| `internal/agent` | 带工具调用的有界 Agent 循环、系统提示注入、usage 累计；内存 `Registry` |
+| `internal/tools/subagent` | 一跳 `subagent` 工具的 schema、参数校验与 Host 注入的同步回调 |
+| `internal/agent` | 带工具调用的有界 Agent 循环、系统提示注入、usage 累计、上下文预算/自动压缩；内存 `Registry` |
 | `internal/mcp` | MCP stdio 客户端库（尚未接入 Host） |
 | `internal/e2e` | 构建真二进制的端到端测试 |
 
@@ -66,6 +67,8 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 - 可选真实浏览器冒烟：设置 `MOTE_EDGE_PATH`（以及可选的 `MOTE_WEBUI_SCREENSHOT`、`MOTE_EDGE_FORCE_DARK=1`）后只跑该测试；默认测试不依赖浏览器，未设置时该分支不执行。`internal/clientweb/theme_test.go` 校验 DSH 亮白/暗色 token 与旧暖色不得回归。
 - 阶段 8：`internal/llm/anthropic` / `internal/llm/gemini` 用 httptest 测多协议请求/响应/工具调用/thinking/usage cache；`internal/store/encrypt_test.go` 测加解密往返/错密码不改文件/重复加密；`internal/host` 测 config 新字段验证、密码锁定/解锁（含模拟重启与真正 `Run` 加密库启动）、Host 退出重加密、steer 队列/409、Session Log 导出；`internal/clientweb/settings_runtime_test.go` 的 Node mock DOM 覆盖设置保存、主题、锁定屏、插话与导出。
 - 阶段 9：`internal/clientcli` 的 `keys_test.go` / `buffer_test.go` / `vim_test.go` / `vim_render_test.go` / `paste_test.go` / `vim_integration_test.go` 覆盖 ANSI/CSI-u 键解码（含 Shift+Enter、Ctrl+J、bracketed paste）、多行编辑/词移动/折行、模式切换、`/` 命令 vs 对话路由、历史与草稿找回、Ctrl+C/D、思考中中断、斜杠补全、快捷键帮助、状态行渲染与窄终端、滚动、非 TTY 回退和 TTY 检测；`internal/app` 与 `internal/starter` 测 `--cli-vim` flag、MOTE_CLI_VIM 环境变量传递。设计细节见 `docs/cli.md`。阶段 10 增补的 `colon_test.go` / `tools_test.go` 覆盖 NORMAL `:` 命令路由、`:export` 与 :sessions/:new/:use/:history 集成、工具条目默认折叠、`:expand`/`:collapse`/`:toggle`/`:tools`、20k 结果截断、编号跨轮稳定和滚动联动。
+- 自动上下文压缩：`internal/sessionlog` 测 `compaction:true` 从最新边界重建投影、普通/旧系统文案不重置；`internal/store` 测边界元数据仍完整保留旧日志（含旧 reasoning）；`internal/agent` 用 fake Provider/Store 测默认预算归一化、阈值触发、无工具摘要请求内容与 reasoning 排除、摘要落盘后续跑并成功 final、新 Agent 重读同一 store 只见摘要+后续、未达阈值不压缩、摘要 Provider 失败/空响应/取消不写边界、无 usage 估算回退、近上限裁剪输入、上下文仍超限的明确错误、多次压缩取最新边界与每回合 4 次防循环上限；`internal/host` 用 httptest 假 OpenAI 服务测 `MOTE_COMPACT_AFTER_TOKENS` / `MOTE_CONTEXT_LIMIT_TOKENS` 进入 `buildAgent` 并触发完整摘要/边界/后续流程，以及无效环境变量返回 400 `CONFIG_REQUIRED`；`internal/starter` 测两个 `MOTE_*` 预算变量只白名单透传给 Host、不传给 Client。
+- SubAgent：`internal/tools/subagent` 测 schema 的 `required`/`additionalProperties`、description 缺失/换行/超长/类型错误、prompt 空/类型错误、name 控制字符/超长/边界长度、title 生成、回调参数与错误/session id 校验；`internal/host` 用 httptest 假 OpenAI 服务测父 `subagent` tool_call → 独立子 session 用新上下文做一次 `read_file` → 子报告回父 → 父 final；并断言父子日志独立、子标题 `Subagent: note-reader`、子工具集仅四个文件工具、子上下文无父消息、父 usage 不含子大额 usage、子失败变成带 Purpose 的 tool error 且父恢复、子继承压缩预算并在子回合生成 compaction 边界。
 - 测试里的错误码断言用 `failure.CodeOf`；不要匹配 message 文本。
 
 ## 加入新的角色模块

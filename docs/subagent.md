@@ -1,0 +1,63 @@
+# SubAgent（`subagent` 工具）
+
+`subagent` 是主 Agent 唯一可用的委派工具：在同一个 Host、同一个 Store、同一个 Provider、同一个工作目录下，为一项自包含任务创建**全新的独立 session** 与**全新的上下文**，同步跑一个普通子 Agent 回合，然后把子 session id 和最终报告作为工具结果交回父 Agent。子代理只有文件工具，不能再委派（一跳限制）。实现位于 `internal/tools/subagent` 与 `internal/host/subagent_runtime.go`。
+
+## 参数（模型可见 schema）
+
+| 参数 | 必需 | 约束与含义 |
+|---|---|---|
+| `description` | 是 | 按 R-005：本次调用目的的单行说明，非空、最多 500 字符、不得含控制字符；用于审计与 `Purpose:` 行。缺失/空白/非法会在任何副作用之前被 `tool.RequireDescription` 拒绝。 |
+| `prompt` | 是 | 交给子代理的完整任务。`TrimSpace` 后必须非空；可多行。子代理上下文全新且不能向用户追问，调用方必须在这里写清目标、约束与所需上下文。 |
+| `name` | 否 | 短标签，用于子 session 标题。最多 64 个 rune，必须单行且不含 Unicode 控制字符；前后空白会去掉。省略或空白时用 `prompt` 压成单行后的前 48 个 rune 作为标题摘要。 |
+
+JSON Schema 的 `required` 为 `["description", "prompt"]`，`additionalProperties: false`。工具说明与参数说明均为英文（R-006）。非法参数在创建子 session 前返回英文工具错误。`name` 超长、换行/制表符/控制字符会被拒绝。
+
+调用示例（模型发出的 tool call）：
+
+```json
+{"name":"subagent","arguments":"{\"description\":\"Ask a fresh subagent to inspect notes.txt\",\"prompt\":\"Read notes.txt and report its exact contents. Do not edit anything.\",\"name\":\"note-reader\"}"}
+```
+
+## 执行语义
+
+1. 父 Agent 自己的 registry 有四个文件工具 + `subagent` 共五个工具。
+2. `subagent.Execute` 校验参数后回调 Host 闭包；回调直接用当前轮构建好的 Provider、Store 与文件工具 registry，**不经过 Host HTTP，也不获取 `host.turnMu`**，所以不会与父回合的全局锁死锁。
+3. Host 在共享 Store 中 `CreateSession` 一个新会话，标题为 `Subagent: <name>`；`name` 省略时为 `Subagent: <prompt 的简短单行摘要>`。该 session 与普通会话完全同构，出现在 `GET /api/v1/sessions` 与 WebUI 会话列表，可由用户切换、看历史、导出。
+4. 子 Agent 用相同 Provider/Store 和同一个以 Host 工作目录为 root 的文件工具集合，系统提示为「父系统提示 + 子代理角色说明」：明确它是受委托的子代理、拥有全新上下文、仅文件工具、不能向用户提问也不能再委派，完成任务后给简短报告。
+5. 子 Agent 从全新上下文运行普通 `Agent.Send`（同一 `MaxSteps=16`、相同的上下文压缩预算），把 `prompt` 作为全新 session 的第一条 user 消息。子调用同步串行完成。
+6. 成功后工具结果格式为：
+
+   ```text
+   Purpose: <父模型提供的 description>
+   Subagent session: ses_...
+
+   <子代理最终 content>
+   ```
+
+   子最终内容为空时用占位文本 `(the subagent returned no final response)`，仍返回 session id。
+
+7. 子 Agent 若失败（Provider 报错、上下文错误、构造错误等），工具以 `subagent session <child id>: ...` 返回 Go error；`Agent.executeTool` 会把它作为带 `Purpose:` 前缀的模型可见 `error: ...` 工具结果（`is_error:true`），父 Agent 可继续修正或自行完成。已创建的失败子 session 与其已追加日志保留，便于审计；错误里包含 child id 以便定位。
+
+### 独立上下文与日志
+
+- 子 session 只有自己的 `user/message`、`assistant/message`、`tool/call`、`tool/result` 等日志；不会复制父 session 的历史，父也不复制子日志。父的模型只看到 `subagent` 工具结果里的 child session id 与最终报告，不会直接看到子代理每次文件工具调用的原文。
+- 子 session 的 `system/message`（如自动压缩摘要）、完整 reasoning、usage 都在子日志中，按 [session-log.md](session-log.md) 的同一规则投影。
+- 父子共享工作时目录和文件工具的安全边界（相对 root、禁止越界/符号链接外逃）；子修改对父及用户可见。
+
+### 一跳限制
+
+子 Agent 的 registry **只有** `list_dir`、`read_file`、`write_file`、`edit_file`，不含 `subagent`，因此不会递归委派。父调用参数中的 `name`/`prompt` 不会让子获得委派工具；若子在无工具的情况下尝试 `subagent`，会得到普通未知工具错误。
+
+## 用量口径
+
+子 Agent 的主调用、文件工具步数与压缩调用只记在子 session 的日志中；`subagent` 工具返回给父的 `Content` 不包含子 usage。父回合的 `Result.Usage` / `Result.Steps` / `Result.ToolCalls` / `Result.Compactions` **只统计父自己的调用**：一次 `subagent` 调用对父只是一个工具调用（`ToolCalls+1`，子步骤不增加父 `Steps`）。子 session 的 usage 可从自己的 `entries` 读取；WebUI 切换到子会话时按该会话自己的统计栏显示。子代理继承父当次 `buildAgent` 的上下文压缩预算，因此子也可能出现 `system/message` Compaction 边界和 `compactions` 计数。
+
+## 已知限制与边界
+
+- 仅一层委派；子不能再创建子代理。
+- 同步、顺序执行：父的一次 `subagent` 调用等子整个回合结束才返回；多个调用按父 assistant 的 tool_calls 顺序逐个运行，并行委派尚未实现。
+- 子 session 无独立的 HTTP 活跃回合注册（只有父回合可被 `/steer` 插话）；不能向运行中的子代理发 steer。
+- 没有 parent id / tree 结构存储：子 session 与普通 session 同构，只靠 `Subagent: …` 标题与父子日志内容识别；`/sessions` 不做嵌套 UI。
+- 子代理结果只回到父为它生成的 tool/result，不自动展示给用户；用户可在会话列表切换查看完整子日志。
+- 子代理获得与父完全相同的文件工具权限（Host 的 cwd root）；没有额外的隔离或审批层。
+- 没有独立的子代理专用超时；随父请求的 `context` 一起取消，取消后已追加的子日志保留。

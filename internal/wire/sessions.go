@@ -64,12 +64,13 @@ type SendMessageRequest struct {
 // the model-visible context; Entries is the full append-only session log for
 // UI redraw.
 type SendMessageResponse struct {
-	Content   string             `json:"content"`
-	Steps     int                `json:"steps"`
-	ToolCalls int                `json:"tool_calls"`
-	Usage     llm.Usage          `json:"usage"`
-	Messages  []llm.Message      `json:"messages"`
-	Entries   []sessionlog.Entry `json:"entries"`
+	Content     string             `json:"content"`
+	Steps       int                `json:"steps"`
+	ToolCalls   int                `json:"tool_calls"`
+	Compactions int                `json:"compactions,omitempty"`
+	Usage       llm.Usage          `json:"usage"`
+	Messages    []llm.Message      `json:"messages"`
+	Entries     []sessionlog.Entry `json:"entries"`
 }
 
 // SteerRequest injects a user message into an in-flight turn at the next step

@@ -117,11 +117,11 @@ X-Mote-Protocol: 0.2.0
 {"seq":5,"type":"assistant/message","time":"2026-01-02T03:04:08Z","data":{"content":"final assistant text","finish_reason":"stop"}}
 ```
 
-事件类型、只追加约束与审计 SQL 见 [session-log.md](session-log.md)。`assistant/message` 的 `reasoning` 会保存在日志里，但不会进入下一轮模型请求。
+事件类型、只追加约束与审计 SQL 见 [session-log.md](session-log.md)。`assistant/message` 的 `reasoning` 会保存在日志里，但不会进入下一轮模型请求。自动上下文压缩会在 `entries` 中追加一条 `system/message`（`data.compaction:true`，可带 `original_messages`、`original_tokens`、`trigger_tokens`、`strategy`、`usage`）；它不删除旧条目，但 `messages` 与后续 Provider 请求会从最新压缩边界重建，只含摘要及之后的消息。阈值、环境变量与限制见 [context-compaction.md](context-compaction.md)。
 
 `assistant/message.duration_ms` 是该步 provider 调用的耗时（毫秒，最小 1ms，旧日志可缺省）；`usage.cache_hit_tokens` 是 `prompt_tokens` 中命中 prompt cache 的部分（provider 未报告时省略；DeepSeek 取顶层 `prompt_cache_hit_tokens`，OpenAI 取 `prompt_tokens_details.cached_tokens`）。它们供 WebUI 底部统计栏聚合，不进入模型上下文。
 
-每个工具调用必须在 `arguments` JSON 中带必填 `description`（目的说明）；校验通过后，Agent 在工具结果前加 `Purpose: <description>` 行。文件工具的参数说明与边界见 [tools.md](tools.md)。
+每个工具调用必须在 `arguments` JSON 中带必填 `description`（目的说明）；校验通过后，Agent 在工具结果前加 `Purpose: <description>` 行。文件工具的参数说明与边界见 [tools.md](tools.md)，`subagent` 的独立 session、一跳限制与 usage 口径见 [subagent.md](subagent.md)。
 
 
 `POST /api/v1/sessions/{id}/messages` 请求体：`{"text":"..."}`。成功返回 200：
@@ -131,6 +131,7 @@ X-Mote-Protocol: 0.2.0
   "content": "final assistant text",
   "steps": 2,
   "tool_calls": 1,
+  "compactions": 1,
   "usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38, "cache_hit_tokens": 24},
   "messages": ["...model-visible projection after the turn..."],
   "entries": ["...full append-only session log, seq ascending..."]
@@ -138,9 +139,12 @@ X-Mote-Protocol: 0.2.0
 ```
 
 - 文本为空 → 400 `BAD_REQUEST`；session 不存在 → 404 `NOT_FOUND`；未配置模型 → 400 `CONFIG_REQUIRED`。
+- `compactions` 是加法可选字段（`omitempty`，零值省略，仍在 0.2.0 兼容范围内）：本轮成功落盘的自动压缩摘要次数。`steps` 只计主 Provider 的 assistant 步数；`usage` 累计所有主调用及成功摘要调用的 token 用量。`messages` 是末尾的 model-visible 投影；若本轮发生过压缩，它从最新摘要边界开始。
 - 对话是**同步**的：Provider 与工具调用全部完成后才返回；没有 SSE/streaming。
 - Host 以全局轮次互斥串行处理对话请求，避免同一时刻交错写入消息历史。
 - 如果客户端断开，请求 context 被取消，Agent 停止在下一个检查点。
+
+上下文预算覆盖是 Host 进程的环境变量（不是 HTTP 字段）：`MOTE_CONTEXT_LIMIT_TOKENS` 与 `MOTE_COMPACT_AFTER_TOKENS`。无效值会让 `POST .../messages` 返回 400 `CONFIG_REQUIRED`，详见 [context-compaction.md](context-compaction.md)。
 
 新增错误码：`CONFLICT`（409，无活跃回合/插话队列满）、`HOST_LOCKED`（423，Host 已锁定）。
 

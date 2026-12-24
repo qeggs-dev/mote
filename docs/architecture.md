@@ -52,12 +52,12 @@ Starter (mote [flags])
 Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
 
 1. 从 SQLite `settings` 读取 `llm.base_url`、`llm.model`、`llm.api_key`；缺失或为空时返回 `CONFIG_REQUIRED`。
-2. 用 `internal/llm/openai` 创建 Provider（非流式 `/chat/completions`），注册文件工具并构造 `internal/agent.Agent`。
-3. Agent 向 append-only `session_log` 追加 `user/message`，再用 `ListModelMessages` 只加载模型可见的上下文投影（不含思维链），把系统提示 + 历史发给 Provider。
-4. 响应追加为 `assistant/message`（含 `content`、`reasoning`、`tool_calls`、`finish_reason`、`usage` 与该次 Provider 调用耗时 `duration_ms`；`usage.cache_hit_tokens` 记录缓存命中 token）。有工具调用时，为每个 call 追加 `tool/call`，执行（当前为文件工具）后追加 `tool/result`，再把工具结果加入可见历史进入下一轮；未知工具、非法参数或工具错误会写回 `error: ...` 并标为 `is_error`。
-5. 模型给出没有工具调用的回答后，返回最终文本、步数、工具调用次数、usage 与完整消息列表；其中 `messages` 是模型可见投影，`entries` 是完整 append-only 日志。
+2. 按配置用 `internal/llm/{openai,anthropic,gemini}` 创建 Provider（非流式），注册四个文件工具 + `subagent` 共五个工具，并以 `MOTE_CONTEXT_LIMIT_TOKENS` / `MOTE_COMPACT_AFTER_TOKENS`（可选）配置上下文预算后构造 `internal/agent.Agent`。
+3. Agent 向 append-only `session_log` 追加 `user/message`，再用 `ListModelMessages` 只加载模型可见的上下文投影（不含思维链）。每次主 Provider 调用前检查上下文预算；达到阈值时先用同一 Provider 做无工具摘要并追加 Compaction 边界，再用「系统提示 + 最新摘要 + 边界后消息」继续。
+4. 响应追加为 `assistant/message`（含 `content`、`reasoning`、`tool_calls`、`finish_reason`、`usage` 与该次 Provider 调用耗时 `duration_ms`；`usage.cache_hit_tokens` 记录缓存命中 token）。有工具调用时，为每个 call 追加 `tool/call`，执行（文件工具或 `subagent`）后追加 `tool/result`，再把工具结果加入可见历史进入下一轮；未知工具、非法参数或工具错误会写回 `error: ...` 并标为 `is_error`。
+5. 模型给出没有工具调用的回答后，返回最终文本、步数、工具调用次数、压缩次数、usage 与完整消息列表；其中 `messages` 是模型可见投影（从最新压缩边界开始），`entries` 是完整 append-only 日志。
 
-思维链只存在 `assistant/message` 的日志数据里，不进入下一轮 Provider 请求。完整事件类型、审计查询和迁移细节见 [session-log.md](session-log.md)。
+思维链只存在 `assistant/message` 的日志数据里，不进入下一轮 Provider 请求。完整事件类型、审计查询和迁移细节见 [session-log.md](session-log.md)；压缩边界字段、估算和失败语义见 [context-compaction.md](context-compaction.md)。
 
 循环最多 16 步（Host 的 `defaultMaxSteps`）；`internal/agent` 自身默认 8 步。所有 Provider 调用与工具执行都传递 `context`，客户端断开时会取消。
 
@@ -65,7 +65,15 @@ Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
 
 ### 文件工具
 
-Host 以进程 cwd 为 root 构造 `internal/tools/files.Toolkit`，只暴露四个工具：`list_dir`、`read_file`、`write_file`、`edit_file`。它们拒绝 `..` 越界、root 外绝对路径与指向 root 外的符号链接；写入使用同目录临时文件 + rename，并保留既有权限位。详见 [tools.md](tools.md)。
+Host 以进程 cwd 为 root 构造 `internal/tools/files.Toolkit`，提供四个文件工具：`list_dir`、`read_file`、`write_file`、`edit_file`。它们拒绝 `..` 越界、root 外绝对路径与指向 root 外的符号链接；写入使用同目录临时文件 + rename，并保留既有权限位。父 Agent 的 registry 还包含 `subagent`，共五个工具；子代理的 registry 只有这四个文件工具。详见 [tools.md](tools.md)。
+
+### 自动上下文压缩
+
+`internal/agent` 默认以 128000 为上下文预算、96000 为压缩阈值（可在 Host 用 `MOTE_CONTEXT_LIMIT_TOKENS` / `MOTE_COMPACT_AFTER_TOKENS` 覆盖），优先用 Provider 报告的 prompt tokens 加估算增长判断，未报告 usage 时回退到保守估算。达到阈值后发一次无工具摘要请求，把 brief 以 `system/message`（`compaction:true`）追加到 session_log，并让内存/投影只保留最新摘要及之后的消息；旧日志不删改。每回合最多 4 次摘要调用，失败/取消/空响应不改旧日志而返回错误。详见 [context-compaction.md](context-compaction.md)。
+
+### SubAgent
+
+`subagent` 工具（`internal/tools/subagent` + `internal/host/subagent_runtime.go`）按 `description`、`prompt`、可选 `name` 同步委派一个全新 session；子代理复用同一 Provider、Store、工作目录、文件工具、系统提示与上下文压缩预算，但只有文件工具，不能再委派。工具结果带 child session id 与最终报告；父子日志独立，子 usage 不计入父 `Result.Usage`。详见 [subagent.md](subagent.md)。
 
 ### WebUI Client
 
@@ -85,8 +93,10 @@ WebUI 在输入区下方用 `entries` 聚合显示当前会话的轮/步、平�
 |---|---|---|
 | `MOTE_HOST_TOKEN` | Host、Client | 本次实例的临时 Bearer 令牌；只从环境读取，不写盘、不进日志 |
 | `MOTE_HOST_URL` | Client | Host 的 `http://127.0.0.1:<port>`，Host 就绪后由 Starter 填入 |
+| `MOTE_CONTEXT_LIMIT_TOKENS` | Host（由 Starter 白名单透传） | 可选上下文预算覆盖，正整数；无效值使对话请求返回 400 `CONFIG_REQUIRED` |
+| `MOTE_COMPACT_AFTER_TOKENS` | Host（由 Starter 白名单透传） | 可选压缩阈值覆盖，正整数；同时设置时不得超过 `MOTE_CONTEXT_LIMIT_TOKENS` |
 
-除这些变量外，Starter 不把自身的其他 `MOTE_*` 环境泄漏给子进程。
+除这些变量（以及仅 CLI 使用的 `MOTE_CLI_VIM`）外，Starter 不把自身的其他 `MOTE_*` 环境泄漏给子进程；两个预算变量只传给 Host，不传给 Client。
 
 ## 通信边界
 
@@ -118,7 +128,8 @@ internal/sessionlog/  会话日志事件结构、类型校验与 model-visible �
 internal/llm/openai/  OpenAI 兼容 /chat/completions Provider
 internal/tool/        Tool 与 Registry 接口
 internal/tools/files/ 文件读取、写入、编辑工具
-internal/agent/      带工具调用的 Agent 循环与注册表
+internal/tools/subagent/ subagent 委派工具（schema、校验、回调）
+internal/agent/      带工具调用的 Agent 循环、上下文预算/自动压缩与注册表
 internal/mcp/        MCP stdio 客户端（库，尚未接入 Host）
 ```
 

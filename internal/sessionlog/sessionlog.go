@@ -39,9 +39,32 @@ type Entry struct {
 	Data json.RawMessage `json:"data"`
 }
 
+// CompactionStrategySummary is the strategy recorded on compaction summaries
+// produced by the built-in context compactor.
+const CompactionStrategySummary = "summary"
+
 // SystemMessageData is the payload for a system/message entry.
+//
+// A legacy system note (and every system note migrated from schema v2) has
+// Compaction=false and remains an ordinary message. Compaction=true marks a
+// context boundary written by the agent's automatic compactor: ModelMessages
+// drops everything before that entry and rebuilds its projection from the
+// summary onward. The remaining fields are audit metadata for that boundary.
 type SystemMessageData struct {
-	Text string `json:"text"`
+	Text       string `json:"text"`
+	Compaction bool   `json:"compaction,omitempty"`
+	// OriginalMessages is the number of model-visible messages that were
+	// summarized at this boundary.
+	OriginalMessages int `json:"original_messages,omitempty"`
+	// OriginalTokens is the estimated model-visible context size that triggered
+	// the compaction (provider-reported prompt tokens when available).
+	OriginalTokens int `json:"original_tokens,omitempty"`
+	// TriggerTokens is the configured compaction threshold that was crossed.
+	TriggerTokens int `json:"trigger_tokens,omitempty"`
+	// Strategy names the compaction strategy (currently always "summary").
+	Strategy string `json:"strategy,omitempty"`
+	// Usage is the token usage of the summarization provider call, when known.
+	Usage *llm.Usage `json:"usage,omitempty"`
 }
 
 // UserMessageData is the payload for a user/message entry.
@@ -89,6 +112,12 @@ func DecodeData(e Entry, dst any) error {
 // ModelMessages projects a session log to the messages the model is allowed
 // to see. Reasoning blocks, tool/call audit lines, and unknown future events
 // are never part of the projection. The returned slice is a fresh copy.
+//
+// A system/message carrying Compaction=true is a context boundary: everything
+// projected before it is discarded and the summary becomes the first visible
+// message of the new context. If several boundaries exist, the latest one
+// wins. Ordinary system/messages (including legacy and v2-migrated notes)
+// never reset the projection.
 func ModelMessages(entries []Entry) ([]llm.Message, error) {
 	out := make([]llm.Message, 0, len(entries))
 	for _, e := range entries {
@@ -97,6 +126,9 @@ func ModelMessages(entries []Entry) ([]llm.Message, error) {
 			var d SystemMessageData
 			if err := DecodeData(e, &d); err != nil {
 				return nil, err
+			}
+			if d.Compaction {
+				out = make([]llm.Message, 0, len(entries))
 			}
 			out = append(out, llm.Message{Role: llm.RoleSystem, Content: d.Text})
 		case TypeUser:

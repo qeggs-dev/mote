@@ -53,6 +53,48 @@ func TestClientEnvironmentCarriesCLIVimChoice(t *testing.T) {
 	}
 }
 
+func TestHostEnvironmentForwardsOnlyExplicitBudgetOverrides(t *testing.T) {
+	base := []string{
+		"KEEP=1",
+		"MOTE_HOST_TOKEN=stale",
+		"MOTE_HOST_URL=http://stale",
+		"MOTE_CLI_VIM=0",
+		"MOTE_CONTEXT_LIMIT_TOKENS=4096",
+		"MOTE_COMPACT_AFTER_TOKENS=3000",
+		"mote_other=must-not-leak",
+	}
+	host := hostEnvironment(base, "fresh-token")
+	joined := strings.Join(host, "\n")
+	for _, want := range []string{"KEEP=1", "MOTE_HOST_TOKEN=fresh-token", "MOTE_CONTEXT_LIMIT_TOKENS=4096", "MOTE_COMPACT_AFTER_TOKENS=3000"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("host environment missing %q: %v", want, host)
+		}
+	}
+	for _, stale := range []string{"stale", "MOTE_HOST_URL", "MOTE_CLI_VIM", "mote_other"} {
+		if strings.Contains(joined, stale) {
+			t.Errorf("host environment leaked %q: %v", stale, host)
+		}
+	}
+	// Clients must not receive host-only budget overrides either.
+	client := strings.Join(clientEnvironment(base, "http://127.0.0.1:43210", "fresh-token", false), "\n")
+	if strings.Contains(client, "MOTE_CONTEXT_LIMIT_TOKENS") || strings.Contains(client, "MOTE_COMPACT_AFTER_TOKENS") {
+		t.Errorf("client environment received host budget overrides: %s", client)
+	}
+	// Absent overrides are not invented.
+	plain := strings.Join(hostEnvironment([]string{"KEEP=1"}, "tok"), "\n")
+	if strings.Contains(plain, "MOTE_CONTEXT_LIMIT_TOKENS") || strings.Contains(plain, "MOTE_COMPACT_AFTER_TOKENS") {
+		t.Errorf("host environment invented budget override: %s", plain)
+	}
+	if base[4] != "MOTE_CONTEXT_LIMIT_TOKENS=4096" {
+		t.Fatal("hostEnvironment mutated its input")
+	}
+	// The last definition wins, matching os.Environ semantics.
+	dup := hostEnvironment([]string{"MOTE_COMPACT_AFTER_TOKENS=10", "MOTE_COMPACT_AFTER_TOKENS=20"}, "tok")
+	if !strings.Contains(strings.Join(dup, "\n"), "MOTE_COMPACT_AFTER_TOKENS=20") || strings.Contains(strings.Join(dup, "\n"), "MOTE_COMPACT_AFTER_TOKENS=10") {
+		t.Errorf("duplicate budget env did not resolve to the last value: %v", dup)
+	}
+}
+
 func TestSwitchWriterCapturesThenPasses(t *testing.T) {
 	w := newSwitchWriter(3)
 	if n, err := w.Write([]byte("abcd")); n != 4 || err != nil {

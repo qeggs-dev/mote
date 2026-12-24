@@ -31,7 +31,7 @@ END;
 
 | type | data |
 |---|---|
-| `system/message` | `{"text":"..."}`（仅 v2 迁移兼容；新 Agent 不写） |
+| `system/message` | `{"text":"..."}`（普通系统消息 / v2 迁移）；自动压缩时带 `compaction:true` 及原 token/策略等元数据（见下） |
 | `user/message` | `{"text":"用户输入"}` |
 | `assistant/message` | `{"content":"...","reasoning":"...","tool_calls":[{"id","name","arguments"}],"finish_reason":"...","usage":{...},"duration_ms":1200}`；各项按需出现 |
 | `tool/call` | `{"call_id":"call_1","name":"edit_file","arguments":"{...}"}` |
@@ -49,11 +49,26 @@ END;
 `Store.ListModelMessages` **在 SQL 里只选择** `system/message`、`user/message`、`assistant/message`、`tool/result` 四种行（不读也没有加载 reasoning 或 tool/call 行），再经 `sessionlog.ModelMessages` 投影为 Provider 的聊天消息：
 
 - `user/message` → `llm.Message{role:"user",content:text}`
+- `system/message` → `llm.Message{role:"system",content:text}`；若 `compaction:true`，先丢弃此前已投影的全部消息，再从该摘要重建可见上下文（最新边界胜出）。旧的无 `compaction` 系统文案与 v2 迁移不触发重置。
 - `assistant/message` → `llm.Message{role:"assistant",content, tool_calls}`；**不复制 `reasoning`**，也不带 usage/finish_reason
 - `tool/result` → `llm.Message{role:"tool", content, tool_call_id:call_id, name}`
 - `tool/call`、未知的未来事件 → 不进入模型上下文
 
 因此 Provider 请求中的历史不包含思维链；`POST .../messages` 返回的 `messages` 也是这个 model-visible 投影，而 `entries` 才是完整日志。
+
+## 自动压缩边界（Compaction）
+
+Agent 达到上下文阈值时，会用同一 Provider 发一次无工具摘要请求，并把摘要结果追加为 `system/message`。它**不是**可变摘要或覆盖旧行：完整旧日志继续保留，只在 `ModelMessages` 投影中建立新的起点。
+
+```json
+{"text":"continuation brief …","compaction":true,"original_messages":3,"original_tokens":12100,"trigger_tokens":96000,"strategy":"summary","usage":{"prompt_tokens":800,"completion_tokens":100,"total_tokens":900}}
+```
+
+- `compaction:true` 是唯一的重置标志；普通 `system/message` 没有该字段。
+- `original_messages` 是被替换的模型可见消息条数；`original_tokens` 是触发时的估算/校正 prompt token 数；`trigger_tokens` 是生效阈值；`strategy` 当前为 `summary`；`usage` 是该次摘要调用的 token 用量。
+- `sessionlog.ModelMessages` 遇到边界时丢弃该条之前的全部投影，保留摘要及之后的全部可见消息；多个边界取最新一个。
+- Agent 下一轮请求由顶层系统提示 + 摘要 + 边界之后的新消息组成，reasoning 仍不重放。
+- 摘要调用失败、取消或空响应不会追加边界；详见 [context-compaction.md](context-compaction.md)（触发阈值、默认值、环境变量、失败语义、用量与已知限制）。
 
 ## HTTP 响应
 
@@ -103,4 +118,4 @@ SELECT json_extract(data, '$.call_id') AS call_id,
 ## 导出
 
 `GET /api/v1/sessions/{id}/export` 返回 `{"format":"mote-session-log","version":1,"exported_at":"…Z","session":{…},"entries":[…]}`，`entries` 就是该会话完整 append-only 日志。WebUI 顶栏「导出会话日志」会下载 `mote-session-<id>.json`。导出不包含 Host bearer、API Key 或密码；其余审计边界同 [database.md](database.md)。
-- 日志不会自动裁剪/压缩；目前没有分页 API，完整 entries 会随 session 增长，直接查询数据库或后续扩展分页是预期的演进方向。
+- 日志行不会自动裁剪/压缩：自动压缩只改变模型可见投影的起点；完整 entries 仍会随 session 增长。目前没有分页 API，直接查询数据库（或用 `GET .../export`）及后续扩展分页是预期的演进方向。
