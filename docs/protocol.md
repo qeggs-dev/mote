@@ -24,7 +24,7 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 | 方法与路径 | 鉴权 | 说明 |
 |---|---|---|
 | `GET /version` | 无 | 可读版本与协议三元组；也是就绪探针 |
-| `GET /api/v1/status` | 是 | Host 状态：PID、启动时间、版本、协议、schema 版本、`locked`（锁定时仍可用） |
+| `GET /api/v1/status` | 是 | Host 状态：PID、启动时间、版本、协议、schema 版本、`locked`、**`workspace`**（规范绝对路径；锁定时仍可用） |
 | `POST /api/v1/shutdown` | 是 | 请求 Host 优雅关停，返回 202 与 `{"status":"shutting_down"}` |
 | `GET /api/v1/config` | 是 | 脱敏配置：`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、当前模型生效的 `context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning`、`password_set` |
 | `PUT /api/v1/config` | 是 | 写入模型/协议/思考强度/初始提示词及该模型的上下文/推理回传设置；`api_key` 为空时保留原 key |
@@ -33,6 +33,8 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 | `GET /api/v1/sessions/{id}/messages` | 是 | 会话元数据 + 模型可见消息 `messages` + 完整日志 `entries`（`seq` 升序） |
 | `POST /api/v1/sessions/{id}/messages` | 是 | 运行一轮 Agent（同步，非流式），返回最终回答与历史 |
 | `POST /api/v1/sessions/{id}/steer` | 是 | 向进行中的回合插话（202 `{"accepted":true}`；没有活跃回合一 → 409 `CONFLICT`） |
+| `GET /api/v1/sessions/{id}/approval` | 是 | 当前进行中回合的待审批请求：`{"pending":null}` 或 `{"pending":{id,tool,description,action,target,reason,workspace}}`；会话不存在 404 |
+| `POST /api/v1/sessions/{id}/approval` | 是 | 决定：body `{"id":"apr-…","approve":true\|false}`；200 `{"ok":true,"id":"…","approve":…}`；无 pending/过期 id/gate 关闭 → 409 `CONFLICT`；缺 id 或缺 boolean approve → 400 |
 | `GET /api/v1/sessions/{id}/export` | 是 | 导出完整 Session Log JSON（`wire.SessionExport`） |
 | `PUT /api/v1/security/password` | 是 | 设置/修改/移除 Host 密码（需当前密码若已设置；响应只有 `password_set`） |
 | `POST /api/v1/lock` | 是 | 锁定 Host 并加密数据库（需要已设置密码）；返回 `{"locked":true}` |
@@ -61,7 +63,8 @@ X-Mote-Protocol: 0.2.0
   "version": "0.2.0-dev",
   "protocol": { "major": 0, "minor": 2, "patch": 0 },
   "schema_version": 3,
-  "locked": false
+  "locked": false,
+  "workspace": "C:\\work\\repo"
 }
 ```
 
@@ -86,6 +89,23 @@ X-Mote-Protocol: 0.2.0
 - 上下文解析优先级：该模型显式字段 > 环境变量回退（仅未显式设置的 limit/threshold）> built-in 默认。`PUT` 在写任何设置前校验字段及合并后的 `compact_after_tokens <= context_limit_tokens`，非法返回 400 `BAD_REQUEST` 且不产生部分写入。`GET` 返回当前模型生效的合并值。详见 [context-compaction.md](context-compaction.md)；`send_reasoning` 的 Provider 支持与限制见 [llm.md](llm.md)。
 - 配置存入 SQLite 的 `settings`；设置密码并锁定/正常退出后数据库整体加密，未设置密码则保持明文。未配置时对话返回 400 `CONFIG_REQUIRED`。
 - 锁定状态：除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock`、`POST /api/v1/shutdown` 之外的受保护端点返回 423 `HOST_LOCKED`。
+
+### 审批（Workspace 外部访问）
+
+Workspace 内的工具操作直接执行；Workspace 外的访问先由工具调用 `approval.Ask`（每回合一个 `approval.Gate`，绑在回合 context）。Host 把 pending 暴露给同一 session 的 `GET /api/v1/sessions/{id}/approval`；`POST /api/v1/sessions/{id}/approval` 提交决定。
+
+请求对象（`wire.ApprovalRequest`）：
+
+```json
+{"id":"apr-3-9f1c2a4b5d6e","tool":"read_file","description":"Read the external release notes","action":"read","target":"D:\\outside\\notes.txt","reason":"path resolves outside the workspace","workspace":"D:\\work\\repo"}
+```
+
+- `GET` 无活跃回合或无 pending → `200 {"pending":null}`（不是 404；仅会话不存在才是 404）。`reason` 可省略；`workspace` 始终是 Host 的规范 Workspace 路径（只读字段）。
+- `POST` 的 `approve` 必须显式给布尔值（Go 端用 `*bool`）；缺少 id 或 approve 返回 400 `BAD_REQUEST`。id 不匹配当前 pending → 409 且 pending **不被清除**；无 pending（从未有、已决定、回合结束/取消已清理）→ 409。成功只接受一次：第二次 POST 同一 id 也是 409。并发决定只有一个成功。
+- 决定会解除 `POST /api/v1/sessions/{id}/messages` 的阻塞：批准 → 工具继续执行并把结果写入日志；拒绝 → 工具返回 `approval denied by user: ... <description> ... <target>` 的 `is_error=true` 结果，模型可以继续或改方案。客户端取消 SendMessage HTTP 请求 → 回合 ctx 取消 → 清 pending 并取消 Ask（返回 ctx 错误，不是正常结果）；回合结束时 gate 关闭。
+- 子代理共享父回合 gate：子代理触发的 pending 只出现在**父会话**的 approval 端点。
+- 错误码：沿用 `CONFLICT`（409，区分 no pending / stale id）。`GET/POST` 都走既有 Bearer + `X-Mote-Protocol` + 锁定 423 保护。
+- 详细设计与客户端见 [workspace-approval.md](workspace-approval.md)。
 
 ### 插话、导出与锁定
 
@@ -148,7 +168,7 @@ X-Mote-Protocol: 0.2.0
 
 上下文预算的环境变量回退（不是 HTTP 字段）：`MOTE_CONTEXT_LIMIT_TOKENS` 与 `MOTE_COMPACT_AFTER_TOKENS`，只对没有显式配置该字段的模型生效；per-model 值优先。无效环境变量会让配置读取/修改与 `POST .../messages` 返回 400 `CONFIG_REQUIRED`，详见 [context-compaction.md](context-compaction.md)。
 
-新增错误码：`CONFLICT`（409，无活跃回合/插话队列满）、`HOST_LOCKED`（423，Host 已锁定）。
+错误码：`CONFLICT`（409，无活跃回合/插话队列满/无 pending approval 或 id 过期）、`HOST_LOCKED`（423，Host 已锁定）。
 
 ## 错误响应
 
@@ -178,4 +198,4 @@ Host 启动并开始提供 HTTP 服务后，在 stdout 输出恰好一行 JSON�
 
 ## WebUI 的浏览器 API
 
-WebUI Client 另有一组自有同源接口 `/api/ui/*`（cookie 鉴权，写请求要求 `X-Mote-Web: 1` 与同源检查），只用于浏览器与 WebUI Client 间交互，不代替本章的 Host bearer 协议。详见 [webui.md](webui.md)。
+WebUI Client 另有一组自有同源接口 `/api/ui/*`（cookie 鉴权，写请求要求 `X-Mote-Web: 1` 与同源检查），只用于浏览器与 WebUI Client 间交互，不代替本章的 Host bearer 协议。审批代理为 `GET /api/ui/sessions/{id}/approval` 与 `POST /api/ui/sessions/{id}/approval`（POST 需 `X-Mote-Web: 1` + 同源；透传 Host 的 pending/决定，409→409；`GET /api/ui/status` 也包含 `workspace`）。详见 [webui.md](webui.md) 与 [workspace-approval.md](workspace-approval.md)。

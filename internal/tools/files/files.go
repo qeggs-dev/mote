@@ -14,12 +14,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 
+	"github.com/qeggs-dev/mote/internal/approval"
 	"github.com/qeggs-dev/mote/internal/llm"
 	"github.com/qeggs-dev/mote/internal/tool"
+	"github.com/qeggs-dev/mote/internal/workspace"
 )
 
 // MaxReadSize is the largest file read_file will return.
@@ -101,103 +102,44 @@ func (t *Toolkit) resolveRoot() (string, error) {
 	return resolved, nil
 }
 
-// within reports whether p is root itself or lies beneath root.
-func within(root, p string) bool {
-	rel, err := filepath.Rel(root, p)
-	if err != nil {
-		return false
+// resolveAccess resolves a model-supplied path relative to the workspace root
+// (absolute paths are accepted too) and enforces the workspace boundary. A
+// target that resolves outside the root requires approval; without an
+// approver the operation fails closed. Symlinks on the longest existing
+// prefix are followed before containment is evaluated.
+func (t *Toolkit) resolveAccess(ctx context.Context, input, toolName, action, description string) (string, error) {
+	if err := checkContext(ctx); err != nil {
+		return "", err
 	}
-	if rel == "." {
-		return true
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
-}
-
-// resolvePath validates a model-supplied relative path and resolves it inside
-// the workspace root. Existing components are checked one by one with Lstat,
-// so a symlink pointing outside the root is rejected even when its target does
-// not exist. When allowMissing is true, a path whose remaining components do
-// not exist yet is returned as a lexical child of the deepest verified parent.
-func (t *Toolkit) resolvePath(input string, allowMissing bool) (string, error) {
 	root, err := t.resolveRoot()
 	if err != nil {
 		return "", err
 	}
-	if input == "" {
-		return "", errors.New("path is required")
+	target, err := workspace.Resolve(root, input)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve path %q: %w", input, err)
 	}
-	if strings.IndexByte(input, 0) >= 0 {
-		return "", errors.New("path contains a NUL byte")
+	if workspace.Within(root, target) {
+		return target, nil
 	}
-	if filepath.IsAbs(input) || filepath.VolumeName(input) != "" ||
-		strings.HasPrefix(input, "/") || strings.HasPrefix(input, "\\") {
-		return "", fmt.Errorf("path %q must be relative to the workspace root", input)
+	req := approval.Request{
+		Tool: toolName, Description: description, Action: action,
+		Target: target, Reason: "path resolves outside the workspace", Workspace: root,
 	}
-	if runtime.GOOS == "windows" && strings.ContainsAny(input, ":") {
-		return "", fmt.Errorf("path %q must be relative to the workspace root", input)
+	if err := approval.Ask(ctx, req); err != nil {
+		return "", err
 	}
-	rel := filepath.Clean(filepath.FromSlash(input))
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path %q escapes the workspace root", input)
+	// Re-resolve after approval so a symlink swapped while the user was
+	// deciding cannot redirect an approved operation to another target.
+	again, err := workspace.Resolve(root, input)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve path %q: %w", input, err)
 	}
-	if rel == "." {
-		return root, nil
+	if !workspace.Same(again, target) {
+		return "", fmt.Errorf("path %q changed while awaiting approval", input)
 	}
-
-	parts := strings.Split(rel, string(filepath.Separator))
-	cur := root
-	for i, part := range parts {
-		if part == "" || part == "." {
-			continue
-		}
-		next := filepath.Join(cur, part)
-		info, err := os.Lstat(next)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				if !allowMissing {
-					return "", fmt.Errorf("path %q does not exist", filepath.ToSlash(rel))
-				}
-				for _, rest := range parts[i:] {
-					cur = filepath.Join(cur, rest)
-				}
-				if !within(root, cur) {
-					return "", fmt.Errorf("path %q escapes the workspace root", input)
-				}
-				return cur, nil
-			}
-			return "", fmt.Errorf("cannot access path %q: %w", filepath.ToSlash(rel), err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := filepath.EvalSymlinks(next)
-			if err != nil {
-				return "", fmt.Errorf("cannot resolve symlink %q: %w", filepath.ToSlash(rel), err)
-			}
-			if !within(root, target) {
-				return "", fmt.Errorf("path %q follows a symlink outside the workspace root", input)
-			}
-			if i < len(parts)-1 {
-				tfi, err := os.Stat(target)
-				if err != nil {
-					return "", fmt.Errorf("cannot access path %q: %w", filepath.ToSlash(rel), err)
-				}
-				if !tfi.IsDir() {
-					return "", fmt.Errorf("path %q is not a directory", filepath.ToSlash(rel))
-				}
-			}
-			cur = target
-			continue
-		}
-		if i < len(parts)-1 && !info.IsDir() {
-			return "", fmt.Errorf("path %q is not a directory", filepath.ToSlash(rel))
-		}
-		cur = next
-	}
-	if !within(root, cur) {
-		return "", fmt.Errorf("path %q escapes the workspace root", input)
-	}
-	return cur, nil
+	return target, nil
 }
-
 func decodeArgs(args json.RawMessage, dst any) error {
 	trimmed := strings.TrimSpace(string(args))
 	if trimmed == "" {
@@ -244,7 +186,7 @@ func (t *listDirTool) Execute(ctx context.Context, args json.RawMessage) (string
 	if path == "" {
 		path = "."
 	}
-	target, err := t.tk.resolvePath(path, false)
+	target, err := t.tk.resolveAccess(ctx, path, toolListDir, "list", tool.Purpose(args))
 	if err != nil {
 		return "", err
 	}
@@ -305,7 +247,7 @@ func (t *readFileTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if a.Path == "" {
 		return "", errors.New("path is required")
 	}
-	target, err := t.tk.resolvePath(a.Path, false)
+	target, err := t.tk.resolveAccess(ctx, a.Path, toolReadFile, "read", tool.Purpose(args))
 	if err != nil {
 		return "", err
 	}
@@ -369,11 +311,11 @@ func (t *writeFileTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	if err != nil {
 		return "", err
 	}
-	target, err := t.tk.resolvePath(a.Path, true)
+	target, err := t.tk.resolveAccess(ctx, a.Path, toolWriteFile, "write", tool.Purpose(args))
 	if err != nil {
 		return "", err
 	}
-	if target == root {
+	if workspace.Same(target, root) {
 		return "", fmt.Errorf("path %q refers to the workspace root; a file path is required", a.Path)
 	}
 	perm := fs.FileMode(0o644)
@@ -432,7 +374,7 @@ func (t *editFileTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if *a.OldText == "" {
 		return "", errors.New("old_text must not be empty")
 	}
-	target, err := t.tk.resolvePath(a.Path, false)
+	target, err := t.tk.resolveAccess(ctx, a.Path, toolEditFile, "edit", tool.Purpose(args))
 	if err != nil {
 		return "", err
 	}

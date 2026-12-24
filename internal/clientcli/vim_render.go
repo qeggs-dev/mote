@@ -91,6 +91,10 @@ type frameLayout struct {
 	bottomRuleRow int
 	statusRow     int
 	logRows       int
+
+	approvalDetail []string
+	approvalPrompt []string
+	approvalNote   []string
 }
 
 func (u *vimUI) layout() frameLayout {
@@ -106,12 +110,20 @@ func (u *vimUI) layout() frameLayout {
 	if cw < 1 {
 		cw = 1
 	}
-	buf := u.activeBuffer()
-	rows := promptRows(buf, cw)
-	cur := rowIndexForPos(rows, buf.pos)
+	approvalMode := u.approval != nil
+	var rows []promptRow
+	var cur int
+	if approvalMode {
+		rows = promptRows(&u.approvalBuf, cw)
+		cur = rowIndexForPos(rows, u.approvalBuf.pos)
+	} else {
+		buf := u.activeBuffer()
+		rows = promptRows(buf, cw)
+		cur = rowIndexForPos(rows, buf.pos)
+	}
 
 	sug := 0
-	if !u.showHelp && !u.colon {
+	if !approvalMode && !u.showHelp && !u.colon {
 		matches := len(slashMatches(u.buf.String()))
 		maxSug := h/2 - 1
 		if maxSug > len(slashCommands) {
@@ -146,13 +158,48 @@ func (u *vimUI) layout() frameLayout {
 	if maxInput < 1 {
 		maxInput = 1
 	}
-	if maxInput > avail-1 {
+	var detail, prompt, note []string
+	before := 0
+	if approvalMode {
+		// The approval card replaces the prompt and takes most of the screen,
+		// while leaving at least one transcript row and the fixed chrome.
+		maxInput = h - 4
+		if maxInput < 4 {
+			maxInput = 4
+		}
+		if maxInput > avail-1 {
+			maxInput = avail - 1
+		}
+		if maxInput < 1 {
+			maxInput = 1
+		}
+		detail = u.approvalDetailLines(cw)
+		prompt = wrapDisplay(approvalInputPrompt, cw)
+		if u.approvalNote != "" {
+			note = wrapDisplay(u.approvalNote, cw)
+		}
+		// Keep at least the typed answer row visible on tiny terminals.
+		for len(prompt)+len(note)+len(rows) > maxInput && len(prompt) > 0 {
+			prompt = prompt[:len(prompt)-1]
+		}
+		for len(prompt)+len(note)+len(rows) > maxInput && len(note) > 0 {
+			note = note[:len(note)-1]
+		}
+		budget := maxInput - len(prompt) - len(note) - len(rows)
+		if budget < 0 {
+			budget = 0
+		}
+		if len(detail) > budget {
+			detail = detail[:budget]
+		}
+		before = len(detail) + len(prompt) + len(note)
+	} else if maxInput > avail-1 {
 		maxInput = avail - 1
 	}
 	if maxInput < 1 {
 		maxInput = 1
 	}
-	iv := len(rows)
+	iv := len(rows) + before
 	if iv > maxInput {
 		iv = maxInput
 	}
@@ -164,7 +211,7 @@ func (u *vimUI) layout() frameLayout {
 		logRows = 0
 	}
 	first := 0
-	if iv < len(rows) {
+	if !approvalMode && iv < len(rows) {
 		if cur >= iv {
 			first = cur - iv + 1
 		}
@@ -184,6 +231,7 @@ func (u *vimUI) layout() frameLayout {
 		inputFirst: first, inputVisible: iv, sugVisible: sug,
 		topRuleRow: topRule, inputStartRow: inputStart, bottomRuleRow: bottomRule,
 		statusRow: status, logRows: logRows,
+		approvalDetail: detail, approvalPrompt: prompt, approvalNote: note,
 	}
 }
 
@@ -231,6 +279,21 @@ var helpRawLines = []string{
 	` :help :quit :tools :expand <N|all> :collapse <N|all> :toggle <N|all>`,
 	` 工具条目默认显示 [编号] 工具名 · description；用 :expand 展开参数/结果`,
 	` 以 / 开头 = 斜杠命令（Tab 补全），其他文本发给 Agent · 更多见 docs/cli.md`,
+	` 审批待处理时输入框变为审批输入：输入 y/yes 或 n/no（不分大小写）· Enter 提交 · Esc/Ctrl+C 取消本轮`,
+}
+
+const approvalInputPrompt = "审批模式 · 输入 y/yes 批准 或 n/no 拒绝（不分大小写）· Enter 提交 · Esc/Ctrl+C 取消本轮"
+
+func (u *vimUI) approvalDetailLines(width int) []string {
+	p := u.approval
+	if p == nil {
+		return nil
+	}
+	var out []string
+	for _, line := range approvalPromptLines(p) {
+		out = append(out, wrapDisplay(line, width)...)
+	}
+	return out
 }
 
 func (u *vimUI) helpDisplayLines(width int) []string {
@@ -332,52 +395,92 @@ func (u *vimUI) renderFrame() string {
 	// top rule
 	lines = append(lines, ansi(ansiDim, strings.Repeat("─", inner)))
 
-	empty := len(buf.text) == 0
-	placeholder := ""
-	switch {
-	case u.busy:
-		placeholder = "等待回复中…（Esc 或 Ctrl+C 中断）"
-	case u.colon:
-		placeholder = "输入 : 命令 · help sessions new use history export tools… · Enter 执行 · Esc 取消"
-	case u.mode == modeNormal:
-		placeholder = "NORMAL：按 i 或 a 回到 INSERT · : 命令 · ? 查看快捷键"
-	default:
-		placeholder = "输入消息，或 / 使用命令 · Enter 发送 · Esc NORMAL · ? for shortcuts"
-	}
-	for i := 0; i < lay.inputVisible; i++ {
-		ri := lay.inputFirst + i
-		if ri >= len(lay.rows) {
-			lines = append(lines, "")
-			continue
-		}
-		row := lay.rows[ri]
-		prefix := "  "
-		prefixStyled := prefix
-		switch {
-		case row.start == 0 && u.colon:
-			prefix = ": "
-			prefixStyled = ansi(ansiBold+ansiYellow, ":") + " "
-		case row.start == 0:
-			prefix = "❯ "
-			prefixStyled = ansi(ansiBold+ansiCyan, "❯") + " "
-		case i == 0 && lay.inputFirst > 0:
-			prefix = "↥ "
-			prefixStyled = ansi(ansiDim, "↥") + " "
-		}
-		if empty {
-			if i == 0 {
-				phWidth := inner - 2
-				if phWidth < 0 {
-					phWidth = 0
-				}
-				lines = append(lines, prefixStyled+ansi(ansiDim, truncateDisplay(placeholder, phWidth)))
-			} else {
-				lines = append(lines, "")
+	if u.approval != nil {
+		startLen := len(lines)
+		appendIn := func(s string) bool {
+			if len(lines)-startLen >= lay.inputVisible {
+				return false
 			}
-			continue
+			lines = append(lines, s)
+			return true
 		}
-		raw := sanitizeDisplayLine(string(buf.text[row.start:row.end]))
-		lines = append(lines, prefixStyled+raw)
+		for _, dl := range lay.approvalDetail {
+			if !appendIn(ansi(ansiBold, dl)) {
+				break
+			}
+		}
+		for _, pl := range lay.approvalPrompt {
+			if !appendIn(ansi(ansiYellow, pl)) {
+				break
+			}
+		}
+		for _, nl := range lay.approvalNote {
+			if !appendIn(ansi(ansiYellow, nl)) {
+				break
+			}
+		}
+		for ri := 0; len(lines)-startLen < lay.inputVisible && ri < len(lay.rows); ri++ {
+			row := lay.rows[ri]
+			prefixStyled := "     "
+			if ri == 0 {
+				prefixStyled = ansi(ansiBold+ansiYellow, "审批>") + " "
+			}
+			raw := sanitizeDisplayLine(string(u.approvalBuf.text[row.start:row.end]))
+			if !appendIn(prefixStyled + raw) {
+				break
+			}
+		}
+		for len(lines)-startLen < lay.inputVisible {
+			lines = append(lines, "")
+		}
+	} else {
+		empty := len(buf.text) == 0
+		placeholder := ""
+		switch {
+		case u.busy:
+			placeholder = "等待回复中…（Esc 或 Ctrl+C 中断）"
+		case u.colon:
+			placeholder = "输入 : 命令 · help sessions new use history export tools… · Enter 执行 · Esc 取消"
+		case u.mode == modeNormal:
+			placeholder = "NORMAL：按 i 或 a 回到 INSERT · : 命令 · ? 查看快捷键"
+		default:
+			placeholder = "输入消息，或 / 使用命令 · Enter 发送 · Esc NORMAL · ? for shortcuts"
+		}
+		for i := 0; i < lay.inputVisible; i++ {
+			ri := lay.inputFirst + i
+			if ri >= len(lay.rows) {
+				lines = append(lines, "")
+				continue
+			}
+			row := lay.rows[ri]
+			prefix := "  "
+			prefixStyled := prefix
+			switch {
+			case row.start == 0 && u.colon:
+				prefix = ": "
+				prefixStyled = ansi(ansiBold+ansiYellow, ":") + " "
+			case row.start == 0:
+				prefix = "❯ "
+				prefixStyled = ansi(ansiBold+ansiCyan, "❯") + " "
+			case i == 0 && lay.inputFirst > 0:
+				prefix = "↥ "
+				prefixStyled = ansi(ansiDim, "↥") + " "
+			}
+			if empty {
+				if i == 0 {
+					phWidth := inner - 2
+					if phWidth < 0 {
+						phWidth = 0
+					}
+					lines = append(lines, prefixStyled+ansi(ansiDim, truncateDisplay(placeholder, phWidth)))
+				} else {
+					lines = append(lines, "")
+				}
+				continue
+			}
+			raw := sanitizeDisplayLine(string(buf.text[row.start:row.end]))
+			lines = append(lines, prefixStyled+raw)
+		}
 	}
 
 	// bottom rule
@@ -400,6 +503,10 @@ func (u *vimUI) renderFrame() string {
 	}
 	rowOnScreen := lay.inputStartRow + curRowView
 	colOnScreen := 2 + cursorX(buf, lay.rows, lay.cursorRow)
+	if u.approval != nil {
+		rowOnScreen += len(lay.approvalDetail) + len(lay.approvalPrompt) + len(lay.approvalNote)
+		colOnScreen = displayWidth("审批> ") + cursorX(&u.approvalBuf, lay.rows, lay.cursorRow)
+	}
 
 	var b strings.Builder
 	b.WriteString("\x1b[?25l\x1b[H")
@@ -411,7 +518,7 @@ func (u *vimUI) renderFrame() string {
 			b.WriteString("\r\n")
 		}
 	}
-	if u.busy || u.showHelp {
+	if (u.busy && u.approval == nil) || u.showHelp {
 		b.WriteString("\x1b[?25l")
 	} else {
 		fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", rowOnScreen+1, colOnScreen+1)
@@ -422,6 +529,9 @@ func (u *vimUI) renderFrame() string {
 func (u *vimUI) statusLine(w int) string {
 	if w < 1 {
 		return ""
+	}
+	if u.approval != nil {
+		return u.approvalStatusLine(w)
 	}
 	badge := "● " + u.mode.badge()
 	badgeColor := "[1;36m"
@@ -523,4 +633,36 @@ func (u *vimUI) statusLine(w int) string {
 		gap = 0
 	}
 	return leftStyled + "  " + ansi(hintColor, hint) + strings.Repeat(" ", gap) + ansi(ansiDim, right)
+}
+
+// approvalStatusLine clearly labels the approval input mode in the status row.
+func (u *vimUI) approvalStatusLine(w int) string {
+	badge := "● 审批模式 · APPROVAL"
+	badgeColor := ansiBold + ansiYellow
+	right := "y/yes 批准 · n/no 拒绝"
+	if u.approvalBusy {
+		right = "提交审批中…"
+	}
+	if displayWidth(badge)+2+displayWidth(right) > w {
+		return ansi(badgeColor, truncateDisplay(badge, w))
+	}
+	avail := w - displayWidth(badge) - 2 - displayWidth(right)
+	hint := ""
+	if avail > 0 {
+		candidates := []string{"等待用户决定 · Enter 提交 · Esc/Ctrl+C 取消本轮", "Enter 提交 · Esc 取消", "Enter 提交"}
+		for _, c := range candidates {
+			if displayWidth(c) <= avail {
+				hint = c
+				break
+			}
+		}
+		if hint == "" {
+			hint = truncateDisplay(candidates[0], avail)
+		}
+	}
+	gap := w - displayWidth(badge) - 2 - displayWidth(hint) - displayWidth(right)
+	if gap < 0 {
+		gap = 0
+	}
+	return ansi(badgeColor, badge) + "  " + ansi(ansiDim, hint) + strings.Repeat(" ", gap) + ansi(ansiDim, right)
 }

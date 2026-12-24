@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/qeggs-dev/mote/internal/wire"
 )
 
 // editMode is the prompt editing mode. INSERT is the default conversational
@@ -31,11 +33,13 @@ const (
 	effectChat
 	effectExit
 	effectHistory
+	effectApproval
 )
 
 type cliEffect struct {
-	kind cliEffectKind
-	text string
+	kind    cliEffectKind
+	text    string
+	approve bool
 }
 
 const (
@@ -101,6 +105,14 @@ type vimUI struct {
 	lastCtrlC time.Time
 	lastCtrlD time.Time
 	now       func() time.Time
+
+	// approval replaces the normal prompt while the active turn waits for a
+	// y/yes/n/no decision. approvalBuf holds that decision input.
+	approval         *wire.ApprovalRequest
+	approvalBuf      editBuffer
+	approvalNote     string
+	approvalBusy     bool
+	approvalResolved map[string]bool
 }
 
 func newVimUI(width, height int, log *logView) *vimUI {
@@ -114,15 +126,16 @@ func newVimUI(width, height int, log *logView) *vimUI {
 		log = &logView{}
 	}
 	return &vimUI{
-		width:        width,
-		height:       height,
-		mode:         modeInsert,
-		goalX:        -1,
-		log:          log,
-		histIdx:      -1,
-		colonHistIdx: -1,
-		nextToolID:   1,
-		now:          time.Now,
+		width:            width,
+		height:           height,
+		mode:             modeInsert,
+		goalX:            -1,
+		log:              log,
+		histIdx:          -1,
+		colonHistIdx:     -1,
+		nextToolID:       1,
+		now:              time.Now,
+		approvalResolved: map[string]bool{},
 	}
 }
 
@@ -139,6 +152,9 @@ func (u *vimUI) handleKey(ev keyEvent) cliEffect {
 	if u.showHelp {
 		u.showHelp = false
 		return cliEffect{}
+	}
+	if u.busy && u.approval != nil {
+		return u.handleApprovalKey(ev)
 	}
 	if u.busy {
 		u.handleBusyKey(ev)
@@ -215,6 +231,7 @@ func (u *vimUI) interrupt() {
 	u.activeSeq = 0
 	u.spin = 0
 	u.pendingText = ""
+	u.clearApprovalState()
 	u.log.append("✻ 已中断回复 · 可继续输入，或 /history 查看已保存内容", logMeta)
 	u.scroll = 0
 	u.flash = "已中断回复"
@@ -621,6 +638,7 @@ func (u *vimUI) finishChat(res chatResult) bool {
 	u.cancelActive = nil
 	u.activeSeq = 0
 	u.spin = 0
+	u.clearApprovalState()
 	if res.output != "" {
 		u.log.appendOutput(res.output)
 	}
@@ -652,4 +670,110 @@ func (u *vimUI) elapsed() time.Duration {
 		d = 0
 	}
 	return d
+}
+
+// clearApprovalState drops the pending approval card/input without sending a
+// decision. Callers use it after a resolve or when the turn ends.
+func (u *vimUI) clearApprovalState() {
+	u.approval = nil
+	u.approvalBuf = editBuffer{}
+	u.approvalBusy = false
+	u.approvalNote = ""
+	u.goalX = -1
+}
+
+// applyApproval shows a newly polled pending approval. Already-resolved ids
+// (late poll responses) and the currently shown request are ignored.
+func (u *vimUI) applyApproval(p *wire.ApprovalRequest) {
+	if p == nil || u.approvalResolved[p.ID] {
+		return
+	}
+	if u.approval != nil && u.approval.ID == p.ID {
+		return
+	}
+	u.approval = p
+	u.approvalBuf = editBuffer{}
+	u.approvalBusy = false
+	u.approvalNote = ""
+	u.goalX = -1
+	u.log.append("⚠ 待审批: "+oneLine(p.Description), logMeta)
+}
+
+// markApprovalResolved records that id was decided (or was already stale) so a
+// late poll response for it cannot re-open the card.
+func (u *vimUI) markApprovalResolved(id string) {
+	if u.approvalResolved == nil {
+		u.approvalResolved = map[string]bool{}
+	}
+	u.approvalResolved[id] = true
+}
+
+// handleApprovalKey owns the keyboard while the approval card replaces the
+// normal prompt: no chat typing, slash commands or NORMAL-mode motions.
+func (u *vimUI) handleApprovalKey(ev keyEvent) cliEffect {
+	if u.approval == nil {
+		return cliEffect{}
+	}
+	if u.approvalBusy {
+		// A decision POST is in flight: ignore edits/Enter so the decision is
+		// posted once. Esc/Ctrl+C still cancel the whole turn.
+		if ev.kind == keyEsc || (ev.kind == keyCtrl && ev.r == 'c') {
+			u.interrupt()
+		}
+		return cliEffect{}
+	}
+	switch ev.kind {
+	case keyRune:
+		if len(u.approvalBuf.text) < 16 {
+			u.approvalBuf.insertRune(ev.r)
+			u.goalX = -1
+		}
+	case keyBackspace:
+		u.approvalBuf.backspace()
+	case keyDelete:
+		u.approvalBuf.deleteForward()
+	case keyLeft:
+		u.approvalBuf.moveLeft()
+	case keyRight:
+		u.approvalBuf.moveRight()
+	case keyHome:
+		u.approvalBuf.home()
+	case keyEnd:
+		u.approvalBuf.end()
+	case keyPaste:
+		text := strings.TrimSpace(strings.ReplaceAll(ev.text, "\n", " "))
+		if text != "" && len(u.approvalBuf.text) < 16 {
+			u.approvalBuf.insertText(text)
+			u.goalX = -1
+		}
+	case keyEnter:
+		return u.submitApproval()
+	case keyEsc:
+		u.interrupt()
+	case keyCtrl:
+		switch ev.r {
+		case 'c':
+			u.interrupt()
+		case 'u':
+			u.approvalBuf = editBuffer{}
+			u.goalX = -1
+		}
+	}
+	return cliEffect{}
+}
+
+// submitApproval validates y/yes/n/no (case-insensitive) and turns a valid
+// answer into an effect that the event loop posts exactly once.
+func (u *vimUI) submitApproval() cliEffect {
+	if u.approval == nil || u.approvalBusy {
+		return cliEffect{}
+	}
+	approve, ok := parseApprovalAnswer(u.approvalBuf.String())
+	if !ok {
+		u.approvalNote = "无效输入：请输入 y/yes 或 n/no（不区分大小写）"
+		return cliEffect{}
+	}
+	u.approvalBusy = true
+	u.approvalNote = "提交审批中…"
+	return cliEffect{kind: effectApproval, text: u.approval.ID, approve: approve}
 }

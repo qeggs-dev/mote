@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -78,6 +79,11 @@ type Options struct {
 	// passed to the CLI child as MOTE_CLI_MODE.
 	CLIMode string
 
+	// Workspace is the Host working directory (--workspace). Empty uses the
+	// current directory. Starter resolves it to an absolute path and passes it
+	// to the Host child; clients read it from /api/v1/status.
+	Workspace string
+
 	// DisableCLIVim is the legacy switch kept for existing callers: when
 	// CLIMode is empty, true selects ansi mode and also passes MOTE_CLI_VIM=0.
 	DisableCLIVim bool
@@ -114,6 +120,19 @@ func (o *Options) withDefaults() error {
 		return err
 	}
 	o.CLIMode = mode
+	ws := strings.TrimSpace(o.Workspace)
+	if ws == "" {
+		wd, werr := os.Getwd()
+		if werr != nil {
+			return failure.Wrap(failure.Usage, werr, "resolve workspace working directory")
+		}
+		ws = wd
+	}
+	abs, aerr := filepath.Abs(ws)
+	if aerr != nil {
+		return failure.New(failure.Usage, "invalid workspace %q: %v", ws, aerr)
+	}
+	o.Workspace = abs
 	return nil
 }
 
@@ -306,8 +325,19 @@ func clientFailure(kind Client, err error) error {
 	return failure.Wrap(failure.ClientFailed, err, "%s client failed", kind)
 }
 
+// hostCommandArgs builds the Host child argv. The Host receives the resolved
+// absolute workspace directory so every client sees the same boundary in
+// /api/v1/status.
+func hostCommandArgs(opts Options, dbPath string) []string {
+	args := []string{"--role", "host", "--db", dbPath}
+	if strings.TrimSpace(opts.Workspace) != "" {
+		args = append(args, "--workspace", opts.Workspace)
+	}
+	return args
+}
+
 func startHost(ctx context.Context, opts Options, dbPath, token string) (*hostProcess, error) {
-	cmd := exec.Command(opts.Executable, "--role", "host", "--db", dbPath)
+	cmd := exec.Command(opts.Executable, hostCommandArgs(opts, dbPath)...)
 	cmd.Env = hostEnvironment(opts.Env, token)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

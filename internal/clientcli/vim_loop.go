@@ -22,6 +22,21 @@ type chatResult struct {
 	turn     *wire.SendMessageResponse
 }
 
+// approvalPollResult is one GetApproval poll for the active chat sequence.
+type approvalPollResult struct {
+	seq     int
+	pending *wire.ApprovalRequest
+	err     error
+}
+
+// approvalDecisionResult is one DecideApproval POST for the active chat.
+type approvalDecisionResult struct {
+	seq     int
+	id      string
+	approve bool
+	err     error
+}
+
 // runVimSession runs the full-screen conversational prompt when both
 // streams are real terminal handles. A setup failure is reported through
 // handled=false so Run can fall back to the classic line loop before any
@@ -53,8 +68,11 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 
 	keys := newKeySource(inFile, defaultEscTimeout)
 	results := make(chan chatResult, 4)
+	pollResults := make(chan approvalPollResult, 2)
+	decisionResults := make(chan approvalDecisionResult, 2)
 	ticker := time.NewTicker(spinnerInterval)
 	defer ticker.Stop()
+	pollInFlightSeq := 0
 
 	dirty := true
 	for {
@@ -89,6 +107,8 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 				u.runHistory(r)
 			case effectChat:
 				u.startChat(ctx, r, eff.text, results)
+			case effectApproval:
+				u.startApprovalDecision(ctx, r, eff, decisionResults)
 			}
 			dirty = true
 		case res := <-results:
@@ -98,10 +118,28 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 				}
 				dirty = true
 			}
+		case res := <-pollResults:
+			if res.seq == pollInFlightSeq {
+				pollInFlightSeq = 0
+			}
+			if u.applyApprovalPoll(res) {
+				dirty = true
+			}
+		case res := <-decisionResults:
+			if u.applyApprovalDecision(res) {
+				dirty = true
+			}
 		case <-ticker.C:
 			if u.busy {
 				u.spin++
 				dirty = true
+				// Poll for a pending approval without overlapping requests. The
+				// active sequence and current session id guard against late
+				// replies from an older turn.
+				if u.approval == nil && u.activeSeq != 0 && pollInFlightSeq != u.activeSeq && r.current != "" {
+					pollInFlightSeq = u.activeSeq
+					startApprovalPoll(ctx, r, u.activeSeq, r.current, pollResults)
+				}
 			}
 			if w, h, sizeErr := terminalSize(outFile); sizeErr == nil && w > 0 && h > 0 &&
 				(w != u.width || h != u.height) {
@@ -138,6 +176,22 @@ func (u *vimUI) runCommand(r *repl, line string) (quit bool) {
 // startChat launches one Agent turn in the background while the loop keeps
 // rendering the spinner and listening for Esc / Ctrl+C to cancel it.
 func (u *vimUI) startChat(base context.Context, r *repl, text string, results chan<- chatResult) {
+	// Create the session before launching the turn so the approval poller knows
+	// which session URL to query while SendMessage is blocked.
+	if id, err := r.makeSessionIfNeeded(text); err != nil {
+		u.log.append("error: "+err.Error(), logError)
+		if u.buf.String() == "" && u.pendingText != "" {
+			u.buf = editBufferFromString(u.pendingText)
+			u.goalX = -1
+		}
+		u.pendingText = ""
+		return
+	} else if id != "" {
+		u.log.append("(new session "+id+")", logMeta)
+	}
+	u.approvalResolved = map[string]bool{}
+	u.clearApprovalState()
+
 	u.nextSeq++
 	seq := u.nextSeq
 	ctx, cancel := context.WithCancel(base)
@@ -169,4 +223,85 @@ func (u *vimUI) startChat(base context.Context, r *repl, text string, results ch
 			turn:     turn,
 		}
 	}()
+}
+
+// startApprovalPoll fetches the active turn's pending approval in the
+// background. It never blocks the UI event loop.
+func startApprovalPoll(ctx context.Context, r *repl, seq int, sessionID string, out chan<- approvalPollResult) {
+	go func() {
+		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		resp, err := r.api.GetApproval(pctx, sessionID)
+		out <- approvalPollResult{seq: seq, pending: resp.Pending, err: err}
+	}()
+}
+
+// startApprovalDecision posts the y/yes/n/no decision in the background. The
+// event loop stays responsive and can still cancel the turn.
+func (u *vimUI) startApprovalDecision(ctx context.Context, r *repl, eff cliEffect, out chan<- approvalDecisionResult) {
+	seq := u.activeSeq
+	sessionID := r.current
+	approve := eff.approve
+	id := eff.text
+	go func() {
+		dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		_, err := r.api.DecideApproval(dctx, sessionID, id, approve)
+		out <- approvalDecisionResult{seq: seq, id: id, approve: approve, err: err}
+	}()
+}
+
+// applyApprovalPoll applies one poll result if it still belongs to the active
+// chat. Network errors are ignored: the next ticker tick retries.
+func (u *vimUI) applyApprovalPoll(res approvalPollResult) bool {
+	if !u.busy || res.seq != u.activeSeq || res.err != nil {
+		return false
+	}
+	if res.pending == nil {
+		if u.approval != nil && !u.approvalBusy {
+			u.clearApprovalState()
+			return true
+		}
+		return false
+	}
+	if u.approval != nil || u.approvalResolved[res.pending.ID] {
+		return false
+	}
+	u.applyApproval(res.pending)
+	return true
+}
+
+// applyApprovalDecision applies the outcome of a DecideApproval POST. A 409
+// CONFLICT means the request is stale or already handled: drop the card and let
+// polling surface any newer pending request. Other errors keep the card so the
+// user can retry; the original SendMessage stays pending in either case.
+func (u *vimUI) applyApprovalDecision(res approvalDecisionResult) bool {
+	if !u.busy || res.seq != u.activeSeq {
+		return false
+	}
+	if res.err == nil {
+		u.markApprovalResolved(res.id)
+		if u.approval != nil && u.approval.ID == res.id {
+			u.clearApprovalState()
+		}
+		if res.approve {
+			u.log.append("✓ 已批准，等待 Agent 继续", logMeta)
+		} else {
+			u.log.append("✕ 已拒绝，等待 Agent 继续", logMeta)
+		}
+		return true
+	}
+	if failure.CodeOf(res.err) == failure.Conflict {
+		u.markApprovalResolved(res.id)
+		if u.approval != nil && u.approval.ID == res.id {
+			u.clearApprovalState()
+		}
+		u.log.append("审批已失效或已被处理", logMeta)
+		return true
+	}
+	if u.approval != nil && u.approval.ID == res.id {
+		u.approvalBusy = false
+		u.approvalNote = "提交失败: " + res.err.Error() + " · 可重新输入 y/n 重试"
+	}
+	return true
 }

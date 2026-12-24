@@ -326,6 +326,7 @@ function makeService(opts) {
     'GET /api/ui/sessions/sess-1/messages': function () { return svc.locked ? lockedErr() : { status: 200, body: { session: copy(svc.sessions[0] || {}), messages: [], entries: copy(svc.entries) } }; },
     'POST /api/ui/sessions/sess-1/messages': function () { return svc.locked ? lockedErr() : { status: 200, body: { content: 'Done', steps: 1, tool_calls: 0, usage: {}, messages: [], entries: copy(svc.entries) } }; },
     'POST /api/ui/sessions/sess-1/steer': function () { return svc.locked ? lockedErr() : { status: 202, body: { accepted: true } }; },
+    'GET /api/ui/sessions/sess-1/approval': function () { return svc.locked ? lockedErr() : { status: 200, body: { pending: null } }; },
     'GET /api/ui/sessions/sess-1/export': function () { return svc.locked ? lockedErr() : { status: 200, body: { format: 'mote-session-log', version: 1, exported_at: '2026-01-06T07:08:09Z', session: copy(svc.sessions[0] || {}), entries: copy(svc.entries) } }; },
     'PUT /api/ui/security/password': function (call) {
       if (svc.locked) { return lockedErr(); }
@@ -468,7 +469,9 @@ function createEnv(svc, options) {
     console: { log: sandboxLog, warn: sandboxLog, error: sandboxLog },
     Intl: Intl,
     Date: Date,
-    Promise: Promise
+    Promise: Promise,
+    setTimeout: setTimeout,
+    clearTimeout: clearTimeout
   };
   sandbox.window = sandbox;
   vm.createContext(sandbox);
@@ -480,7 +483,8 @@ function createEnv(svc, options) {
     'closeConfig', 'saveConfig', 'handleSend', 'handleSteer', 'exportCurrentSession',
     'safeExportFileName', 'updateExportButton', 'handlePasswordSave', 'handlePasswordRemove',
     'lockHostNow', 'showLockScreen', 'handleUnlock', 'refreshStatus', 'loadConfig',
-    'loadSessions', 'selectSession', 'computeSessionStats', 'renderStats'
+    'loadSessions', 'selectSession', 'computeSessionStats', 'renderStats',
+    'applyPendingApproval', 'pollApproval', 'decideApproval', 'renderApproval', 'syncComposerForApproval', 'stopApprovalPolling'
   ];
   let source = appSource;
   const closing = source.lastIndexOf('})();');
@@ -1087,6 +1091,248 @@ async function testContextSettingsAndReasoning() {
   console.log('testContextSettingsAndReasoning ok');
 }
 
+async function testApprovalCardApproveReject() {
+  let pendingNow = {
+    id: 'apr-101', tool: 'read_file', description: 'Read the external release notes',
+    action: 'read', target: 'D:\\outside\\notes.txt', reason: 'path resolves outside the workspace',
+    workspace: 'D:\\work\\repo'
+  };
+  const mainDeferred = deferred();
+  let decisionDeferred = deferred();
+  let postCount = 0;
+  const svc = makeService({
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages': function () { return mainDeferred.promise; },
+      'GET /api/ui/sessions/sess-1/approval': function () { return { status: 200, body: { pending: pendingNow ? copy(pendingNow) : null } }; },
+      'POST /api/ui/sessions/sess-1/approval': function (call) { postCount++; return decisionDeferred.promise; }
+    }
+  });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  const t = env.mote.t;
+  assert.equal(env.mote.state.currentId, 'sess-1');
+  els.input.value = 'do the thing';
+  fire(els.composer, 'submit');
+  await waitRounds(4);
+  assert.equal(env.mote.state.sending, true);
+  assert.equal(env.mote.state.approval, null);
+  assert.equal(els.approvalCard.hidden, true);
+  assert.equal(els.composer.hidden, false);
+
+  await env.mote.pollApproval(env.mote.state.approvalPollSeq);
+  await waitRounds(4);
+  assert.equal(env.mote.state.approval && env.mote.state.approval.id, 'apr-101');
+  assert.equal(els.approvalCard.hidden, false);
+  assert.equal(els.composer.hidden, true);
+  assert.equal(els.input.disabled, true);
+  assert.equal(els.sendBtn.disabled, true);
+  assert.equal(els.approvalDescription.textContent, pendingNow.description);
+  assert.equal(els.approvalTool.textContent, 'read_file');
+  assert.equal(els.approvalAction.textContent, 'read');
+  assert.equal(els.approvalTarget.textContent, pendingNow.target);
+  assert.equal(els.approvalReason.textContent, pendingNow.reason);
+  assert.equal(els.approvalWorkspace.textContent, pendingNow.workspace);
+  assert.equal(els.approvalReasonRow.hidden, false);
+  assert.equal(els.approvalApprove.textContent, t('approval.approve'));
+  assert.equal(els.approvalReject.textContent, t('approval.reject'));
+  assert.equal(els.approvalApprove.disabled, false);
+  assert.equal(els.approvalReject.disabled, false);
+  assert.equal(els.approvalMessage.hidden, true);
+  assert.equal(env.mote.state.approval.description, 'Read the external release notes');
+
+  // Normal chat input is blocked while the approval card replaces the composer.
+  els.input.value = 'blocked while waiting';
+  fire(els.composer, 'submit');
+  await waitRounds(3);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/messages'), 1);
+  assert.equal(env.mote.state.approval.id, 'apr-101');
+
+  const approveCall = els.approvalApprove.click();
+  await waitRounds(2);
+  assert.equal(postCount, 1);
+  const decisionCall = lastCall(env, 'POST', '/api/ui/sessions/sess-1/approval');
+  assert.equal(decisionCall.body.id, 'apr-101');
+  assert.equal(decisionCall.body.approve, true);
+  assert.equal(decisionCall.headers['X-Mote-Web'], '1');
+  assert.equal(env.mote.state.approvalSubmitting, true);
+  assert.equal(els.approvalApprove.disabled, true);
+  assert.equal(els.approvalReject.disabled, true);
+  assert.equal(els.approvalApprove.textContent, t('approval.submitting'));
+  // A second click while submitting must not post again.
+  els.approvalApprove.click();
+  await waitRounds(2);
+  assert.equal(postCount, 1);
+
+  pendingNow = null;
+  decisionDeferred.resolve({ status: 200, body: { ok: true, id: 'apr-101', approve: true } });
+  await waitRounds(8);
+  assert.equal(env.mote.state.approval, null);
+  assert.equal(env.mote.state.approvalSubmitting, false);
+  assert.equal(els.approvalCard.hidden, true);
+  assert.equal(els.composer.hidden, false);
+  assert.equal(els.input.disabled, false);
+  assert.equal(els.sendBtn.disabled, false);
+  assert.equal(env.mote.state.sending, true);
+  assert.equal(els.sendingIndicator.hidden, false);
+
+  // A second approval in the same turn shows a fresh card; reject posts false.
+  pendingNow = {
+    id: 'apr-102', tool: 'shell', description: 'Run the cleanup command',
+    action: 'shell', target: 'del C:\\temp\\old.log', reason: 'references a path outside the workspace',
+    workspace: 'D:\\work\\repo'
+  };
+  decisionDeferred = deferred();
+  await env.mote.pollApproval(env.mote.state.approvalPollSeq);
+  await waitRounds(4);
+  assert.equal(env.mote.state.approval.id, 'apr-102');
+  assert.equal(els.approvalDescription.textContent, 'Run the cleanup command');
+  assert.equal(els.approvalTool.textContent, 'shell');
+  els.approvalReject.click();
+  await waitRounds(2);
+  assert.equal(postCount, 2);
+  const rejectCall = lastCall(env, 'POST', '/api/ui/sessions/sess-1/approval');
+  assert.equal(rejectCall.body.id, 'apr-102');
+  assert.equal(rejectCall.body.approve, false);
+  pendingNow = null;
+  decisionDeferred.resolve({ status: 200, body: { ok: true, id: 'apr-102', approve: false } });
+  await waitRounds(8);
+  assert.equal(env.mote.state.approval, null);
+  assert.equal(els.approvalCard.hidden, true);
+  assert.equal(els.composer.hidden, false);
+  assert.equal(env.mote.state.sending, true);
+
+  // A pending approval that disappears (canceled externally) clears the card.
+  pendingNow = { id: 'apr-103', tool: 'write_file', description: 'Write outside', action: 'write', target: '/tmp/x', reason: 'outside', workspace: '/w' };
+  await env.mote.pollApproval(env.mote.state.approvalPollSeq);
+  await waitRounds(4);
+  assert.equal(env.mote.state.approval.id, 'apr-103');
+  pendingNow = null;
+  await env.mote.pollApproval(env.mote.state.approvalPollSeq);
+  await waitRounds(4);
+  assert.equal(env.mote.state.approval, null);
+  assert.equal(els.approvalCard.hidden, true);
+  assert.equal(els.composer.hidden, false);
+  assert.equal(env.mote.state.sending, true);
+
+  // Nothing is pending any more; finishing the original send restores input.
+  const finalEntries = [{ seq: 9, type: 'assistant/message', time: '2026-01-02T03:04:06Z', data: { content: 'finished' } }];
+  mainDeferred.resolve({ status: 200, body: { content: 'finished', steps: 1, tool_calls: 0, usage: {}, messages: [], entries: finalEntries } });
+  await waitRounds(14);
+  assert.equal(env.mote.state.sending, false);
+  assert.equal(els.approvalCard.hidden, true);
+  assert.equal(els.composer.hidden, false);
+  assert.equal(els.input.disabled, false);
+  assert.equal(els.sendBtn.disabled, false);
+  assert.equal(els.sendingIndicator.hidden, true);
+  console.log('testApprovalCardApproveReject ok');
+}
+
+async function testApprovalStaleConflictAndRetryableError() {
+  // 409 on decision: clear the stale card, keep the send pending, show localized alert.
+  let pendingNow = { id: 'apr-201', tool: 'shell', description: 'Run outside command', action: 'shell', target: 'ls /root', reason: 'outside', workspace: '/w' };
+  const mainDeferred = deferred();
+  let decisionDeferred = deferred();
+  let postCount = 0;
+  const svc = makeService({
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages': function () { return mainDeferred.promise; },
+      'GET /api/ui/sessions/sess-1/approval': function () { return { status: 200, body: { pending: pendingNow ? copy(pendingNow) : null } }; },
+      'POST /api/ui/sessions/sess-1/approval': function () { postCount++; return decisionDeferred.promise; }
+    }
+  });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  const t = env.mote.t;
+  els.input.value = 'run it';
+  fire(els.composer, 'submit');
+  await waitRounds(4);
+  await env.mote.pollApproval(env.mote.state.approvalPollSeq);
+  await waitRounds(4);
+  assert.equal(env.mote.state.approval.id, 'apr-201');
+  els.approvalApprove.click();
+  await waitRounds(2);
+  pendingNow = null;
+  decisionDeferred.resolve({ status: 409, body: { error: { code: 'CONFLICT', message: 'approval id is stale or does not match the pending request' } } });
+  await waitRounds(8);
+  assert.equal(env.mote.state.approval, null);
+  assert.equal(env.mote.state.approvalSubmitting, false);
+  assert.equal(els.approvalCard.hidden, true);
+  assert.equal(els.composer.hidden, false);
+  assert.equal(els.input.disabled, false);
+  assert.equal(els.sendBtn.disabled, false);
+  assert.equal(env.mote.state.sending, true);
+  assert.equal(els.chatError.hidden, false);
+  assert.equal(els.chatError.textContent, t('approval.stale'));
+
+  // Network / server error on decision: keep the card and allow retry.
+  pendingNow = { id: 'apr-202', tool: 'read_file', description: 'Retryable external read', action: 'read', target: '/etc/hosts', reason: 'outside', workspace: '/w' };
+  decisionDeferred = deferred();
+  await env.mote.pollApproval(env.mote.state.approvalPollSeq);
+  await waitRounds(4);
+  assert.equal(env.mote.state.approval.id, 'apr-202');
+  els.approvalApprove.click();
+  await waitRounds(2);
+  decisionDeferred.resolve({ status: 500, body: { error: { code: 'INTERNAL', message: 'boom' } } });
+  await waitRounds(8);
+  assert.equal(env.mote.state.approval.id, 'apr-202');
+  assert.equal(els.approvalCard.hidden, false);
+  assert.equal(els.approvalApprove.disabled, false);
+  assert.equal(els.approvalReject.disabled, false);
+  assert.equal(els.approvalMessage.hidden, false);
+  assert.notEqual(els.approvalMessage.textContent.indexOf('boom'), -1);
+  assert.equal(env.mote.state.approvalSubmitting, false);
+
+  decisionDeferred = deferred();
+  els.approvalApprove.click();
+  await waitRounds(2);
+  assert.equal(postCount, 3);
+  pendingNow = null;
+  decisionDeferred.resolve({ status: 200, body: { ok: true, id: 'apr-202', approve: true } });
+  await waitRounds(8);
+  assert.equal(env.mote.state.approval, null);
+  assert.equal(els.approvalCard.hidden, true);
+  mainDeferred.resolve({ status: 200, body: { content: 'ok', steps: 1, tool_calls: 0, usage: {}, messages: [], entries: [] } });
+  await waitRounds(14);
+  assert.equal(env.mote.state.sending, false);
+
+  // Transient poll failure must not freeze polling: a later poll still shows the card.
+  const svc2 = makeService({
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages': function () { return deferredSend.promise; },
+      'GET /api/ui/sessions/sess-1/approval': function () { return getFail ? { status: 502, body: { error: { code: 'INTERNAL', message: 'gateway down' } } } : { status: 200, body: { pending: copy(retryPending) } }; },
+      'POST /api/ui/sessions/sess-1/approval': function () { return { status: 200, body: { ok: true, id: 'apr-301', approve: false } }; }
+    }
+  });
+  const deferredSend = deferred();
+  let getFail = true;
+  const retryPending = { id: 'apr-301', tool: 'shell', description: 'Recovered pending card', action: 'shell', target: 'ls /tmp', reason: 'outside', workspace: '/w' };
+  const env2 = createEnv(svc2);
+  await waitRounds();
+  env2.els.input.value = 'go';
+  fire(env2.els.composer, 'submit');
+  await waitRounds(4);
+  await env2.mote.pollApproval(env2.mote.state.approvalPollSeq);
+  await waitRounds(4);
+  assert.equal(env2.mote.state.sending, true);
+  assert.equal(env2.mote.state.approval, null);
+  assert.equal(env2.els.approvalCard.hidden, true);
+  getFail = false;
+  await env2.mote.pollApproval(env2.mote.state.approvalPollSeq);
+  await waitRounds(4);
+  assert.equal(env2.mote.state.approval.id, 'apr-301');
+  assert.equal(env2.els.approvalCard.hidden, false);
+  assert.equal(env2.els.composer.hidden, true);
+  env2.els.approvalReject.click();
+  await waitRounds(4);
+  assert.equal(env2.mote.state.approval, null);
+  deferredSend.resolve({ status: 200, body: { content: 'ok', steps: 1, tool_calls: 0, usage: {}, messages: [], entries: [] } });
+  await waitRounds(14);
+  assert.equal(env2.mote.state.sending, false);
+  console.log('testApprovalStaleConflictAndRetryableError ok');
+}
+
 (async function () {
   try {
     await testStartupSettingsAndTheme();
@@ -1095,7 +1341,9 @@ async function testContextSettingsAndReasoning() {
     await testSteeringOptimisticBubble();
     await testExportDownload();
     await testContextSettingsAndReasoning();
-    console.log(JSON.stringify({ ok: true, scenarios: 6 }));
+    await testApprovalCardApproveReject();
+    await testApprovalStaleConflictAndRetryableError();
+    console.log(JSON.stringify({ ok: true, scenarios: 8 }));
     process.exit(0);
   } catch (err) {
     console.error(err && err.stack ? err.stack : err);

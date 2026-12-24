@@ -28,6 +28,8 @@ import (
 //	GET  /api/ui/sessions/{id}/messages       -> wire.MessageListResponse
 //	POST /api/ui/sessions/{id}/messages       -> wire.SendMessageResponse
 //	POST /api/ui/sessions/{id}/steer          -> wire.SteerResponse (202)
+//	GET  /api/ui/sessions/{id}/approval       -> wire.ApprovalResponse
+//	POST /api/ui/sessions/{id}/approval       -> wire.ApprovalDecisionResponse
 //	GET  /api/ui/sessions/{id}/export         -> wire.SessionExport
 //	PUT  /api/ui/security/password           -> wire.PasswordResponse
 //	POST /api/ui/lock                         -> wire.LockResponse
@@ -52,6 +54,7 @@ type statusAPIResponse struct {
 	SchemaVersion int    `json:"schema_version"`
 	WebVersion    string `json:"web_version"`
 	Locked        bool   `json:"locked"`
+	Workspace     string `json:"workspace"`
 }
 
 type sessionsAPIResponse struct {
@@ -168,6 +171,19 @@ func (h *webHandler) serveAPI(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				h.handleSteerMessage(w, r, id)
+				return
+			case "approval":
+				switch r.Method {
+				case http.MethodGet:
+					h.handleGetApproval(w, r, id)
+				case http.MethodPost:
+					if !h.requireSameOriginWrite(w, r) {
+						return
+					}
+					h.handleDecideApproval(w, r, id)
+				default:
+					methodNotAllowedAPI(w, "GET, POST")
+				}
 				return
 			case "export":
 				if r.Method != http.MethodGet {
@@ -312,6 +328,7 @@ func (h *webHandler) handleStatus(w http.ResponseWriter, r *http.Request) {
 		SchemaVersion: st.SchemaVersion,
 		WebVersion:    version.App,
 		Locked:        st.Locked,
+		Workspace:     st.Workspace,
 	})
 }
 

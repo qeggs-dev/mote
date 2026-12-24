@@ -58,6 +58,7 @@ type fakeHost struct {
 	activeTurns     map[string]bool
 	nextID          int
 	errors          map[string]*failure.Error
+	approvals       map[string]*wire.ApprovalRequest
 }
 
 type fakeModelContext struct {
@@ -89,6 +90,7 @@ func newFakeHost(t *testing.T) *fakeHost {
 		protocol:    "openai",
 		contexts:    map[string]fakeModelContext{},
 		activeTurns: map[string]bool{},
+		approvals:   map[string]*wire.ApprovalRequest{},
 		nextID:      1,
 		errors:      map[string]*failure.Error{},
 	}
@@ -119,6 +121,18 @@ func (f *fakeHost) seedSession(id, title string, entries ...sessionlog.Entry) {
 }
 
 // failRoute makes the next matching Host route answer with an error envelope.
+// setApproval sets or clears the fake Host pending approval for a session.
+func (f *fakeHost) setApproval(sessionID string, p *wire.ApprovalRequest) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p == nil {
+		delete(f.approvals, sessionID)
+		return
+	}
+	cp := *p
+	f.approvals[sessionID] = &cp
+}
+
 func (f *fakeHost) failRoute(method, path string, err *failure.Error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -232,6 +246,7 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeTestJSON(w, http.StatusOK, wire.StatusResponse{
 			Status: "ok", PID: fakeHostPID, StartedAt: "2026-01-02T03:04:05Z",
 			Version: fakeHostVer, Protocol: version.Current, SchemaVersion: schema, Locked: locked,
+			Workspace: "/workspace/fake",
 		})
 	case r.Method == http.MethodGet && path == "/api/v1/config":
 		f.mu.Lock()
@@ -434,6 +449,53 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeTestJSON(w, http.StatusAccepted, wire.SteerResponse{Accepted: true})
+			return
+		}
+		if id, ok := testSessionActionPath(path, "approval"); ok {
+			f.mu.Lock()
+			_, found := f.findSessionLocked(id)
+			pending := f.approvals[id]
+			f.mu.Unlock()
+			if !found {
+				writeTestError(w, http.StatusNotFound, failure.New(failure.NotFound, "session not found: %s", id))
+				return
+			}
+			switch r.Method {
+			case http.MethodGet:
+				var out wire.ApprovalResponse
+				if pending != nil {
+					cp := *pending
+					out.Pending = &cp
+				}
+				writeTestJSON(w, http.StatusOK, out)
+			case http.MethodPost:
+				var in wire.ApprovalDecisionRequest
+				if err := json.Unmarshal(bodyBytes, &in); err != nil {
+					writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid JSON request body"))
+					return
+				}
+				if strings.TrimSpace(in.ID) == "" || in.Approve == nil {
+					writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "id and approve (boolean) are required"))
+					return
+				}
+				f.mu.Lock()
+				pending = f.approvals[id]
+				if pending == nil {
+					f.mu.Unlock()
+					writeTestError(w, http.StatusConflict, failure.New(failure.Conflict, "no pending approval for this session"))
+					return
+				}
+				if pending.ID != in.ID {
+					f.mu.Unlock()
+					writeTestError(w, http.StatusConflict, failure.New(failure.Conflict, "approval id is stale or does not match the pending request"))
+					return
+				}
+				delete(f.approvals, id)
+				f.mu.Unlock()
+				writeTestJSON(w, http.StatusOK, wire.ApprovalDecisionResponse{OK: true, ID: in.ID, Approve: *in.Approve})
+			default:
+				writeTestError(w, http.StatusMethodNotAllowed, failure.New(failure.MethodNotAllowed, "method not allowed"))
+			}
 			return
 		}
 		if id, ok := testSessionActionPath(path, "export"); ok {

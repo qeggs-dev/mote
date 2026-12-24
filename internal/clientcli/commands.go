@@ -24,8 +24,11 @@ const helpText = `Commands:
   /quit, /exit                  exit this Client (other Clients keep running)
 
 Any other non-empty text is sent to the Agent; the selected session is created
-automatically on the first message. File tools can read, write and edit files
-inside the Host working directory.
+automatically on the first message. File tools and the shell tool can read,
+write, edit and run commands inside the Host workspace (shown at startup as
+"workspace: ..."). Accessing anything outside the workspace pauses the turn for
+approval: the input area becomes an approval input. Type y/yes to approve or
+n/no to reject (case-insensitive) and press Enter; Esc/Ctrl+C cancels the turn.
 
 Interactive prompt (TTY, --cli-vim=true):
   Type and press Enter to send. A line starting with / runs a command instead;
@@ -67,6 +70,9 @@ func (r *repl) command(line string) (quit bool, err error) {
 			return false, err
 		}
 		fmt.Fprintf(r.out, "status: %s\nhost version: %s\nprotocol: %s\nschema version: %d\nhost pid: %d\nstarted at: %s\n", st.Status, st.Version, st.Protocol, st.SchemaVersion, st.PID, st.StartedAt)
+		if st.Workspace != "" {
+			fmt.Fprintf(r.out, "workspace: %s\n", st.Workspace)
+		}
 		return false, nil
 	case "/version":
 		v, err := r.api.Version(r.ctx)
@@ -250,16 +256,28 @@ func (r *repl) history() error {
 	return nil
 }
 
+// makeSessionIfNeeded creates the current session when none is selected yet
+// and returns the new session id (empty when one already exists). It does not
+// print; callers write the "(new session ...)" note to the right stream.
+func (r *repl) makeSessionIfNeeded(text string) (string, error) {
+	if r.current != "" {
+		return "", nil
+	}
+	sess, err := r.api.CreateSession(r.ctx, titleFromText(text))
+	if err != nil {
+		return "", err
+	}
+	r.current = sess.ID
+	return sess.ID, nil
+}
+
 // sendTurn posts one Agent turn and returns the structured response without
 // rendering it. Interactive clients build folded tool entries from Messages.
 func (r *repl) sendTurn(text string) (wire.SendMessageResponse, error) {
-	if r.current == "" {
-		sess, err := r.api.CreateSession(r.ctx, titleFromText(text))
-		if err != nil {
-			return wire.SendMessageResponse{}, err
-		}
-		r.current = sess.ID
-		fmt.Fprintf(r.out, "(new session %s)\n", sess.ID)
+	if id, err := r.makeSessionIfNeeded(text); err != nil {
+		return wire.SendMessageResponse{}, err
+	} else if id != "" {
+		fmt.Fprintf(r.out, "(new session %s)\n", id)
 	}
 	return r.api.SendMessage(r.ctx, r.current, text)
 }

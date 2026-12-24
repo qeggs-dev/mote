@@ -12,13 +12,28 @@ mote web: http://127.0.0.1:<port>/?key=<browser-key>
 
 ## 界面
 
-- 顶部：Host 状态条（版本、协议、schema、PID、启动时间）与「导出会话日志」按钮（有当前会话时可用）。「设置」入口位于**左下角会话侧边栏底部**（`.sidebar-foot` 内、配置摘要下方），不再占用顶栏。
+- 顶部：Host 状态条（版本、协议、schema、PID、启动时间、**Workspace 路径** \(#host-workspace\)）与「导出会话日志」按钮（有当前会话时可用）。「设置」入口位于**左下角会话侧边栏底部**（`.sidebar-foot` 内、配置摘要下方），不再占用顶栏。
 - 左侧：会话列表、新建会话、模型配置摘要。
 - 主区：按 `seq` 渲染完整 `session_log` 的 `entries`（不是只用模型可见的 `messages`）：`user/message` 为用户气泡；`assistant/message` 显示正文，并在 `reasoning` 非空时先显示一个默认折叠的「思维链 · 单行预览」块：summary 展示推理原文的**单行预览**（所有换行/连续空白折叠为空格，所以换行后直接接着显示下一行开头），超宽时用省略号截断且不换行；点击展开后显示原始多行全文（保留换行）。`tool/call` 用 `call_id` 找对应的 `tool/result`，把调用名、参数、结果全文放进**同一个**默认折叠的 `<details class="tool-group">` 卡片组；summary 形如「工具调用 · 编辑文件 · 更新 greeting.txt 的问候语」（工具名按界面语言本地化；操作描述取 `tool/call.data.arguments` JSON 的必填 `description` 字段，旧日志没有时回退「工具调用 · 工具名 · 参数摘要」），展开后包含「操作描述 / 调用参数 / 结果」三段、seq/time/call id 与错误/未完成/无对应调用的状态标注。没有对应结果的 call 和没有对应 call 的 result 都不会被丢弃。未知类型的未来日志行仍以折叠的原始 JSON 显示，便于审计。
 - 输入区：多行 textarea，`Enter` 发送、`Shift+Enter` 换行；`Esc` 关闭配置面板，或在输入框聚焦时清空草稿；输入框随内容自动长高（上限 200px 后内部滚动）。 回合进行中（发送按钮显示「插话」）输入框与按钮保持可用：按 Enter 不再开第二个回合，而是 `POST /api/ui/sessions/{id}/steer`；成功后清空输入、在消息末尾乐观显示带「插话」标签的用户气泡，等待原回合的最终响应返回后再按完整 `entries` 重绘。若回合刚好结束（409 `CONFLICT`）则显示提示并保留输入。
 - 底部会话统计栏：输入区下方的 `#stats-bar` 以四个指标组显示当前会话的轮/步与平均 tok/s、输入 token 与缓存命中率、总计 token、最近一次请求的上下文 token；无当前会话或尚无日志时隐藏。详见下节。
 - 设置面板：原「配置」弹窗扩展成含模型协议、Base URL、Model、API Key、思考强度、初始提示词、主题与 Host 密码/锁定的设置中心。API key 输入框始终为空（placeholder 提示已设置/未设置）；留空保存表示保留旧 key，响应只含 `api_key_set`，不含 key 明文。详见下节「设置、主题与 Host 锁定」。
 - 主题：亮白与暗色两套，跟随 `prefers-color-scheme`；配色、细描边、圆角与系统字体栈对齐 DSH 的亮/暗视觉（见下节）。窄屏可用，无外部 CDN/字体/图片。
+
+## 审批卡片（Workspace 外部访问）
+
+Workspace 内的工具操作直接运行；文件工具或 shell 工具要访问 Workspace 外时，Host 把该回合的 pending approval 暴露给 WebUI。发送消息（`state.sending`）期间 WebUI 用 **300ms** 间隔的链式一次性 `setTimeout` 轮询 `GET /api/ui/sessions/{id}/approval`（上一次请求完成才安排下一次，不重叠；`state.approvalPollSeq` 防旧回合/过期响应；发送完成/失败/锁定即停止）。**轮询网络错误只忽略并下次重试，不清空输入、不冻结界面**。
+
+- 有 pending：`#composer` 表单隐藏，输入区变成 `#approval-card`（`role="alertdialog"`、`aria-labelledby="approval-title"`，初始 hidden）。卡片突出显示 description（`#approval-description`），并列出工具、操作（action）、目标（`#approval-target` 等宽 `code`，shell 时是完整命令）、原因（`#approval-reason-row`，空则隐藏）、Workspace（`#approval-workspace`）。此时 `#message-input` disabled、`#send-btn` disabled、`handleSend` / `handleSteer` 在 `state.approval` 非空时直接 return，**不能普通打字/发送/插话**。
+- 按钮为显式 `<button type="button">`：`#approval-approve`（审批通过）、`#approval-reject`（审批拒绝），带 i18n。点击通过 `api()` 发 `POST /api/ui/sessions/{id}/approval`，body `{id, approve}`，自动带 `X-Mote-Web: 1`。
+  - 提交中：两按钮 disabled，通过按钮文案变「提交中…」，`approvalSubmitting` 忽略重复点击（保证只 POST 一次）。
+  - 200 成功：清 `state.approval`，隐藏卡片并恢复 `#composer` 与输入框；原 `POST .../messages` 请求仍挂起，轮询继续，同一回合的后续审批会再次弹卡片；SendMessage 最终返回/报错后恢复空闲输入。
+  - 409 `CONFLICT`（过期/已处理）：清除当前卡片恢复输入区，`#chat-error` 显示 `approval.stale`；若 Host 已有新的 pending，下一次 poll 会再次弹卡。
+  - 其他错误：保留卡片与字段、按钮重新可用、`#approval-message` 显示 `approval.failed`（含格式化 message），可再次点击重试。
+  - poll 返回 `pending:null` 时若正显示卡片（非提交中）自动隐藏恢复输入区（例如回合被取消/外部已处理）。
+- 语言：12 个 locale 都新增 `host.workspace` 与 `approval.title/tool/action/target/reason/workspace/approve/reject/submitting/stale/failed` 共 13 个 key（en 目录 170 个 key），`handleLocaleChange` 重绘卡片与提示。不使用 `window.confirm`，不阻塞主线程。
+- 轮询/卡片只使用 DOM `textContent` 写入字段；无 `innerHTML`。CSS 用上边框强调（不用 `border-left`，保持与日志折叠块一致的直角中性风格）；`.composer[hidden]{display:none}`。
+- 实现与协议细节见 [workspace-approval.md](workspace-approval.md)。
 
 ## 主题（对齐 DSH 视觉）
 
@@ -74,15 +89,17 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /api/ui/status` | Host 状态 + WebUI 版本 |
+| `GET /api/ui/status` | Host 状态 + WebUI 版本 + **`workspace`** |
 | `GET /api/ui/config` | 脱敏配置（`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、`context_limit_tokens`、`compact_after_tokens`、`keep_recent_messages`、`send_reasoning`、`password_set`） |
 | `PUT /api/ui/config` | 配置更新请求代理到 Host `/api/v1/config`（上下文/推理开关等指针字段原样转发）；返回新的脱敏生效 config |
 | `GET /api/ui/sessions` | `{sessions:[Session...]}` |
 | `POST /api/ui/sessions` | `{title}` → 201 `{session}` |
 | `GET /api/ui/sessions/{id}/messages` | `{session, messages:[...model-visible...], entries:[...完整 session_log...]}` |
-| `POST /api/ui/sessions/{id}/messages` | `{text}` → 同步运行一轮 Agent，返回与 Host `wire.SendMessageResponse` 相同结构（含 `messages` 与 `entries`） |
+| `POST /api/ui/sessions/{id}/messages` | `{text}` → 同步运行一轮 Agent，返回与 Host `wire.SendMessageResponse` 相同结构（含 `messages` 与 `entries`）；等待审批期间挂起 |
+| `GET /api/ui/sessions/{id}/approval` | 透传 Host 的 `wire.ApprovalResponse`（`{"pending":null}` 或 pending 对象：id/tool/description/action/target/reason/workspace） |
+| `POST /api/ui/sessions/{id}/approval` | body `{id, approve}` → 透传 Host 决定（200 `{"ok":true,"id","approve"}`；409 `CONFLICT`）；**必须带 `X-Mote-Web: 1` + 同源**，缺字段 400 且不触达 Host |
 
-所有 `POST`/`PUT` 都必须带 `X-Mote-Web: 1`，并在存在 `Origin`/`Sec-Fetch-Site` 时校验同源（`Origin` 的 scheme/host 必须等于请求 Host；`Sec-Fetch-Site` 只接受 `same-origin`/`none`）。缺少自定义头 → 403 `FORBIDDEN`；未带 cookie → 401 `UNAUTHORIZED`。这层校验在调用 Host 之前执行。
+所有 `POST`/`PUT`（包括 `POST /api/ui/sessions/{id}/approval`）都必须带 `X-Mote-Web: 1`，并在存在 `Origin`/`Sec-Fetch-Site` 时校验同源（`Origin` 的 scheme/host 必须等于请求 Host；`Sec-Fetch-Site` 只接受 `same-origin`/`none`）。缺少自定义头 → 403 `FORBIDDEN`；未带 cookie → 401 `UNAUTHORIZED`。这层校验在调用 Host 之前执行。
 
 错误响应使用与 Host 相同的错误信封（`{"error":{"code":"...","message":"..."}}`）；WebUI Client 转发 Host 错误时会移除 Host bearer 文本。
 
@@ -90,6 +107,6 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 
 ## 测试
 
-`go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程（含 `entries`）、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env；`theme_test.go` 固定 DSH 亮/暗 token；`log_render_test.go` 同时做源码级断言和 Node 最小 DOM harness（node 不存在时跳过），验证工具调用+结果在同一 `<details class="tool-group">` 默认折叠、思维链默认折叠且 summary 为折叠空白后的单行预览（含换行后下一行开头、无实际换行符）、展开 pre 的原文精确保留、孤儿/未完成/错误/截断标注、seq 顺序、summary 的单行省略 CSS、直角单调样式、折叠摘要中 description 展示和旧数据回退、底部统计栏的 `computeSessionStats`/渲染断言；i18n 测试见下节；`settings_runtime_test.go` 的 Node harness 在 mock DOM 上覆盖设置字段回填与保存、主题切换持久化、密码/锁定/解锁、锁定态启动、插话乐观气泡、导出下载，以及三项上下文输入/`send_reasoning` 开关的默认/回填、保存 payload、阈值 0 自动 75% 回写、三段前端校验、模型切换省略未改字段与 per-model 互不影响。`api_test.go` 另验证浏览器 API 对 4 个新配置字段的转发、默认值、切换模型独立性、省略字段保持与 Host 错误透传。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图；设置 `MOTE_EDGE_FORCE_DARK=1` 会加 `--force-dark-mode` 验证暗色主题；设置 `MOTE_WEBUI_LANG`（如 `en`、`ja`、`zh-CN`）会加到 WebUI URL 的 `lang` 查询参数并在 DOM 中断言相应语言的标签。2026-12-24 已用此方式在 Edge headless 下验证 zh-CN 亮色、en 亮色与 ja 暗色界面（含操作描述摘要与底部统计栏的本地化数值），并保存截图。2026-12-24 亮色与暗色都在本机 Edge headless 下通过了 DOM 冒烟并截图检查（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动差异回归。
+`go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程（含 `entries`）、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env；`theme_test.go` 固定 DSH 亮/暗 token；`log_render_test.go` 同时做源码级断言和 Node 最小 DOM harness（node 不存在时跳过），验证工具调用+结果在同一 `<details class="tool-group">` 默认折叠、思维链默认折叠且 summary 为折叠空白后的单行预览（含换行后下一行开头、无实际换行符）、展开 pre 的原文精确保留、孤儿/未完成/错误/截断标注、seq 顺序、summary 的单行省略 CSS、直角单调样式、折叠摘要中 description 展示和旧数据回退、底部统计栏的 `computeSessionStats`/渲染断言；i18n 测试见下节；`settings_runtime_test.go` 的 Node harness 在 mock DOM 上覆盖设置字段回填与保存、主题切换持久化、密码/锁定/解锁、锁定态启动、插话乐观气泡、导出下载，以及三项上下文输入/`send_reasoning` 开关的默认/回填、保存 payload、阈值 0 自动 75% 回写、三段前端校验、模型切换省略未改字段与 per-model 互不影响；并新增两段**审批卡片**真实 app.js 场景（poll → 显示 description/tool/target/reason/workspace → 输入禁用 → 批准、提交中按钮禁用与不重复 POST → 原 SendMessage 仍挂起 → 同回合第二个审批拒绝 → 外部取消清理 → 完成恢复输入；以及 409 过期提示、500 可重试保留卡片、503 poll 瞬时失败后恢复）。`approval_proxy_test.go` 覆盖审批代理的 GET/POST/CSRF/400/409/502/无 cookie 与 status.workspace；`approval_runtime_test.go` 做审批 HTML/CSS/i18n/key 静态断言并重跑 DOM harness 校验两段审批场景确实执行。`api_test.go` 另验证浏览器 API 对 4 个新配置字段的转发、默认值、切换模型独立性、省略字段保持与 Host 错误透传。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图；设置 `MOTE_EDGE_FORCE_DARK=1` 会加 `--force-dark-mode` 验证暗色主题；设置 `MOTE_WEBUI_LANG`（如 `en`、`ja`、`zh-CN`）会加到 WebUI URL 的 `lang` 查询参数并在 DOM 中断言相应语言的标签。2026-12-24 已用此方式在 Edge headless 下验证 zh-CN 亮色、en 亮色与 ja 暗色界面（含操作描述摘要与底部统计栏的本地化数值），并保存截图。2026-12-24 亮色与暗色都在本机 Edge headless 下通过了 DOM 冒烟并截图检查（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动差异回归。
 
 `internal/e2e.TestWebUIBrowserAPIDrivesRealHostAndEditsFile` 用真实编译的 `mote` Host 进程 + 回环 WebUI 运行 + `httptest` 假 OpenAI 服务验证：cookie 登录 → 配置 → 创建会话 → 发消息 → Agent 调用 `edit_file` 改写工作目录文件 → 历史持久化；假 Provider 的 usage 带 `prompt_cache_hit_tokens`，并验证 `duration_ms`、cache 聚合和浏览器 DOM 中的统计栏（1 轮 2 步、80% 缓存命中、总计 38、上下文 20 tok）。

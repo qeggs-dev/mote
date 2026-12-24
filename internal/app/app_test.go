@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -29,7 +30,7 @@ func TestVersionAndHelp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"--role", "--db", "--client", "starter", "--cli-vim", "Shift+Enter", "Ctrl+J", "NORMAL modal", ":expand N|all", "docs/cli.md"} {
+	for _, want := range []string{"--role", "--db", "--workspace", "--client", "starter", "--cli-vim", "Shift+Enter", "Ctrl+J", "NORMAL modal", ":expand N|all", "docs/cli.md"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help missing %q: %s", want, out)
 		}
@@ -88,5 +89,16 @@ func TestClientRoleRequiresEnvironment(t *testing.T) {
 	_, _, err := runApp(t, "--role", "client-cli")
 	if failure.CodeOf(err) != failure.EnvMissing {
 		t.Fatalf("client without environment: %s (%v)", failure.CodeOf(err), err)
+	}
+}
+func TestHostRoleRejectsMissingWorkspace(t *testing.T) {
+	t.Setenv("MOTE_HOST_TOKEN", "test-token-for-flag-check")
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	_, _, err := runApp(t, "--role", "host", "--db", filepath.Join(t.TempDir(), "never.db"), "--workspace", missing)
+	if failure.CodeOf(err) != failure.Usage {
+		t.Fatalf("missing workspace: code=%s err=%v, want USAGE", failure.CodeOf(err), err)
+	}
+	if !strings.Contains(err.Error(), "invalid workspace") {
+		t.Fatalf("missing workspace error = %v", err)
 	}
 }

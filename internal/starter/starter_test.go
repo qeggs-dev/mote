@@ -2,6 +2,7 @@ package starter
 
 import (
 	"bytes"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -119,5 +120,40 @@ func TestValidateLoopbackURL(t *testing.T) {
 		if err := validateLoopbackURL(in); err == nil {
 			t.Errorf("validateLoopbackURL(%q) accepted", in)
 		}
+	}
+}
+func TestWorkspaceDefaultsAndHostCommandArgs(t *testing.T) {
+	opts := Options{}
+	if err := opts.withDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(opts.Workspace) {
+		t.Fatalf("default workspace = %q, want absolute cwd", opts.Workspace)
+	}
+	args := hostCommandArgs(opts, "/tmp/mote.db")
+	found := false
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--workspace" && args[i+1] == opts.Workspace {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("host args missing --workspace %q: %v", opts.Workspace, args)
+	}
+
+	rel := t.TempDir()
+	opts2 := Options{Workspace: rel}
+	if err := opts2.withDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(opts2.Workspace) {
+		t.Fatalf("relative workspace not resolved: %q", opts2.Workspace)
+	}
+	if got := hostCommandArgs(opts2, "db"); got[len(got)-2] != "--workspace" || got[len(got)-1] != opts2.Workspace {
+		t.Fatalf("explicit workspace args = %v", got)
+	}
+	// An unset Workspace does not inject the flag when absent from Options.
+	if got := hostCommandArgs(Options{}, "db"); len(got) != 4 {
+		t.Fatalf("empty workspace args = %v, want just role/db", got)
 	}
 }

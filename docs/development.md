@@ -41,12 +41,15 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 | `internal/failure` | 稳定错误码、错误信封与解析 |
 | `internal/auth` | 临时令牌、Bearer 解析、常数时间比较 |
 | `internal/childenv` | 去掉继承的 `MOTE_*` 再写入本次覆盖 |
-| `internal/wire` | HTTP 与就绪握手的 JSON 类型 |
+| `internal/wire` | HTTP 与就绪握手的 JSON 类型（含 ApprovalRequest/Response/Decision） |
+| `internal/approval` | 每回合审批 Gate（唯一 id、只接受一次、ctx 取消、Close）、`Request`/`Approver` 与 context 绑定 |
+| `internal/workspace` | Workspace 规范化、`Within`（Windows 大小写不敏感 + Rel）、symlink 感知的 `Resolve` |
 | `internal/llm` | Provider 无关的 Message/ToolCall/ToolSpec/Request/Response/Provider 接口 |
 | `internal/llm/openai` | OpenAI 兼容 `/chat/completions` 的非流式实现；解析 `reasoning_content` 到 `llm.Message.Reasoning`（不回传） |
 | `internal/sessionlog` | 日志事件结构、类型校验与 model-visible `ModelMessages` 投影 |
 | `internal/tool` | `Tool` 与 `Registry` 接口；必填 `description` 校验（非空、单行、≤500 字符） |
-| `internal/tools/files` | 有 root 边界的文件读取/写入/编辑工具 |
+| `internal/tools/files` | 文件读取/写入/编辑工具；Workspace 内直接执行，外部经审批 |
+| `internal/tools/shell` | `shell` 工具：schema、静态外部路径扫描、执行、超时/输出截断/进程树清理、环境净化 |
 | `internal/tools/subagent` | 一跳 `subagent` 工具的 schema、参数校验与 Host 注入的同步回调 |
 | `internal/agent` | 带工具调用的有界 Agent 循环、系统提示注入、usage 累计、上下文预算/自动压缩；内存 `Registry` |
 | `internal/mcp` | MCP stdio 客户端库（尚未接入 Host） |
@@ -69,6 +72,7 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 - 阶段 9：`internal/clientcli` 的 `keys_test.go` / `buffer_test.go` / `vim_test.go` / `vim_render_test.go` / `paste_test.go` / `vim_integration_test.go` 覆盖 ANSI/CSI-u 键解码（含 Shift+Enter、Ctrl+J、bracketed paste）、多行编辑/词移动/折行、模式切换、`/` 命令 vs 对话路由、历史与草稿找回、Ctrl+C/D、思考中中断、斜杠补全、快捷键帮助、状态行渲染与窄终端、滚动、非 TTY 回退和 TTY 检测；`internal/app` 与 `internal/starter` 测 `--cli-vim` flag、MOTE_CLI_VIM 环境变量传递。设计细节见 `docs/cli.md`。阶段 10 增补的 `colon_test.go` / `tools_test.go` 覆盖 NORMAL `:` 命令路由、`:export` 与 :sessions/:new/:use/:history 集成、工具条目默认折叠、`:expand`/`:collapse`/`:toggle`/`:tools`、20k 结果截断、编号跨轮稳定和滚动联动。
 - 自动上下文压缩与每模型设置：`internal/sessionlog` 测新握手投影（User summary -> assistant ack -> User `Continue the task.` -> kept tail -> 后续）、`kept_messages`、旧无 `compaction_prompt` 边界兼容、普通 system 不重置、默认去 reasoning 与 `ModelMessagesWithReasoning` opt-in；`internal/store` 测边界元数据/tail 持久化并保留完整旧日志；`internal/agent` 用 fake Provider/Store 测默认 100 条保留（含 100 边界落 tool 组中向前扩展拥有者 assistant 的完整配对）、`keep_recent=0/2/50`、安全后缀/孤立 tool/不完整配对回退、新 Agent 重载投影一致、摘要与 ack 的真实调用/失败/空/取消不写边界、handshake 后继续工具循环、旧摘要失败路径、无 usage fallback、近上限剪裁、tail 超限明确报错、多次压缩取最新边界、每回合 4 次压缩防循环、`send_reasoning` 多轮/工具/toggle/压缩后重放与始终脱敏的默认请求；`internal/llm/*/send_reasoning_test.go` 做 OpenAI wire `reasoning_content`、Anthropic assistant text block、Gemini `thought:true` part 的 payload 断言和默认关闭不重放。`internal/host/context_settings_test.go` 覆盖 per-model 持久化、切换独立、省略/null 保留、limit/threshold/keep/send_reasoning 校验、默认 128000/96000/100/false、阈值 0 自动 75%、env 逐字段回退与优先覆盖、PUT/GET/buildAgent 接线；`budget_test.go`/`subagent_test.go`/`send_reasoning_test.go` 用 httptest 假 OpenAI 服务验证 env 回退、显式预算覆盖、父/子继承压缩与 `SendReasoning` 的 payload；`internal/starter` 测 env 白名单透传。
 - SubAgent：`internal/tools/subagent` 测 schema 必填 `description`/`prompt` 与可选 `name`、R-005 `description` 语法/长度/控制字符、prompt 空/类型错误、name 单行/64 rune 上限、title 生成、回调参数与错误/session id 校验；`internal/host` 用 httptest 假 OpenAI 服务测父 `subagent` tool_call → 独立子 session 用新上下文做一次 `read_file` → 子报告回父 → 父 final；并断言父子日志独立、子标题 `Subagent: note-reader`、子工具集仅四个文件工具、子上下文无父消息、父 usage 不含子大额 usage、子失败变成带 Purpose 的 tool error 且父恢复、子继承压缩/send_reasoning 预算并在子回合生成 compaction 握手边界。`internal/clientweb` 的 API/DOM/i18n 测试覆盖 WebUI 三个 context 数字输入 + `send_reasoning` 开关的默认值/回填、payload、校验、按模型省略未改字段与互不影响。
+- 阶段 13（Workspace / 审批 / shell）：`internal/approval` 测 Gate 阻塞/批准/拒绝/取消/Close/过期 id/并发只接受一次/ErrBusy/id 唯一；`internal/workspace` 测 Canonical、前缀 sibling、Windows 大小写、symlink、缺失尾部；`internal/tools/files/approval_test.go` 测外部读写编辑 list 的审批、拒绝无副作用、内部绝对/`..` 免审批、symlink 逃逸、取消、审批期间目标变更；`internal/tools/shell` 测 schema/描述、内部命令免审批、外部路径/cwd/`..`/env/`~` 审批、拒绝不执行、超时杀进程树、大输出截断、`MOTE_*` 环境剥离、lexer 与扫描器（含 `cd` 追踪、symlink、URL/开关/设备白名单）；`internal/host/approval_test.go` 用 httptest 假 OpenAI 驱动真实挂起的 SendMessage：GET pending、错误 id 409 且 pending 保留、批准后完成、拒绝 → is_error 工具结果且模型可继续、取消清 pending、shell 内外链路、子代理审批只显示在父会话、status.workspace；`internal/apiclient/approval_test.go` 测 Get/Decide/context 取消/ApprovalContext 超时；`internal/clientweb/approval_proxy_test.go` 测代理路由/CSRF/400/409/502/无 cookie/status.workspace，`settings_runtime_test.go` 的 Node DOM harness 新增两段审批卡片真实 app.js 场景（含提交中禁用与不重复 POST、409 stale、500 可重试、poll 瞬断恢复），`approval_runtime_test.go` 做静态 markup/CSS/i18n 断言并重跑 harness；`internal/clientcli/approval_test.go` 测 y/yes/n/no 大小写、非法输入、审批模式渲染/小终端、Ctrl+C/Esc 取消、poll/决定状态机、重复 Enter；`approval_line_test.go` 用阻塞 SendMessage 的假 Host 跑真实 line-mode（非法→合法、拒绝、多审批、poll 失败重试、EOF 取消、无审批回归）；`internal/app`、`internal/starter` 测 `--workspace`。设计见 [workspace-approval.md](workspace-approval.md)。
 - 测试里的错误码断言用 `failure.CodeOf`；不要匹配 message 文本。
 
 ## 加入新的角色模块
@@ -81,6 +85,8 @@ go build -ldflags "-X github.com/qeggs-dev/mote/internal/version.App=0.2.0" -o m
 ## 新增工具
 
 实现 `internal/tool.Tool` 的两个方法：`Definition() llm.ToolSpec` 与 `Execute(ctx, json.RawMessage) (string, error)`。在 Host 的 `buildAgent` 中用 `agent.NewRegistry(...)` 注册，并把工具实现的行为、参数与边界补进 `docs/tools.md` 和单测。
+
+需要访问 Workspace 之外的工具必须调用 `approval.Ask(ctx, approval.Request{...})`（从回合 context 取 gate），不要自己绕过审批；没有 approver 时要失败关闭。不得在 shell 子进程环境里保留 `MOTE_*`/token（用 `childenv.Sanitized`）。
 
 ## 设计约束
 

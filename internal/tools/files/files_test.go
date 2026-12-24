@@ -441,14 +441,12 @@ func TestPathConfinement(t *testing.T) {
 	}{
 		{"read_file", map[string]any{"path": "../outside.txt"}},
 		{"read_file", map[string]any{"path": "sub/../../outside.txt"}},
-		{"read_file", map[string]any{"path": "../root/inside.txt"}},
 		{"read_file", map[string]any{"path": outside}},
 		{"read_file", map[string]any{"path": filepath.ToSlash(outside)}},
 		{"read_file", map[string]any{"path": "..\\outside.txt"}},
 		{"write_file", map[string]any{"path": "../outside.txt", "content": "pwn"}},
 		{"write_file", map[string]any{"path": "../new-outside.txt", "content": "pwn"}},
 		{"write_file", map[string]any{"path": outside, "content": "pwn"}},
-		{"write_file", map[string]any{"path": filepath.Join(root, "abs.txt"), "content": "pwn"}},
 		{"edit_file", map[string]any{"path": "../outside.txt", "old_text": "secret", "new_text": "pwn"}},
 		{"edit_file", map[string]any{"path": outside, "old_text": "secret", "new_text": "pwn"}},
 	}
@@ -469,6 +467,16 @@ func TestPathConfinement(t *testing.T) {
 	}
 	if got := mustCall(t, tk, "read_file", map[string]any{"path": "sub/../inside.txt"}); got != "ok" {
 		t.Fatalf("dot-dot inside root read = %q", got)
+	}
+	// Absolute paths and .. forms that resolve back inside the workspace are pre-authorized.
+	if got := mustCall(t, tk, "read_file", map[string]any{"path": "../root/inside.txt"}); got != "ok" {
+		t.Fatalf("dot-dot inside root read = %q", got)
+	}
+	if got := mustCall(t, tk, "write_file", map[string]any{"path": filepath.Join(root, "abs.txt"), "content": "abs"}); !strings.Contains(got, "Wrote 3 bytes") {
+		t.Fatalf("absolute inside write = %q", got)
+	}
+	if got := readRaw(t, filepath.Join(root, "abs.txt")); got != "abs" {
+		t.Fatalf("absolute inside write content = %q", got)
 	}
 }
 

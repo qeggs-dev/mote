@@ -200,15 +200,19 @@ func TestStaticAssetsReachableAndSafe(t *testing.T) {
 	if appJS == "" || appCSS == "" || i18nJS == "" {
 		t.Fatal("embedded assets are empty")
 	}
-	// No HTML injection sinks, no timers/polling, no eval-like dynamic code.
+	// No HTML injection sinks, no eval-like dynamic code. Approval polling uses
+	// chained one-shot setTimeout calls (never setInterval).
 	for _, banned := range []string{
 		"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
-		"setInterval", "setTimeout", "eval(", "new Function",
+		"setInterval", "eval(", "new Function",
 		"sessionStorage", "<script", "document.cookie",
 	} {
 		if strings.Contains(appJS, banned) {
 			t.Errorf("app.js must not contain %q", banned)
 		}
+	}
+	if strings.Count(appJS, "setTimeout") < 1 {
+		t.Error("app.js must poll pending approvals with setTimeout")
 	}
 	// app.js may use localStorage only for the browser-local theme preference.
 	for _, line := range strings.Split(appJS, "\n") {

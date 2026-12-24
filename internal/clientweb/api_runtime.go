@@ -90,3 +90,37 @@ func (h *webHandler) handleUnlock(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
+
+// handleGetApproval relays the active turn's pending approval to the browser.
+func (h *webHandler) handleGetApproval(w http.ResponseWriter, r *http.Request, id string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	resp, err := h.api.GetApproval(ctx, id)
+	if err != nil {
+		h.writeHostError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleDecideApproval posts the user's approve/reject decision for the
+// pending approval id. Validation mirrors the Host: both id and approve are
+// required, and conflicts (no pending request / stale id) map to HTTP 409.
+func (h *webHandler) handleDecideApproval(w http.ResponseWriter, r *http.Request, id string) {
+	var in wire.ApprovalDecisionRequest
+	if !decodeAPIBody(w, r, &in) {
+		return
+	}
+	if strings.TrimSpace(in.ID) == "" || in.Approve == nil {
+		writeAPIError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "id and approve (boolean) are required"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	resp, err := h.api.DecideApproval(ctx, id, in.ID, *in.Approve)
+	if err != nil {
+		h.writeHostError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}

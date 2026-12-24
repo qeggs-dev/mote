@@ -24,6 +24,7 @@
         <div><dt data-i18n="host.schema">Schema 版本</dt><dd id="host-schema">{{.SchemaVersion}}</dd></div>
         <div><dt data-i18n="host.pid">Host PID</dt><dd id="host-pid">{{.HostPID}}</dd></div>
         <div><dt data-i18n="host.started">启动时间</dt><dd id="host-started">{{.StartedAt}}</dd></div>
+        <div><dt data-i18n="host.workspace">工作区</dt><dd id="host-workspace">{{.Workspace}}</dd></div>
         <div><dt data-i18n="host.web_version">WebUI 版本</dt><dd id="web-version">{{.WebVersion}}</dd></div>
       </dl>
     </div>
@@ -52,6 +53,24 @@
       </div>
       <div class="composer-wrap">
         <div class="chat-error" id="chat-error" role="alert" hidden></div>
+        <section class="approval-card" id="approval-card" role="alertdialog" aria-modal="false" aria-labelledby="approval-title" hidden>
+          <div class="approval-head">
+            <span class="approval-badge" id="approval-title" data-i18n="approval.title">需要审批</span>
+            <strong class="approval-description" id="approval-description"></strong>
+          </div>
+          <dl class="approval-meta">
+            <div><dt data-i18n="approval.tool">工具</dt><dd id="approval-tool"></dd></div>
+            <div><dt data-i18n="approval.action">操作</dt><dd id="approval-action"></dd></div>
+            <div class="approval-target-row"><dt data-i18n="approval.target">目标</dt><dd><code id="approval-target"></code></dd></div>
+            <div id="approval-reason-row"><dt data-i18n="approval.reason">原因</dt><dd id="approval-reason"></dd></div>
+            <div><dt data-i18n="approval.workspace">工作区</dt><dd><code id="approval-workspace"></code></dd></div>
+          </dl>
+          <p class="approval-message" id="approval-message" role="alert" hidden></p>
+          <div class="approval-actions">
+            <button type="button" class="btn primary" id="approval-approve" data-i18n="approval.approve">审批通过</button>
+            <button type="button" class="btn danger" id="approval-reject" data-i18n="approval.reject">审批拒绝</button>
+          </div>
+        </section>
         <form id="composer" class="composer" autocomplete="off">
           <textarea id="message-input" rows="1" placeholder="输入消息… Enter 发送，Shift+Enter 换行" data-i18n-placeholder="composer.placeholder" aria-label="消息输入框" data-i18n-aria-label="composer.label"></textarea>
           <button type="submit" id="send-btn" class="btn primary" data-i18n="send">发送</button>

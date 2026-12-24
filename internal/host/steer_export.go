@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/qeggs-dev/mote/internal/approval"
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/wire"
@@ -13,7 +14,7 @@ import (
 const maxSteerQueue = 32
 
 func (a *api) registerTurn(sessionID string) *activeTurn {
-	t := &activeTurn{steer: make(chan string, maxSteerQueue)}
+	t := &activeTurn{steer: make(chan string, maxSteerQueue), gate: approval.NewGate(a.workdir)}
 	a.turnsMu.Lock()
 	a.activeTurns[sessionID] = t
 	a.turnsMu.Unlock()
@@ -27,6 +28,7 @@ func (a *api) unregisterTurn(sessionID string, t *activeTurn) {
 	t.mu.Lock()
 	t.closed = true
 	t.mu.Unlock()
+	t.gate.Close()
 	a.turnsMu.Lock()
 	if a.activeTurns[sessionID] == t {
 		delete(a.activeTurns, sessionID)

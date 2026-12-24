@@ -80,6 +80,7 @@ printf '/status\n/quit\n' | ./mote
 - 模型回复期间：状态行变成 braille spinner + "Thinking… 1.2s · Esc / Ctrl+C 中断"，
   提示文字变为"等待回复中…"，光标隐藏；此时除 Esc、Ctrl+C、PageUp/PageDown、
   Ctrl+L 外的按键被忽略。回复到达后显示结果，回到 INSERT 输入状态。
+  若回合在等审批，输入区改为审批卡片（见「Workspace 与审批输入」）。
 - 空输入时按 ? 打开快捷键面板（覆盖 transcript 区，任意键关闭）。
 - 错误显示在 transcript 的 error 行（红色）。聊天请求失败且输入框仍为空时，
   失败的那条输入会放回输入框便于重试；主动中断不会回填。
@@ -278,6 +279,29 @@ NORMAL 里 / 是"插入斜杠进入 INSERT"而不是搜索，: 打开 NORMAL 命
 Ctrl+C/D/? 等全局键与 INSERT 相同。
 撤销只保留文本与光标快照；不进入 INSERT 的 NORMAL 操作（如 yy）不产生 undo 步。
 
+## Workspace 与审批输入
+
+- 启动摘要会显示 Host 的 Workspace：`workspace: <path> (outside access requires approval)`；`/status` 也输出 `workspace: ...`。Workspace 内的文件工具与 shell 命令直接运行；Workspace 外访问（文件越界/symlink 逃逸、shell cwd 越界或命令明显引用外部路径）使原 SendMessage 等待用户审批。
+- **TUI（默认）**：回合忙时事件循环每个 spinner tick（约 120ms）后台轮询 approval（有 in-flight 与 `activeSeq` 保护，旧响应丢弃，网络错误下个 tick 重试）。有待审批时整个输入区变成**审批卡片**（`layout` 的审批模式；聊天草稿保留但打字/发送/命令/NORMAL 均不可用）：
+  - 加粗 `需要审批: <description>`；`工具: <tool> · 操作: <action>`；`目标: <target>`（shell 为完整命令）；可选 `原因: ...`、`工作区: ...`；
+  - 黄色提示「审批模式 · 输入 y/yes 批准 或 n/no 拒绝（不分大小写）· Enter 提交 · Esc/Ctrl+C 取消本轮」；
+  - 真实输入行 `审批>`（可 Backspace/Delete/←/→/Home/End/Ctrl+U/粘贴，≤16 字符）；
+  - 底部状态行变为 `● 审批模式 · APPROVAL`，右侧 `y/yes 批准 · n/no 拒绝`（提交中显示「提交审批中…」）。
+  输入 `y` / `yes` / `n` / `no`（忽略首尾空白、大小写不敏感）后 Enter：合法就发一次 `effectApproval` 并置提交中（再按 Enter 被忽略，**决定只 POST 一次**）；非法输入不发决定、不清卡片，卡片内显示「无效输入：请输入 y/yes 或 n/no（不区分大小写）」。决定在后台 POST：成功清卡片并记录「✓ 已批准 / ✕ 已拒绝，等待 Agent 继续」，原 SendMessage 返回后正常显示结果；409 清卡片并记录「审批已失效或已被处理」，下一次 poll 重新同步；其他错误保留卡片可重试。**Esc / Ctrl+C 在审批模式（含提交中）取消整回合**（取消 SendMessage ctx，清 pending 与卡片，回到普通输入；不会当成批准，也不会退出 CLI）。同一回合可串行出现多个审批；`finishChat` 会清除所有残留审批状态。极小终端下会裁提示/详情，但始终保留输入行和主要 description。
+- **ANSI / 经典逐行界面**：等待 SendMessage 时同样轮询；有待审批时输出纯文本（无 ESC）：
+
+  ```text
+  === 审批 / APPROVAL REQUIRED ===
+  需要审批: <description>
+  工具: read_file · 操作: read
+  目标: <target>
+  原因: <reason>
+  工作区: <workspace>
+  输入 y/yes 批准，n/no 拒绝（不分大小写），Enter 提交:
+  ```
+
+  从同一输入流读下一行作为决定：非法输入打印提示并重新提示；合法则 POST，「已批准」或「已拒绝」后继续等原 SendMessage；多个串行审批依次出现；poll 临时错误自动重试。**待审批时 EOF 会取消该回合并打印错误（绝不把 EOF 当批准）**；非 pending 时不会多消费输入行；没有审批的普通逐行聊天保持原样。ANSI 模式仍然不输出任何 ANSI Escape。协议细节见 [workspace-approval.md](workspace-approval.md)。
+
 ## ANSI 模式（旧终端兼容：无 ANSI Escape 的经典逐行界面）
 
 `--cli-mode=ansi`（或旧别名 `--cli-vim=false`、`MOTE_CLI_MODE=ansi`、
@@ -321,6 +345,7 @@ Ctrl+C/D/? 等全局键与 INSERT 相同。
 - 不使用任何外部 TUI 库；仅用标准库和 go.mod 中已有的 golang.org/x/sys
   （Windows 控制台模式、Linux termios/ioctl）。Windows 需要支持 VT 的控制台
   （Windows 10+ / Windows Terminal）；Linux 为 termios 原始模式。
+- 审批测试：`approval_test.go` 覆盖 y/yes/n/no 大小写、非法输入、审批模式渲染（含 20x6 小终端）、Ctrl+C/Esc 取消、poll 生命周期/过期 seq/网络错误、决定成功/409/可重试失败/重复 Enter、finishChat 恢复输入；`approval_line_test.go` 用 httptest 假 Host 驱动真实 line-mode 审批（非法→合法、拒绝、多审批、poll 失败重试、EOF 取消不产生决定、无审批回归、无 ESC）。
 - 单元测试不依赖真实 TTY 或网络：internal/clientcli 中的 key 解码/编辑缓冲/
   状态机/路由/历史/Ctrl+C/中断/渲染/补全测试使用内存 reader/writer 与假时钟；
   另有非 TTY 回退、终端检测、flag 与环境变量传递的测试；ANSI 模式通过可替换的

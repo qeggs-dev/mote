@@ -11,11 +11,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/store"
 	"github.com/qeggs-dev/mote/internal/wire"
+	"github.com/qeggs-dev/mote/internal/workspace"
 )
 
 // Options configures a Host process.
@@ -25,6 +27,12 @@ type Options struct {
 	Stdout          io.Writer
 	Stderr          io.Writer
 	ShutdownTimeout time.Duration
+
+	// Workspace is the Host working directory: operations inside it are
+	// pre-authorized, anything outside needs user approval. Empty uses the
+	// process cwd. The path is made absolute, symlink-resolved and must be a
+	// directory.
+	Workspace string
 }
 
 // Run owns the database and HTTP listener until ctx is cancelled or an
@@ -45,6 +53,19 @@ func Run(ctx context.Context, opts Options) error {
 		opts.Stderr = os.Stderr
 	}
 
+	ws := strings.TrimSpace(opts.Workspace)
+	if ws == "" {
+		wd, werr := os.Getwd()
+		if werr != nil {
+			return failure.Wrap(failure.Internal, werr, "resolve workspace working directory")
+		}
+		ws = wd
+	}
+	workspaceDir, err := workspace.Canonical(ws)
+	if err != nil {
+		return failure.New(failure.Usage, "invalid workspace: %v", err)
+	}
+
 	encrypted, err := store.IsEncryptedFile(opts.DBPath)
 	if err != nil {
 		return failure.Wrap(failure.DBPathInvalid, err, "inspect database encryption")
@@ -54,12 +75,13 @@ func Run(ctx context.Context, opts Options) error {
 		// A locked database is waiting for POST /api/v1/unlock before any
 		// SQLite connection is opened. /status still works while locked.
 		api = newLockedAPI(opts.DBPath, opts.Token, time.Now().UTC())
+		api.workdir = workspaceDir
 	} else {
 		st, err := store.Open(opts.DBPath)
 		if err != nil {
 			return err
 		}
-		api = newAPI(st, opts.Token, time.Now().UTC())
+		api = newAPIWithWorkdir(st, opts.Token, time.Now().UTC(), workspaceDir)
 	}
 	storageClosed := false
 	closeStorage := func() {

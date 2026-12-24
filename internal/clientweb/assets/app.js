@@ -3,6 +3,7 @@
 
   var MAX_INPUT_HEIGHT = 200;
   var MAX_TOOL_TEXT = 20000;
+  var APPROVAL_POLL_MS = 300;
   var THEME_STORAGE_KEY = 'mote.theme';
   var THEMES = ['system', 'light', 'dark'];
 
@@ -30,7 +31,11 @@
     exporting: false,
     locked: false,
     theme: 'system',
-    pendingSteers: []
+    pendingSteers: [],
+    approval: null,
+    approvalPollSeq: 0,
+    approvalTimer: null,
+    approvalSubmitting: false
   };
 
   function t(key, vars) { return i18n.t(key, vars); }
@@ -52,6 +57,7 @@
       hostSchema: byId('host-schema'),
       hostPid: byId('host-pid'),
       hostStarted: byId('host-started'),
+      hostWorkspace: byId('host-workspace'),
       webVersion: byId('web-version'),
       configOpen: byId('config-open'),
       configPanel: byId('config-panel'),
@@ -90,6 +96,17 @@
       unlockBtn: byId('unlock-btn'),
       unlockError: byId('unlock-error'),
       sendingSteerHint: byId('steer-hint'),
+      approvalCard: byId('approval-card'),
+      approvalDescription: byId('approval-description'),
+      approvalTool: byId('approval-tool'),
+      approvalAction: byId('approval-action'),
+      approvalTarget: byId('approval-target'),
+      approvalReason: byId('approval-reason'),
+      approvalReasonRow: byId('approval-reason-row'),
+      approvalWorkspace: byId('approval-workspace'),
+      approvalMessage: byId('approval-message'),
+      approvalApprove: byId('approval-approve'),
+      approvalReject: byId('approval-reject'),
       newSession: byId('new-session'),
       sessionsError: byId('sessions-error'),
       sessionList: byId('session-list'),
@@ -276,6 +293,7 @@
       setText(els.hostSchema, st && st.schema_version);
       setText(els.hostPid, st && st.pid);
       setText(els.hostStarted, st && st.started_at);
+      setText(els.hostWorkspace, st && st.workspace);
       setText(els.webVersion, st && st.web_version);
       return state.locked;
     }).catch(function (err) {
@@ -1208,15 +1226,19 @@
   function setSending(on) {
     state.sending = !!on;
     if (!on) { state.steering = false; }
-    if (els.sendBtn) { els.sendBtn.disabled = false; }
-    if (els.input) { els.input.disabled = false; }
     if (els.sendingIndicator) { els.sendingIndicator.hidden = !on; }
     if (els.sendingSteerHint) { els.sendingSteerHint.hidden = !on; }
+    if (state.sending) {
+      startApprovalPolling();
+    } else {
+      stopApprovalPolling();
+    }
+    syncComposerForApproval();
     updateSendButtonLabel();
   }
 
   function handleSteer() {
-    if (!state.sending || state.steering || !state.currentId) { return; }
+    if (!state.sending || state.steering || !state.currentId || state.approval) { return; }
     var text = els.input.value.trim();
     if (!text) { return; }
     hideAlert(els.chatError);
@@ -1244,7 +1266,138 @@
     });
   }
 
+  function approvalPath(sessionId) {
+    return '/api/ui/sessions/' + encodeURIComponent(sessionId) + '/approval';
+  }
+
+  function syncComposerForApproval() {
+    var waiting = !!state.approval;
+    if (els.composer) { els.composer.hidden = waiting; }
+    if (els.approvalCard) { els.approvalCard.hidden = !waiting; }
+    if (els.input) { els.input.disabled = waiting || state.locked; }
+    if (els.sendBtn) { els.sendBtn.disabled = waiting; }
+    if (els.sendingSteerHint) { els.sendingSteerHint.hidden = !state.sending || waiting; }
+  }
+
+  function updateApprovalButtons() {
+    var busy = !!state.approvalSubmitting;
+    if (els.approvalApprove) {
+      els.approvalApprove.disabled = busy;
+      els.approvalApprove.textContent = busy ? t('approval.submitting') : t('approval.approve');
+    }
+    if (els.approvalReject) {
+      els.approvalReject.disabled = busy;
+      els.approvalReject.textContent = t('approval.reject');
+    }
+  }
+
+  function renderApproval() {
+    var pending = state.approval;
+    if (!pending) {
+      if (els.approvalCard) { els.approvalCard.hidden = true; }
+      if (els.approvalMessage) { hideAlert(els.approvalMessage); }
+      syncComposerForApproval();
+      return;
+    }
+    setText(els.approvalDescription, pending.description || '');
+    setText(els.approvalTool, pending.tool || '');
+    setText(els.approvalAction, pending.action || '');
+    setText(els.approvalTarget, pending.target || '');
+    setText(els.approvalReason, pending.reason || '');
+    setText(els.approvalWorkspace, pending.workspace || '');
+    if (els.approvalReasonRow) { els.approvalReasonRow.hidden = !pending.reason; }
+    if (els.approvalCard) { els.approvalCard.hidden = false; }
+    if (els.composer) { els.composer.hidden = true; }
+    updateApprovalButtons();
+    syncComposerForApproval();
+  }
+
+  function stopApprovalPolling() {
+    state.approvalPollSeq++;
+    if (state.approvalTimer) {
+      clearTimeout(state.approvalTimer);
+      state.approvalTimer = null;
+    }
+    state.approvalSubmitting = false;
+    state.approval = null;
+    renderApproval();
+  }
+
+  function scheduleApprovalPoll(seq) {
+    if (!state.sending || seq !== state.approvalPollSeq) { return; }
+    state.approvalTimer = setTimeout(function () {
+      state.approvalTimer = null;
+      pollApproval(seq);
+    }, APPROVAL_POLL_MS);
+  }
+
+  function pollApproval(seq) {
+    if (!state.sending || seq !== state.approvalPollSeq) { return; }
+    var sessionId = state.currentId;
+    if (!sessionId) { scheduleApprovalPoll(seq); return; }
+    return api('GET', approvalPath(sessionId)).then(function (data) {
+      if (!state.sending || seq !== state.approvalPollSeq) { return; }
+      applyPendingApproval(data && data.pending ? data.pending : null);
+      scheduleApprovalPoll(seq);
+    }).catch(function (err) {
+      if (!state.sending || seq !== state.approvalPollSeq) { return; }
+      if (err && err.code === 'HOST_LOCKED') { return; }
+      // A transient poll error must not freeze the composer: keep polling.
+      scheduleApprovalPoll(seq);
+    });
+  }
+
+  function applyPendingApproval(pending) {
+    if (state.approvalSubmitting) { return; }
+    if (!pending) {
+      if (state.approval) {
+        state.approval = null;
+        renderApproval();
+      }
+      return;
+    }
+    if (state.approval && state.approval.id === pending.id) { return; }
+    state.approval = pending;
+    if (els.approvalMessage) { hideAlert(els.approvalMessage); }
+    renderApproval();
+  }
+
+  function startApprovalPolling() {
+    stopApprovalPolling();
+    if (state.sending) { scheduleApprovalPoll(state.approvalPollSeq); }
+  }
+
+  function decideApproval(approve) {
+    if (!state.sending || !state.approval || state.approvalSubmitting) { return; }
+    var sessionId = state.currentId;
+    if (!sessionId) { return; }
+    var approval = state.approval;
+    state.approvalSubmitting = true;
+    if (els.approvalMessage) { hideAlert(els.approvalMessage); }
+    updateApprovalButtons();
+    return api('POST', approvalPath(sessionId), { id: approval.id, approve: !!approve }).then(function () {
+      if (state.currentId !== sessionId) { return; }
+      state.approvalSubmitting = false;
+      if (state.approval && state.approval.id === approval.id) { state.approval = null; }
+      renderApproval();
+    }).catch(function (err) {
+      if (state.locked || (err && err.code === 'HOST_LOCKED')) { state.approvalSubmitting = false; return; }
+      state.approvalSubmitting = false;
+      if (err && err.code === 'CONFLICT') {
+        if (state.approval && state.approval.id === approval.id) { state.approval = null; }
+        renderApproval();
+        showAlert(els.chatError, 'approval.stale');
+        return;
+      }
+      if (state.approval && state.approval.id === approval.id) {
+        updateApprovalButtons();
+        showAlert(els.approvalMessage, 'approval.failed', { message: formatError(err) });
+      }
+    });
+  }
+
   function handleSend() {
+    if (state.approval) { return; }
     if (state.sending) { return handleSteer(); }
     var text = els.input.value.trim();
     if (!text) { return; }
@@ -1450,6 +1603,8 @@
     refreshAlert(els.securityMessage);
     refreshAlert(els.lockMessage);
     refreshAlert(els.unlockError);
+    refreshAlert(els.approvalMessage);
+    renderApproval();
     renderSessions();
     renderMessages();
     updateSendButtonLabel();
@@ -1490,6 +1645,8 @@
     els.passwordSave.addEventListener('click', handlePasswordSave);
     els.passwordRemove.addEventListener('click', handlePasswordRemove);
     els.lockHost.addEventListener('click', lockHostNow);
+    if (els.approvalApprove) { els.approvalApprove.addEventListener('click', function () { decideApproval(true); }); }
+    if (els.approvalReject) { els.approvalReject.addEventListener('click', function () { decideApproval(false); }); }
     els.unlockForm.addEventListener('submit', handleUnlock);
   }
 

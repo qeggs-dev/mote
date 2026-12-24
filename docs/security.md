@@ -1,5 +1,22 @@
 # 安全设置、Host 锁定与数据库加密
 
+> 另见 [workspace-approval.md](workspace-approval.md)：Workspace 边界、逐次工具审批与 shell 工具的**静态检测局限**（不是 OS 级沙箱）。
+
+## Workspace 与外部访问审批
+
+- Host 的工作目录即 **Workspace**（`--workspace DIR`，缺省 cwd；规范化为绝对路径并解析 symlink）。**Workspace 内的操作直接执行**，视为用户已授权；**Workspace 之外的访问必须暂停并请用户审批**。`GET /api/v1/status` 的 `workspace` 字段对所有已认证客户端可见。
+- 边界判定用真实路径：`internal/workspace.Resolve` 解析最长已存在前缀的 symlink；`Within` 用 `filepath.Rel`（Windows 大小写不敏感），绝不做字符串前缀比较；`..`、驱动器相对路径、UNC、绝对路径、symlink 逃逸都被正确归类。文件工具在审批通过后会重新解析目标，目标在审批期间改变则拒绝执行。仍不能完全消除 TOCTOU（检查与真实 I/O 之间）。
+- 每回合一个 `approval.Gate`，经回合 context 传给文件工具、shell 工具，以及**子代理**（子代理的越界调用显示在父会话的审批 UI，子会话的 approval 端点没有 pending）。最多一个 pending；唯一 id；决定只接受一次；过期 id → 409 且不清 pending；无 pending → 409；`approve` 缺省不会被当作 false（400）；ctx 取消清 pending 并中止回合；回合结束 `Close`。拒绝是普通工具错误（`is_error=true`，含 description 与 target），不会自动继续执行；通过后工具才真正执行。**没有 approver 时文件/shell 工具失败关闭（`ErrUnavailable`），不会默认放行。**
+- WebUI：`/api/ui/sessions/{id}/approval` 的 POST 与其他写请求一样要求 `X-Mote-Web: 1` + 同源（缺头/跨源 403 且不触达 Host）、cookie 鉴权；Host bearer 只留在 WebUI 服务端。审批期间 composer 被卡片替换，不能普通输入/发送/插话；按钮提交中禁用、重复点击不会重复 POST；409 清卡片显示过期提示、其他错误保留卡片可重试。轮询网络错误不会清输入或卡死界面。没有 `window.confirm`。
+- CLI：TUI 的审批输入只接受 y/yes/n/no（大小写不敏感）；非法输入不发决定；Esc/Ctrl+C 取消整回合（不是批准）；ANSI/逐行模式待审批时 EOF 取消回合，不把 EOF 当批准。
+- **安全边界（必须诚实）**：
+  1. 文件工具的越界保护是真实路径检查 + 用户审批，不依赖静态猜测。
+  2. shell 工具的**命令文本检测是路径级静态启发式**：只覆盖明显的外部路径/越界/`~`/环境变量/flag 内嵌绝对路径/`cd` 跟踪/symlink 逃逸等常见形式。它**不能抵抗故意混淆**的 shell 表达式（变量拼接、eval、命令替换、脚本内部、编码/解码、PATH 上的程序、复合语句、cmd 延迟展开等），也不是 OS 级沙箱。`Workspace 内` 的 shell 命令可以运行任何用户能运行的程序并访问网络/环境。**审批通过与 Workspace 概念不等于强制隔离**；需要强隔离请使用独立 OS 账户、容器/VM、文件 ACL 或只读挂载。
+  3. shell 子进程环境用 `childenv.Sanitized` 去掉所有继承的 `MOTE_*`（含 `MOTE_HOST_TOKEN`、上下文预算变量），不把 Host bearer 泄漏给被执行的命令；但命令仍继承用户的其他环境变量。
+  4. 审批 UI 只显示 description/tool/action/target/reason/workspace 文本；WebUI 用 `textContent` 写入，无 HTML 注入；Host 错误经 WebUI 转发时仍会脱敏 Host bearer。
+  5. `--workspace` 不改变 Host/Client 自身的访问权限；它只定义“自动授权”的范围与审批的边界。Host 本身仍以启动用户权限运行。
+- 相关测试：`internal/approval`、`internal/workspace`、`internal/tools/files/approval_test.go`、`internal/tools/shell/*_test.go`、`internal/host/approval_test.go`、`internal/clientweb/approval_*_test.go`、`internal/clientcli/approval*_test.go`（见 [workspace-approval.md](workspace-approval.md) 的测试清单）。
+
 WebUI 的「设置」弹窗或 Host API 可以设置一个可选的 Host 密码。**不设置密码时，数据库不加密**，行为与之前相同（仅依赖文件系统/用户账户权限与独占锁）。设置密码后，它同时用于：
 
 1. **锁定 Host**：`POST /api/v1/lock` 成功返回 `{"locked":true}`。锁定状态下除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock` 和 `POST /api/v1/shutdown` 之外的受保护 API 返回 HTTP 423，`error.code = "HOST_LOCKED"`。`GET /api/v1/status` 返回 `locked:true`、`schema_version:0`。

@@ -7,7 +7,7 @@ mote 只有一个可执行文件。`--role` 选择要加载的模块，默认 `s
 | 角色 | 职责 |
 |---|---|
 | Starter | 读参数、只读预检、生成令牌、拉起 Host 与 Client、监督并在结束时清理 |
-| Host | 独占 SQLite 数据库；监听本机 HTTP；运行 Agent 循环与文件工具；保存 append-only 会话日志 |
+| Host | 独占 SQLite 数据库；监听本机 HTTP；运行 Agent 循环、文件工具与 shell 工具；按 Workspace 边界发起用户审批；保存 append-only 会话日志 |
 | CLI Client | 终端交互；配置、会话管理与自然语言对话 |
 | WebUI Client | 内嵌页面的完整聊天客户端；会话、消息、工具活动与配置；同源 cookie 鉴权 |
 
@@ -17,14 +17,14 @@ mote 只有一个可执行文件。`--role` 选择要加载的模块，默认 `s
 
 ```text
 Starter (mote [flags])
-  ├─ Host   (mote --role host --db <absolute path>)
+  ├─ Host   (mote --role host --db <absolute path> --workspace <dir>)
   └─ Client (mote --role client-cli | client-web)
 ```
 
 1. Starter 解析参数并解析规范化数据库绝对路径。
 2. Starter 做只读预检：不存在则允许新建；已存在则检查 SQLite 头、application_id、元数据与 schema 版本、是否能取得独占权。失败立即返回，不启动任何子进程。
 3. Starter 生成 32 字节随机临时令牌（64 位十六进制）。
-4. Starter 拉起 Host：只传 `--role host` 与 `--db <path>`，令牌通过环境变量 `MOTE_HOST_TOKEN` 传入。
+4. Starter 拉起 Host：传 `--role host`、`--db <path>` 与 `--workspace <绝对路径>`（顶层 `--workspace DIR`，缺省为当前目录）；令牌通过环境变量 `MOTE_HOST_TOKEN` 传入。
 5. Host 打开并独占数据库（必要时把旧 schema 迁移到 v3），绑定 `127.0.0.1:0`，开始服务后在 stdout 打印一行就绪 JSON：
 
    ```json
@@ -36,7 +36,7 @@ Starter (mote [flags])
 7. Starter 拉起每个选定的 Client，只传 `--role client-cli` 或 `--role client-web`，通过环境变量传 `MOTE_HOST_URL` 与 `MOTE_HOST_TOKEN`；CLI 的交互界面开关 `--cli-vim` 也经环境变量 `MOTE_CLI_VIM=1/0` 传递（见 `docs/cli.md`）。
 8. 所有 Client 正常结束后，Starter 调用 `POST /api/v1/shutdown`，等 Host 优雅退出后关闭数据库；若 Client 失败或超时，Starter 终止剩余进程并返回结构化错误。
 
-所有子进程继承 Starter 的 cwd。Starter 创建子进程环境时会先删除继承的 `MOTE_*` 变量再写入本次实例的值，避免外部预置的旧令牌污染实例。
+所有子进程继承 Starter 的 cwd；Workspace 缺省就是该目录，可用 `--workspace DIR` 指向别的目录（Host 在 `/api/v1/status` 的 `workspace` 字段、CLI 启动摘要与 WebUI 状态条显示规范路径）。Starter 创建子进程环境时会先删除继承的 `MOTE_*` 变量再写入本次实例的值，避免外部预置的旧令牌污染实例；shell 工具的子进程也使用 `childenv.Sanitized`，同样拿不到任何 `MOTE_*`/Host token。
 
 ### 就绪与退出
 
@@ -52,9 +52,9 @@ Starter (mote [flags])
 Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
 
 1. 从 SQLite `settings` 读取 `llm.base_url`、`llm.model`、`llm.api_key`；缺失或为空时返回 `CONFIG_REQUIRED`。
-2. 按配置用 `internal/llm/{openai,anthropic,gemini}` 创建 Provider（非流式），注册四个文件工具 + `subagent` 共五个工具；读取当前模型的 per-model profile（`context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning`，默认 128000 / 上限 75% / 100 / false，未显式配置的 limit/threshold 可回退 `MOTE_CONTEXT_LIMIT_TOKENS` / `MOTE_COMPACT_AFTER_TOKENS`），再构造 `internal/agent.Agent`。
+2. 先注册本回合的 `activeTurn` 与审批 gate 并把 gate 放进回合 ctx，然后按配置用 `internal/llm/{openai,anthropic,gemini}` 创建 Provider（非流式），注册四个文件工具 + `shell` + `subagent` 共六个工具；读取当前模型的 per-model profile（`context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning`，默认 128000 / 上限 75% / 100 / false，未显式配置的 limit/threshold 可回退 `MOTE_CONTEXT_LIMIT_TOKENS` / `MOTE_COMPACT_AFTER_TOKENS`），再构造 `internal/agent.Agent`。
 3. Agent 向 append-only `session_log` 追加 `user/message`，用 `ListModelMessagesWithReasoning` 加载可见投影（默认请求构造时仍按 `SendReasoning` 脱敏）。每次主 Provider 调用前检查上下文预算：达到阈值时先对旧前缀做无工具摘要，再将摘要作为 **User** 消息向主模型真实请求 `Got It` 确认，系统填入 User `Continue the task.`，并保存为含安全保留尾段的 Compaction 边界，然后继续工具循环。
-4. 响应追加为 `assistant/message`（含 `content`、`reasoning`、`tool_calls`、`finish_reason`、`usage` 与该次 Provider 调用耗时 `duration_ms`；`usage.cache_hit_tokens` 记录缓存命中 token）。有工具调用时，为每个 call 追加 `tool/call`，执行（文件工具或 `subagent`）后追加 `tool/result`，再把工具结果加入可见历史进入下一轮；未知工具、非法参数或工具错误会写回 `error: ...` 并标为 `is_error`。
+4. 响应追加为 `assistant/message`（含 `content`、`reasoning`、`tool_calls`、`finish_reason`、`usage` 与该次 Provider 调用耗时 `duration_ms`；`usage.cache_hit_tokens` 记录缓存命中 token）。有工具调用时，为每个 call 追加 `tool/call`，执行（文件工具、`shell` 或 `subagent`）后追加 `tool/result`，再把工具结果加入可见历史进入下一轮；未知工具、非法参数或工具错误会写回 `error: ...` 并标为 `is_error`。
 5. 模型给出没有工具调用的回答后，返回最终文本、步数、工具调用次数、压缩次数、usage 与完整消息列表；其中 `messages` 是默认 reasoning-free 的模型可见投影（从最新压缩边界开始），`entries` 是完整 append-only 日志。`usage` 包括摘要与 ack 确认调用；`steps` 只计主任务 assistant 步数。
 
 思维链始终存在 `assistant/message` 的日志数据里；默认不进入下一轮 Provider 请求。某模型的 `send_reasoning=true` 时才按协议回传（OpenAI `reasoning_content`；Anthropic 普通 assistant text block；Gemini `thought` part，见 [llm.md](llm.md)）。完整事件类型、审计查询和迁移细节见 [session-log.md](session-log.md)；压缩边界字段、握手、安全 tail、估算和失败语义见 [context-compaction.md](context-compaction.md)。
@@ -63,9 +63,13 @@ Host 收到 `POST /api/v1/sessions/{id}/messages` 后：
 
 每个工具调用必须带必填的 `description` 操作描述（非空、单行、最多 500 字符；英文参数说明，校验由 `internal/tool.RequireDescription` 统一提供）。Agent 会把有效描述以 `Purpose: <description>` 行放进工具结果（成功和工具错误都带），再进入会话日志与下一轮模型历史；UI 的折叠摘要直接展示该描述。详见 [tools.md](tools.md)。
 
-### 文件工具
+### Workspace、审批、文件与 shell 工具
 
-Host 以进程 cwd 为 root 构造 `internal/tools/files.Toolkit`，提供四个文件工具：`list_dir`、`read_file`、`write_file`、`edit_file`。它们拒绝 `..` 越界、root 外绝对路径与指向 root 外的符号链接；写入使用同目录临时文件 + rename，并保留既有权限位。父 Agent 的 registry 还包含 `subagent`，共五个工具；子代理的 registry 只有这四个文件工具。详见 [tools.md](tools.md)。
+**Workspace** 是 Host 的工作目录（`--workspace DIR`，缺省 cwd）。Workspace 内的操作直接执行；解析后的目标落在 Workspace 外时，工具通过 `internal/approval` 的每回合 gate 发起审批（`ApprovalRequest`：tool / description / action / target / reason / workspace），并阻塞在回合 ctx 上。Gate 保证每回合最多一个 pending、决定带唯一 id 且只接受一次；拒绝成为带 description/target 的普通工具错误，ctx 取消则中止回合。gate 经 context 传给文件工具、shell 工具和子代理（子代理调用也显示在父会话审批 UI）。
+
+Host 以 Workspace 为 root 构造 `internal/tools/files.Toolkit`，提供四个文件工具：`list_dir`、`read_file`、`write_file`、`edit_file`。Workspace 内（含最终解析回内部的绝对/`..` 路径）直接执行；外部目标（含 symlink 逃逸）先审批，通过后重新解析目标并执行，拒绝不执行。写入使用同目录临时文件 + rename，并保留既有权限位。
+
+`internal/tools/shell` 提供 `shell`（必填 `description`、`command`，可选 `cwd`、`timeout_seconds`）：Windows 用 `cmd.exe /d /s /c`，Unix 用 `/bin/sh -c`，默认 30s/最大 300s、每流 64 KiB 输出上限、超时杀进程树（Windows Job Object / Unix 进程组），环境去掉所有 `MOTE_*`。`cwd` 越界或命令文本静态命中外部路径（绝对路径、`..` 越界、`~`、环境变量、flag 内嵌绝对路径、symlink 逃逸等）时先审批；**这是路径级静态启发式，不是 OS 级沙箱**（不能抵抗故意混淆的 shell 表达式，详见 [workspace-approval.md](workspace-approval.md)）。父 Agent 的 registry 包含四个文件工具 + `shell` + `subagent` 共六个工具；子代理只有四个文件工具。详见 [tools.md](tools.md) 与 [workspace-approval.md](workspace-approval.md)。
 
 ### 自动上下文压缩
 
@@ -79,7 +83,7 @@ Host 以进程 cwd 为 root 构造 `internal/tools/files.Toolkit`，提供四个
 
 WebUI 在输入区下方用 `entries` 聚合显示当前会话的轮/步、平均 tok/s、输入与缓存命中率、总计与最近上下文 token 的统计栏（`#stats-bar`，本地化、亮暗主题一致）。
 
-`internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面用 `entries` 渲染日志：思维链默认折叠为单行预览（换行折叠为空格，显示下一行开头；超宽省略），展开显示保留换行的多行原文；同一工具调用的参数与结果放进同一个默认折叠的卡片组（更单调、直角），展开可看原文。 另有会话列表/新建/切换、LLM 配置表单（含三项数字上下文输入和 `send_reasoning` 开关、逐模型保存与帮助/校验）；`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。详见 [webui.md](webui.md)。
+`internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面用 `entries` 渲染日志：思维链默认折叠为单行预览（换行折叠为空格，显示下一行开头；超宽省略），展开显示保留换行的多行原文；同一工具调用的参数与结果放进同一个默认折叠的卡片组（更单调、直角），展开可看原文。 另有会话列表/新建/切换、LLM 配置表单（含三项数字上下文输入和 `send_reasoning` 开关、逐模型保存与帮助/校验）；`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。发送回合进行中轮询 approval：有待审批时输入区被**审批卡片**替换（description、工具、action、target、reason、workspace 与「审批通过」「审批拒绝」按钮），通过同源 proxy 发决定，随后恢复输入区。状态条显示 Host `workspace`。详见 [webui.md](webui.md) 与 [workspace-approval.md](workspace-approval.md)。
 
 ### 配置与存储
 
@@ -94,6 +98,7 @@ WebUI 在输入区下方用 `entries` 聚合显示当前会话的轮/步、平�
 | `MOTE_HOST_TOKEN` | Host、Client | 本次实例的临时 Bearer 令牌；只从环境读取，不写盘、不进日志 |
 | `MOTE_HOST_URL` | Client | Host 的 `http://127.0.0.1:<port>`，Host 就绪后由 Starter 填入 |
 | `MOTE_CONTEXT_LIMIT_TOKENS` | Host（由 Starter 白名单透传） | 可选上下文预算回退，正整数，≤4,000,000；仅对未显式设置该字段的模型生效；无效值使配置/对话请求返回 400 `CONFIG_REQUIRED` |
+| `MOTE_*`（其他） | 任何 shell 工具的 `cmd`/`sh` 子进程 | 一律由 `childenv.Sanitized` 删除，绝不泄漏 Host bearer 等 |
 | `MOTE_COMPACT_AFTER_TOKENS` | Host（由 Starter 白名单透传） | 可选压缩阈值回退，正整数；仅对未显式设置阈值的模型生效，同时设置 env 上限时不得超过它 |
 
 除这些变量（以及仅 CLI 使用的 `MOTE_CLI_VIM`）外，Starter 不把自身的其他 `MOTE_*` 环境泄漏给子进程；两个预算变量只传给 Host，不传给 Client。
@@ -127,7 +132,10 @@ internal/llm/         Provider 无关的消息/工具/请求类型（含 reasoni
 internal/sessionlog/  会话日志事件结构、类型校验与 model-visible 投影
 internal/llm/openai/  OpenAI 兼容 /chat/completions Provider
 internal/tool/        Tool 与 Registry 接口
-internal/tools/files/ 文件读取、写入、编辑工具
+internal/approval/     每回合审批 gate、请求/决定、context Approver
+internal/workspace/    Workspace 规范化、包含判定（Windows 大小写）与 symlink 感知的路径解析
+internal/tools/files/ 文件读取、写入、编辑工具（Workspace 外先审批）
+internal/tools/shell/ shell 工具：静态外部路径扫描、执行、超时/截断/进程树清理
 internal/tools/subagent/ subagent 委派工具（schema、校验、回调）
 internal/agent/      带工具调用的 Agent 循环、上下文预算/自动压缩与注册表
 internal/mcp/        MCP stdio 客户端（库，尚未接入 Host）

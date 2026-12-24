@@ -187,6 +187,35 @@ func (c *Client) SteerMessage(ctx context.Context, sessionID, text string) (wire
 	return out, err
 }
 
+// ApprovalPollTimeout is the per-request timeout clients should apply to a
+// pending-approval poll when their context has no earlier deadline.
+const ApprovalPollTimeout = 5 * time.Second
+
+// GetApproval reads the active turn's pending approval for sessionID. The
+// Host returns {"pending":null} when there is no pending request.
+func (c *Client) GetApproval(ctx context.Context, sessionID string) (wire.ApprovalResponse, error) {
+	var out wire.ApprovalResponse
+	path := "/api/v1/sessions/" + url.PathEscape(sessionID) + "/approval"
+	err := c.do(ctx, http.MethodGet, path, true, &out)
+	return out, err
+}
+
+// DecideApproval posts approve/reject for the pending approval identified by
+// id. A stale id or no pending request is the Host CONFLICT error (HTTP 409).
+func (c *Client) DecideApproval(ctx context.Context, sessionID, id string, approve bool) (wire.ApprovalDecisionResponse, error) {
+	var out wire.ApprovalDecisionResponse
+	path := "/api/v1/sessions/" + url.PathEscape(sessionID) + "/approval"
+	answer := approve
+	err := c.request(ctx, http.MethodPost, path, true, wire.ApprovalDecisionRequest{ID: id, Approve: &answer}, &out)
+	return out, err
+}
+
+// ApprovalContext bounds an approval poll/decision call with the standard
+// per-request timeout unless the parent already has an earlier deadline.
+func ApprovalContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(parent, ApprovalPollTimeout)
+}
+
 // ExportSession reads the portable session-log export document.
 func (c *Client) ExportSession(ctx context.Context, sessionID string) (wire.SessionExport, error) {
 	var out wire.SessionExport

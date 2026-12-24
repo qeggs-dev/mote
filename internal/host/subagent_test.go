@@ -105,8 +105,8 @@ func TestHostSubagentRunsFreshChildSessionWithFileToolsOnly(t *testing.T) {
 			if len(msgs) != 2 || msgs[0]["role"] != "system" || msgs[0]["content"] != parentSystem || msgs[1]["role"] != "user" || msgs[1]["content"] != parentPrompt {
 				t.Errorf("parent first request = %+v", msgs)
 			}
-			if len(names) != 5 || !requestToolNamesContain(names, "list_dir", "read_file", "write_file", "edit_file", "subagent") {
-				t.Errorf("parent tools = %v, want four file tools + subagent", names)
+			if len(names) != 6 || !requestToolNamesContain(names, "list_dir", "read_file", "write_file", "edit_file", "shell", "subagent") {
+				t.Errorf("parent tools = %v, want four file tools + shell + subagent", names)
 			}
 			writeFakeOpenAIResponse(w, fakeOpenAIToolCallResponse("call_parent_delegate", "subagent", string(parentToolArgs), 10, 5))
 		case 2: // child, fresh context
@@ -140,7 +140,7 @@ func TestHostSubagentRunsFreshChildSessionWithFileToolsOnly(t *testing.T) {
 			}
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse(childReport, 2000, 20))
 		case 4: // parent, after subagent tool result
-			if len(msgs) != 4 || len(names) != 5 || !requestToolNamesContain(names, "subagent") {
+			if len(msgs) != 4 || len(names) != 6 || !requestToolNamesContain(names, "subagent") {
 				t.Errorf("parent second request = %d msgs, tools=%v", len(msgs), names)
 			}
 			if len(msgs) == 4 {
@@ -461,7 +461,7 @@ func TestHostSubagentInheritsCompactionBudget(t *testing.T) {
 			}
 			writeFakeOpenAIResponse(w, fakeOpenAITextResponse("CHILD_FINAL", 50, 10))
 		case 6:
-			if len(names) != 5 || !requestToolNamesContain(names, "subagent") {
+			if len(names) != 6 || !requestToolNamesContain(names, "subagent") {
 				t.Errorf("parent second request tools = %v, want subagent again", names)
 			}
 			msgs := openAIRequestMessages(decoded)

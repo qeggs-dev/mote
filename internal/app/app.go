@@ -32,6 +32,8 @@ Usage:
 
 Flags:
   --db PATH       SQLite database file (default "mote.db", relative to cwd)
+  --workspace DIR Host workspace (default: current directory). Operations inside it
+                  run freely; anything outside needs user approval.
   --client LIST   Clients to start: cli, web, cli,web, or none (default "cli")
   --role ROLE     Module to load: starter (default), host, client-cli, client-web
   --cli-mode MODE  CLI interface: tui (default full-screen conversational prompt
@@ -67,6 +69,8 @@ Interactive prompt (TTY, default tui):
   NORMAL ':': :sessions :new [title] :use ID :history :export [file] :config
               :status :version :help :quit :tools :expand N|all :collapse N|all :toggle N|all
   Tool calls fold to "→ [N] tool · description"; :expand N shows full args/result.
+  Workspace: outside-workspace operations pause for approval in the input area
+  (type y/yes or n/no, case-insensitive, then Enter; Esc/Ctrl+C cancels the turn).
   Full keymap and details: docs/cli.md
 
 ANSI mode (--cli-mode=ansi / --cli-vim=false / MOTE_CLI_MODE=ansi):
@@ -175,6 +179,7 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 	fs.SetOutput(io.Discard)
 	role := fs.String("role", "starter", "module to load")
 	dbPath := fs.String("db", "mote.db", "SQLite database file")
+	workspace := fs.String("workspace", "", "Host workspace directory (default: current directory)")
 	clientList := fs.String("client", "cli", "clients to launch")
 	showVersion := fs.Bool("version", false, "print version")
 	cliVim := fs.Bool("cli-vim", true, "interactive conversational prompt with normal/insert modal editing (false = classic line mode)")
@@ -218,6 +223,7 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 		}
 		return starter.Run(ctx, starter.Options{
 			DBPath:        *dbPath,
+			Workspace:     *workspace,
 			Clients:       clients,
 			Stdin:         streams.Stdin,
 			Stdout:        streams.Stdout,
@@ -228,10 +234,11 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 		})
 	case "host":
 		return host.Run(ctx, host.Options{
-			DBPath: *dbPath,
-			Token:  os.Getenv("MOTE_HOST_TOKEN"),
-			Stdout: streams.Stdout,
-			Stderr: streams.Stderr,
+			DBPath:    *dbPath,
+			Workspace: *workspace,
+			Token:     os.Getenv("MOTE_HOST_TOKEN"),
+			Stdout:    streams.Stdout,
+			Stderr:    streams.Stderr,
 		})
 	case "client-cli":
 		mode, err := resolveCLIMode(*cliMode, cliModeSet, *cliVim, cliVimSet, os.Getenv("MOTE_CLI_MODE"), os.Getenv("MOTE_CLI_VIM"))

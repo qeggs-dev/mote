@@ -399,3 +399,42 @@ pre {
   .session-list { padding: 8px; }
   .sidebar-foot { padding: 8px 12px; }
 }
+
+/* ---- approval card (replaces the composer while a turn waits) ---- */
+.approval-card {
+  border: 1px solid var(--border, #c9ced6);
+  border-top: 3px solid #d9822b;
+  border-radius: 6px;
+  background: var(--panel, #fff);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+}
+.approval-card[hidden] { display: none; }
+.composer[hidden] { display: none; }
+.approval-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; }
+.approval-badge {
+  flex: none;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  border-radius: 4px;
+  color: #7a3e00;
+  background: #ffe7bf;
+}
+.approval-description { font-size: 16px; font-weight: 650; line-height: 1.4; overflow-wrap: anywhere; }
+.approval-meta { display: grid; gap: 6px; margin: 0; }
+.approval-meta > div { display: grid; grid-template-columns: 5.5em minmax(0, 1fr); gap: 8px; align-items: start; }
+.approval-meta dt { color: var(--muted, #667085); font-size: 12px; padding-top: 2px; }
+.approval-meta dd { margin: 0; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.approval-meta code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval-message { margin: 0; font-size: 13px; color: #b42318; }
+.approval-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.approval-actions .btn { min-width: 7.5em; }
+.approval-actions .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+html[data-theme="dark"] .approval-card { background: #1b1f27; border-color: #3a4150; }
+html[data-theme="dark"] .approval-badge { color: #ffd8a8; background: #5a3a12; }
+html[data-theme="dark"] .approval-message { color: #ff9c8f; }

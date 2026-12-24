@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/qeggs-dev/mote/internal/agent"
+	"github.com/qeggs-dev/mote/internal/approval"
 	"github.com/qeggs-dev/mote/internal/auth"
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/llm"
@@ -22,14 +23,17 @@ import (
 	"github.com/qeggs-dev/mote/internal/llm/openai"
 	"github.com/qeggs-dev/mote/internal/sessionlog"
 	"github.com/qeggs-dev/mote/internal/store"
+	"github.com/qeggs-dev/mote/internal/tool"
 	"github.com/qeggs-dev/mote/internal/tools/files"
+	"github.com/qeggs-dev/mote/internal/tools/shell"
 	"github.com/qeggs-dev/mote/internal/version"
 	"github.com/qeggs-dev/mote/internal/wire"
+	"github.com/qeggs-dev/mote/internal/workspace"
 )
 
 const defaultMaxSteps = 16
 
-const defaultSystemPrompt = "You are mote, a small local coding agent running in a workspace directory. Use the provided tools to inspect and edit files inside that workspace. Read before editing, keep changes focused, and briefly report what you changed. Every tool call must include a non-empty, single-line `description` parameter stating the purpose of that call (max 500 characters); tool results begin with a Purpose line. Paths outside the workspace are not accessible."
+const defaultSystemPrompt = "You are mote, a small local coding agent running in a workspace directory. Use the provided tools to inspect and edit files and run shell commands inside that workspace. Read before editing, keep changes focused, and briefly report what you changed. Every tool call must include a non-empty, single-line `description` parameter stating the purpose of that call (max 500 characters); tool results begin with a Purpose line. Operations inside the workspace are pre-authorized. Accessing anything outside the workspace requires user approval: explain why in the description and target the exact path or command. A denied approval is a tool error; revise your plan instead of trying to bypass it."
 
 type api struct {
 	token        string
@@ -58,6 +62,7 @@ type activeTurn struct {
 	mu     sync.Mutex
 	closed bool
 	steer  chan string
+	gate   *approval.Gate
 }
 
 func newAPI(st *store.Store, token string, startedAt time.Time) *api {
@@ -69,7 +74,9 @@ func newAPI(st *store.Store, token string, startedAt time.Time) *api {
 }
 
 func newAPIWithWorkdir(st *store.Store, token string, startedAt time.Time, workdir string) *api {
-	if abs, err := filepath.Abs(workdir); err == nil {
+	if resolved, err := workspace.Canonical(workdir); err == nil {
+		workdir = resolved
+	} else if abs, err := filepath.Abs(workdir); err == nil {
 		workdir = abs
 	}
 	a := &api{
@@ -204,6 +211,15 @@ func (a *api) routeSession(w http.ResponseWriter, r *http.Request, id, sub strin
 		default:
 			methodNotAllowed(w, "GET, POST")
 		}
+	case "approval":
+		switch r.Method {
+		case http.MethodGet:
+			a.protect(a.handleGetApproval(id)).ServeHTTP(w, r)
+		case http.MethodPost:
+			a.protect(a.handleDecideApproval(id)).ServeHTTP(w, r)
+		default:
+			methodNotAllowed(w, "GET, POST")
+		}
 	case "steer":
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, http.MethodPost)
@@ -283,6 +299,7 @@ func (a *api) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		Protocol:      version.Current,
 		SchemaVersion: schema,
 		Locked:        a.locked,
+		Workspace:     a.workdir,
 	})
 }
 
@@ -618,7 +635,8 @@ func (a *api) buildAgent(ctx context.Context) (*agent.Agent, error) {
 	}
 	fileTools := files.New(a.workdir).Tools()
 	fileRegistry := agent.NewRegistry(fileTools...)
-	parentTools := append(fileTools, a.buildSubagentTool(prov, fileRegistry, systemPrompt, budget))
+	parentTools := append(append([]tool.Tool{}, fileTools...), shell.New(a.workdir))
+	parentTools = append(parentTools, a.buildSubagentTool(prov, fileRegistry, systemPrompt, budget))
 	registry := agent.NewRegistry(parentTools...)
 	keepRecent := budget.KeepRecentMessages
 	return agent.New(agent.Options{
@@ -652,14 +670,18 @@ func (a *api) sendMessage(id string) http.HandlerFunc {
 		}
 		a.turnMu.Lock()
 		defer a.turnMu.Unlock()
-		ctx := r.Context()
+		// Register the turn (and its approval gate) before building the agent so
+		// every tool call during this turn, including subagent calls, resolves
+		// the same per-turn approver from its context. turnMu still serializes
+		// turns globally.
+		turn := a.registerTurn(id)
+		defer a.unregisterTurn(id, turn)
+		ctx := approval.WithApprover(r.Context(), turn.gate)
 		ag, err := a.buildAgent(ctx)
 		if err != nil {
 			writeFailure(w, err)
 			return
 		}
-		turn := a.registerTurn(id)
-		defer a.unregisterTurn(id, turn)
 		result, err := ag.SendWithSteer(ctx, id, text, turn.steer)
 		if err != nil {
 			writeFailure(w, err)

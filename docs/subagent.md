@@ -20,10 +20,10 @@ JSON Schema 的 `required` 为 `["description", "prompt"]`，`additionalProperti
 
 ## 执行语义
 
-1. 父 Agent 自己的 registry 有四个文件工具 + `subagent` 共五个工具。
+1. 父 Agent 自己的 registry 有四个文件工具 + `shell` + `subagent` 共六个工具。
 2. `subagent.Execute` 校验参数后回调 Host 闭包；回调直接用当前轮构建好的 Provider、Store 与文件工具 registry，**不经过 Host HTTP，也不获取 `host.turnMu`**，所以不会与父回合的全局锁死锁。
 3. Host 在共享 Store 中 `CreateSession` 一个新会话，标题为 `Subagent: <name>`；`name` 省略时为 `Subagent: <prompt 的简短单行摘要>`。该 session 与普通会话完全同构，出现在 `GET /api/v1/sessions` 与 WebUI 会话列表，可由用户切换、看历史、导出。
-4. 子 Agent 用相同 Provider/Store 和同一个以 Host 工作目录为 root 的文件工具集合，系统提示为「父系统提示 + 子代理角色说明」：明确它是受委托的子代理、拥有全新上下文、仅文件工具、不能向用户提问也不能再委派，完成任务后给简短报告。
+4. 子 Agent 用相同 Provider/Store 和同一个以 Host Workspace 为 root 的文件工具集合（仍是四个文件工具，**不含 `shell`**），系统提示为「父系统提示 + 子代理角色说明」：明确它是受委托的子代理、拥有全新上下文、仅文件工具、不能向用户提问也不能再委派，完成任务后给简短报告。它沿用父调用传入的 ctx，**继承父回合的审批 gate**：子的越界文件调用会阻塞在同一个 gate 上，待审批请求显示在**父会话**的 approval 端点/UI 上（子 session 的 approval 端点为 `pending:null`），决定也只从父会话提交。
 5. 子 Agent 从全新上下文运行普通 `Agent.Send`（同一 `MaxSteps=16`、相同的每模型上下文预算：limit / threshold / keep_recent_messages / send_reasoning），把 `prompt` 作为全新 session 的第一条 user 消息。子调用同步串行完成；若子在回合中触发压缩，也走与父相同的摘要 -> User `Got It` 握手 -> `Continue the task.` 流程。
 6. 成功后工具结果格式为：
 
@@ -42,11 +42,11 @@ JSON Schema 的 `required` 为 `["description", "prompt"]`，`additionalProperti
 
 - 子 session 只有自己的 `user/message`、`assistant/message`、`tool/call`、`tool/result` 等日志；不会复制父 session 的历史，父也不复制子日志。父的模型只看到 `subagent` 工具结果里的 child session id 与最终报告，不会直接看到子代理每次文件工具调用的原文。
 - 子 session 的 `system/message`（如自动压缩握手边界）、完整 reasoning 与 usage 都在子日志中，按 [session-log.md](session-log.md) 的同一规则投影；`send_reasoning=true` 时子代理的后续 Provider 请求也会按 [llm.md](llm.md) 回传其之前的 reasoning（不包含父的 reasoning，因上下文独立）。
-- 父子共享工作时目录和文件工具的安全边界（相对 root、禁止越界/符号链接外逃）；子修改对父及用户可见。
+- 父子共享 Workspace 和文件工具的边界：Workspace 内直接执行；Workspace 外（含 symlink 逃逸）先经父回合 gate 审批，子与父使用同一 `approval.Gate`。子代理没有 `shell` 工具；它修改的文件对父及用户可见。
 
 ### 一跳限制
 
-子 Agent 的 registry **只有** `list_dir`、`read_file`、`write_file`、`edit_file`，不含 `subagent`，因此不会递归委派。父调用参数中的 `name`/`prompt` 不会让子获得委派工具；若子在无工具的情况下尝试 `subagent`，会得到普通未知工具错误。
+子 Agent 的 registry **只有** `list_dir`、`read_file`、`write_file`、`edit_file`，不含 `shell` 也不含 `subagent`，因此不会递归委派或执行命令。父调用参数中的 `name`/`prompt` 不会让子获得委派工具；若子在无工具的情况下尝试 `subagent`，会得到普通未知工具错误。
 
 ## 用量口径
 
