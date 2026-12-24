@@ -128,8 +128,8 @@ func TestStarterCLIEndToEnd(t *testing.T) {
 			t.Errorf("CLI output missing %q:\n%s", want, res.stdout)
 		}
 	}
-	if strings.TrimSpace(res.stderr) != "" {
-		t.Errorf("stderr should be empty on a clean run: %s", res.stderr)
+	if !strings.Contains(res.stderr, "__  __") || !strings.Contains(res.stderr, "mote - a small local coding agent") {
+		t.Errorf("Host startup banner missing from stderr on clean run: %s", res.stderr)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {

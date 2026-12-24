@@ -121,3 +121,5 @@ internal/tools/files/ 文件读取、写入、编辑工具
 internal/agent/      带工具调用的 Agent 循环与注册表
 internal/mcp/        MCP stdio 客户端（库，尚未接入 Host）
 ```
+
+Host 在成功绑定回环监听并写出 ready JSON 行后，会向 stderr 打印 ASCII MOTE 字符画与 `mote - a small local coding agent` 标语；Starter 的 `switchWriter` 在确认 Host 就绪后把启动期 stderr 缓冲刷到控制台。stdout 仍严格保持单行 ready JSON，不被字符画污染。

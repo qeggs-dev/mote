@@ -44,7 +44,16 @@ func (w *switchWriter) Write(p []byte) (int, error) {
 func (w *switchWriter) PassTo(dst io.Writer) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.dst != nil {
+		return
+	}
 	w.dst = dst
+	if dst != nil && w.buf.Len() > 0 {
+		// Startup stderr (including the Host banner) was captured only to keep
+		// it quiet on failures. Once the Host is confirmed ready, forward it so
+		// the interactive console sees the banner and startup notes.
+		_, _ = dst.Write(w.buf.Bytes())
+	}
 }
 
 func (w *switchWriter) Captured() []byte {

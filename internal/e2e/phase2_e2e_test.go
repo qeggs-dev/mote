@@ -60,8 +60,8 @@ func TestAgentEditsWorkspaceFileThroughCLI(t *testing.T) {
 	if strings.Contains(res.stdout, "sk-e2e-test") || strings.Contains(res.stderr, "sk-e2e-test") {
 		t.Fatal("CLI output leaked the API key")
 	}
-	if strings.TrimSpace(res.stderr) != "" {
-		t.Fatalf("unexpected stderr: %s", res.stderr)
+	if !strings.Contains(res.stderr, "__  __") || !strings.Contains(res.stderr, "mote - a small local coding agent") {
+		t.Fatalf("Host startup banner missing from stderr: %s", res.stderr)
 	}
 	after, err := os.ReadFile(target)
 	if err != nil || string(after) != "hello mote\n" {

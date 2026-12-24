@@ -6,7 +6,7 @@ mote 用 Go 编写：同一个二进制按 `--role` 参数加载 Starter、Host�
 
 ## 当前能力
 
-- 单一可执行文件；`--role` 选择模块，默认是 Starter。
+- 单一可执行文件；`--role` 选择模块，默认是 Starter。Host 成功就绪后会在控制台（stderr）打印一块 ASCII **MOTE** 字符画，stdout 仍只输出机器可读的 ready JSON 行。
 - Starter 只读预检数据库（非 SQLite、版本不兼容、被占用等立即返回稳定错误码），再生成临时令牌并拉起 Host 与 Client。
 - Host 独占 SQLite，公开 `GET /version`，其余接口要求 Bearer 令牌与协议版本头。
 - **Agent 核心**：OpenAI 兼容 `/chat/completions` Provider、受限的工具调用循环、会话持久化；配置（base URL、模型、API Key）存储在 SQLite 中。

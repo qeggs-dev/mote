@@ -40,7 +40,7 @@ func TestSwitchWriterCapturesThenPasses(t *testing.T) {
 	var dst bytes.Buffer
 	w.PassTo(&dst)
 	_, _ = w.Write([]byte("live"))
-	if dst.String() != "live" || string(w.Captured()) != "abc" {
+	if dst.String() != "abclive" || string(w.Captured()) != "abc" {
 		t.Fatalf("pass-through = %q captured = %q", dst.String(), w.Captured())
 	}
 }

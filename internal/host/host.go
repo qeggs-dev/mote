@@ -90,6 +90,7 @@ func Run(ctx context.Context, opts Options) error {
 		_ = srv.Close()
 		return failure.Wrap(failure.HostStartFailed, err, "write ready message")
 	}
+	writeHostBanner(opts.Stderr)
 
 	var runErr error
 	select {
