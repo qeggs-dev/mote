@@ -104,7 +104,7 @@ func TestRenderSlashMenuAndModes(t *testing.T) {
 	u.pendingText = "hello"
 	raw := u.renderFrame()
 	plain = stripANSI(raw)
-	for _, want := range []string{"Thinking…", "Esc / Ctrl+C 中断", "等待回复中"} {
+	for _, want := range []string{"思考中…", "Esc / Ctrl+C 中断", "等待回复中"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("busy frame missing %q\n%s", want, plain)
 		}

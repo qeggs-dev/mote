@@ -124,7 +124,7 @@ func (u *vimUI) layout() frameLayout {
 
 	sug := 0
 	if !approvalMode && !u.showHelp && !u.colon {
-		matches := len(slashMatches(u.buf.String()))
+		matches := len(slashMatchesFor(u.lang, u.buf.String()))
 		maxSug := h/2 - 1
 		if maxSug > len(slashCommands) {
 			maxSug = len(slashCommands)
@@ -174,7 +174,7 @@ func (u *vimUI) layout() frameLayout {
 			maxInput = 1
 		}
 		detail = u.approvalDetailLines(cw)
-		prompt = wrapDisplay(approvalInputPrompt, cw)
+		prompt = wrapDisplay(u.t("approval.inputPrompt"), cw)
 		if u.approvalNote != "" {
 			note = wrapDisplay(u.approvalNote, cw)
 		}
@@ -262,15 +262,13 @@ func styleLogLine(l renderedLog) string {
 	}
 }
 
-const approvalInputPrompt = "审批模式 · 输入 y/yes 批准 或 n/no 拒绝（不分大小写）· Enter 提交 · Esc/Ctrl+C 取消本轮"
-
 func (u *vimUI) approvalDetailLines(width int) []string {
 	p := u.approval
 	if p == nil {
 		return nil
 	}
 	var out []string
-	for _, line := range approvalPromptLines(p) {
+	for _, line := range approvalPromptLinesLang(u.lang, p) {
 		out = append(out, wrapDisplay(line, width)...)
 	}
 	return out
@@ -294,7 +292,7 @@ func (u *vimUI) renderFrame() string {
 	lines := make([]string, 0, h)
 
 	if u.showHelp {
-		all := buildHelpLines(inner)
+		all := buildHelpLinesLang(u.lang, inner)
 		maxScroll := len(all) - lay.logRows
 		if maxScroll < 0 {
 			maxScroll = 0
@@ -311,9 +309,9 @@ func (u *vimUI) renderFrame() string {
 			end = len(all)
 		}
 		if end > start {
-			u.helpHint = fmt.Sprintf("帮助 %d–%d/%d · ↑↓ PgUp/PgDn", start+1, end, len(all))
+			u.helpHint = u.t("help.hintRange", start+1, end, len(all))
 		} else {
-			u.helpHint = "↑↓ PgUp/PgDn 滚动"
+			u.helpHint = u.t("help.hintScroll")
 		}
 		for i := start; i < end; i++ {
 			lines = append(lines, all[i].styled)
@@ -354,14 +352,14 @@ func (u *vimUI) renderFrame() string {
 	}
 
 	if lay.sugVisible > 0 {
-		matches := slashMatches(buf.String())
+		matches := slashMatchesFor(u.lang, buf.String())
 		shown := lay.sugVisible
 		if shown > len(matches) {
 			shown = len(matches)
 		}
 		for i := 0; i < shown; i++ {
 			if i == shown-1 && len(matches) > shown {
-				msg := fmt.Sprintf("  … 还有 %d 个 · 继续输入筛选 / Tab 补全", len(matches)-(shown-1))
+				msg := u.t("suggest.more", len(matches)-(shown-1))
 				lines = append(lines, ansi(ansiDim, truncateDisplay(msg, inner)))
 				continue
 			}
@@ -406,7 +404,7 @@ func (u *vimUI) renderFrame() string {
 			row := lay.rows[ri]
 			prefixStyled := "     "
 			if ri == 0 {
-				prefixStyled = ansi(ansiBold+ansiYellow, "审批>") + " "
+				prefixStyled = ansi(ansiBold+ansiYellow, u.t("approval.promptPrefix")) + " "
 			}
 			raw := sanitizeDisplayLine(string(u.approvalBuf.text[row.start:row.end]))
 			if !appendIn(prefixStyled + raw) {
@@ -421,13 +419,13 @@ func (u *vimUI) renderFrame() string {
 		placeholder := ""
 		switch {
 		case u.busy:
-			placeholder = "等待回复中…（Esc 或 Ctrl+C 中断）"
+			placeholder = u.t("placeholder.busy")
 		case u.colon:
-			placeholder = "输入 : 命令 · help sessions new use history export tools… · Enter 执行 · Esc 取消"
+			placeholder = u.t("placeholder.colon")
 		case u.mode == modeNormal:
-			placeholder = "NORMAL：按 i 或 a 回到 INSERT · : 命令 · ? 查看快捷键"
+			placeholder = u.t("placeholder.normal")
 		default:
-			placeholder = "输入消息，或 / 使用命令 · Enter 发送 · Esc NORMAL · ? for shortcuts"
+			placeholder = u.t("placeholder.insert")
 		}
 		for i := 0; i < lay.inputVisible; i++ {
 			ri := lay.inputFirst + i
@@ -488,7 +486,7 @@ func (u *vimUI) renderFrame() string {
 	colOnScreen := 2 + cursorX(buf, lay.rows, lay.cursorRow)
 	if u.approval != nil {
 		rowOnScreen += len(lay.approvalDetail) + len(lay.approvalPrompt) + len(lay.approvalNote)
-		colOnScreen = displayWidth("审批> ") + cursorX(&u.approvalBuf, lay.rows, lay.cursorRow)
+		colOnScreen = displayWidth(u.t("approval.promptPrefix")+" ") + cursorX(&u.approvalBuf, lay.rows, lay.cursorRow)
 	}
 
 	var b strings.Builder
@@ -516,7 +514,7 @@ func (u *vimUI) statusLine(w int) string {
 	if u.approval != nil {
 		return u.approvalStatusLine(w)
 	}
-	badge := "● " + u.mode.badge()
+	badge := "● " + u.mode.badge(u.lang)
 	badgeColor := "[1;36m"
 	if u.mode == modeNormal {
 		badgeColor = "[1;35m"
@@ -546,43 +544,43 @@ func (u *vimUI) statusLine(w int) string {
 	hintColor := ansiDim
 	switch {
 	case u.showHelp:
-		candidates = []string{u.helpHint, "↑↓ PgUp/PgDn 滚动 · 其他键关闭", "↑↓ PgUp/PgDn", "↑↓ 滚动"}
+		candidates = []string{u.helpHint, u.t("help.scrollMore"), u.t("help.scrollShort"), u.t("help.scrollTiny")}
 	case u.busy:
-		candidates = []string{fmt.Sprintf("%s Thinking… %s · %s", u.spinnerFrame(), formatElapsed(u.elapsed()), busyHint)}
+		candidates = []string{u.t("status.thinking", u.spinnerFrame(), formatElapsed(u.elapsed()), u.t("hint.interrupt"))}
 		hintColor = ansiCyan
 	case u.flash != "":
 		candidates = []string{u.flash}
 		hintColor = ansiYellow
 	case u.scroll > 0:
 		candidates = []string{
-			fmt.Sprintf("↥ 回溯 %d 行 · PgDn 返回最新", u.scroll),
-			"↥ 已回溯",
+			u.t("status.scrollBack", u.scroll),
+			u.t("status.scrolledBack"),
 		}
 	case u.colon:
 		candidates = []string{
-			"Enter 执行 : 命令 · Esc 取消 · ↑/↓ 历史 · :help 看命令列表",
-			"Enter 执行 · Esc 取消 · ↑/↓ 历史",
-			"Enter 执行 · Esc 取消",
+			u.t("hint.colon1"),
+			u.t("hint.colon2"),
+			u.t("hint.colon3"),
 		}
 	case u.mode == modeInsert && u.isCommandDraft():
 		candidates = []string{
-			"Enter 执行 / 命令 · Ctrl+J 换行 · Tab 补全 · Esc NORMAL",
-			"Enter 执行 · Tab 补全 · Esc NORMAL",
-			"Enter 执行",
+			u.t("hint.insertSlash1"),
+			u.t("hint.insertSlash2"),
+			u.t("hint.insertSlash3"),
 		}
 	case u.mode == modeInsert:
 		candidates = []string{
-			"Enter 发送 · Ctrl+J 换行 · Esc NORMAL · ? for shortcuts",
-			"Enter 发送 · Ctrl+J 换行 · ? for shortcuts",
-			"Enter 发送 · Ctrl+J 换行",
-			"Enter 发送",
+			u.t("hint.insert1"),
+			u.t("hint.insert2"),
+			u.t("hint.insert3"),
+			u.t("hint.insert4"),
 		}
 	default:
 		candidates = []string{
-			"i/a 输入 · Enter 发送 · h/j/k/l 移动 · ? for shortcuts",
-			"i/a 输入 · Enter 发送 · ? for shortcuts",
-			"i/a 输入 · Enter 发送",
-			"i 输入",
+			u.t("hint.normal1"),
+			u.t("hint.normal2"),
+			u.t("hint.normal3"),
+			u.t("hint.normal4"),
 		}
 	}
 
@@ -620,11 +618,11 @@ func (u *vimUI) statusLine(w int) string {
 
 // approvalStatusLine clearly labels the approval input mode in the status row.
 func (u *vimUI) approvalStatusLine(w int) string {
-	badge := "● 审批模式 · APPROVAL"
+	badge := u.t("approval.badge")
 	badgeColor := ansiBold + ansiYellow
-	right := "y/yes 批准 · n/no 拒绝"
+	right := u.t("approve.rejectHint")
 	if u.approvalBusy {
-		right = "提交审批中…"
+		right = u.t("approval.submitting")
 	}
 	if displayWidth(badge)+2+displayWidth(right) > w {
 		return ansi(badgeColor, truncateDisplay(badge, w))
@@ -632,7 +630,7 @@ func (u *vimUI) approvalStatusLine(w int) string {
 	avail := w - displayWidth(badge) - 2 - displayWidth(right)
 	hint := ""
 	if avail > 0 {
-		candidates := []string{"等待用户决定 · Enter 提交 · Esc/Ctrl+C 取消本轮", "Enter 提交 · Esc 取消", "Enter 提交"}
+		candidates := []string{u.t("approval.hintWaiting"), u.t("approval.hintSubmitEsc"), u.t("approval.hintSubmit")}
 		for _, c := range candidates {
 			if displayWidth(c) <= avail {
 				hint = c

@@ -146,6 +146,15 @@ func (c *Client) UpdateConfig(ctx context.Context, cfg wire.ConfigUpdateRequest)
 	return out, err
 }
 
+// ListModels asks the Host to fetch the provider's model catalog. An empty
+// APIKey lets the Host reuse the saved key only when base_url and protocol
+// match the saved configuration.
+func (c *Client) ListModels(ctx context.Context, in wire.ModelListRequest) (wire.ModelListResponse, error) {
+	var out wire.ModelListResponse
+	err := c.request(ctx, http.MethodPost, "/api/v1/config/models", true, in, &out)
+	return out, err
+}
+
 // ListSessions returns sessions in most-recently-updated order.
 func (c *Client) ListSessions(ctx context.Context) ([]store.Session, error) {
 	var out wire.SessionListResponse

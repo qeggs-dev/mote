@@ -64,7 +64,7 @@ func TestToolEntryFoldedByDefault(t *testing.T) {
 	text := renderedLogText(u, innerWidth(80))
 	for _, want := range []string{
 		"Let me look.", "→ [1] read_file · 读取 greeting.txt 内容",
-		"→ [2] list_dir · 列出目录", "Done.", "[2 tool call(s), 3 step(s), 42 tokens]",
+		"→ [2] list_dir · 列出目录", "Done.", "[2 次工具调用，3 步，42 tokens]",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("default transcript missing %q\n%s", want, text)

@@ -26,8 +26,9 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 | `GET /version` | 无 | 可读版本与协议三元组；也是就绪探针 |
 | `GET /api/v1/status` | 是 | Host 状态：PID、启动时间、版本、协议、schema 版本、`locked`、**`workspace`**（基/候选路径；锁定时仍可用）、**`sandbox_mode`**（`pending` | `workspace` | `none`） |
 | `POST /api/v1/shutdown` | 是 | 请求 Host 优雅关停，返回 202 与 `{"status":"shutting_down"}` |
-| `GET /api/v1/config` | 是 | 脱敏配置：`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、当前模型生效的 `context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning` / `streaming`、`password_set` |
-| `PUT /api/v1/config` | 是 | 写入模型/协议/思考强度/初始提示词及该模型的上下文/推理回传/流式设置；`api_key` 为空时保留原 key |
+| `GET /api/v1/config` | 是 | 脱敏配置：`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、当前模型生效的 `context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning` / `streaming`、`password_set`、全局 `cli_language` |
+| `PUT /api/v1/config` | 是 | 写入模型/协议/思考强度/初始提示词/全局 `cli_language` 及该模型的上下文/推理回传/流式设置；`api_key` 为空时保留原 key；`cli_language` 省略时保留原值 |
+| `POST /api/v1/config/models` | 是 | 模型列表发现：body `{base_url, protocol?, api_key?}` → `{models:[…]}`（排序去重）。未填 key 时仅当 base_url（忽略尾斜杠）与协议匹配已保存配置才复用已存 key；错误码 `MODEL_LIST_FAILED` / `MODEL_LIST_TIMEOUT` / `MODEL_LIST_EMPTY`；key 永不出现在响应/错误中 |
 | `GET /api/v1/sessions` | 是 | 会话列表（`updated_at` 降序） |
 | `POST /api/v1/sessions` | 是 | 创建会话；body 可选 `{"title":"..."}`；返回 201 |
 | `GET /api/v1/sessions/{id}/messages` | 是 | 会话元数据 + 模型可见消息 `messages` + 完整日志 `entries`（`seq` 升序） |
@@ -75,22 +76,38 @@ X-Mote-Protocol: 0.2.0
 `GET /api/v1/config`：
 
 ```json
-{"base_url":"https://api.example.test/v1","model":"example-model","api_key_set":true,"protocol":"openai","reasoning_effort":"high","system_prompt":"","context_limit_tokens":128000,"compact_after_tokens":96000,"keep_recent_messages":100,"send_reasoning":false,"streaming":true,"password_set":false}
+{"base_url":"https://api.example.test/v1","model":"example-model","api_key_set":true,"protocol":"openai","reasoning_effort":"high","system_prompt":"","context_limit_tokens":128000,"compact_after_tokens":96000,"keep_recent_messages":100,"send_reasoning":false,"streaming":true,"password_set":false,"cli_language":"en"}
 ```
 
 `PUT /api/v1/config` 请求体：
 
 ```json
-{"base_url":"https://api.example.test/v1","model":"example-model","api_key":"sk-...","protocol":"openai","reasoning_effort":"high","system_prompt":"You are a focused pair programmer.","context_limit_tokens":200000,"compact_after_tokens":150000,"keep_recent_messages":50,"send_reasoning":false,"streaming":true}
+{"base_url":"https://api.example.test/v1","model":"example-model","api_key":"sk-...","protocol":"openai","reasoning_effort":"high","system_prompt":"You are a focused pair programmer.","context_limit_tokens":200000,"compact_after_tokens":150000,"keep_recent_messages":50,"send_reasoning":false,"streaming":true,"cli_language":"ja"}
 ```
 
 - `base_url` 与 `model` 必填；`base_url` 必须是带 host 的 http(s) URL。
 - `api_key` 可选；为空/省略表示保留已保存的 key。响应从不包含 key，只有 `api_key_set`。
 - `protocol` 可选：`openai`（默认）/`anthropic`/`gemini`；省略保持原值。`reasoning_effort` 可选 `low`/`medium`/`high` 或显式空串清除；`system_prompt` 空串恢复内置默认。两者省略/null 保持原值，校验失败返回 400 且不写入任何字段。
+- `cli_language` 是 **Host 全局**（不属于某模型）的 CLI 默认界面语言：存于 settings 的 `cli.language`，默认 `en`，`GET /api/v1/config` 总会回显。取值为 12 个 locale code 之一：`zh-CN`、`zh-TW`、`en`、`ja`、`ko`、`es`、`fr`、`de`、`it`、`pt-BR`、`ru`、`vi`；校验大小写不敏感并规范化成 canonical 形式（如 `JA`→`ja`、`pt-br`→`pt-BR`）。`ConfigUpdateRequest` 用 `*string`：省略或 `null` 保持原值（旧客户端不覆盖）；显式空串/纯空白重置为默认 `en`；其它非法值返回 400 `BAD_REQUEST`，整次更新不写入任何字段。**仅 `cli_language` 非 nil 且其它字段（base_url/model/api_key/protocol/reasoning/system/context/streaming）全空时**，PUT 不需要 `base_url`/`model`（未配置模型也能设置语言）；只要带了非空 base_url 或 model 就仍按上面的必填规则校验。
 - 上下文、推理回传与流式设置是**每模型**一份，存在 `settings` 的 `llm.model_context_profiles` JSON map 中；新值写入本次生效的 `model` 名下。`context_limit_tokens`（默认 128000，范围 1..4,000,000）、`compact_after_tokens`（默认 limit 的 75%=96000；`0` 表示自动 75%，必须 `<= context_limit_tokens`）、`keep_recent_messages`（默认 100，范围 0..1000）、`send_reasoning`（默认 false）、`streaming`（默认 **true**，per-model 布尔开关）。这些字段在 `ConfigUpdateRequest` 中是指针：省略或 JSON `null` 保留目标模型原值；旧客户端不发送它们不会清除 per-model 值。
 - 上下文解析优先级：该模型显式字段 > 环境变量回退（仅未显式设置的 limit/threshold）> built-in 默认。`PUT` 在写任何设置前校验字段及合并后的 `compact_after_tokens <= context_limit_tokens`，非法返回 400 `BAD_REQUEST` 且不产生部分写入。`GET` 返回当前模型生效的合并值。详见 [context-compaction.md](context-compaction.md)；`send_reasoning` 的 Provider 支持与限制见 [llm.md](llm.md)。
 - 配置存入 SQLite 的 `settings`；设置密码并锁定/正常退出后数据库整体加密，未设置密码则保持明文。未配置时对话返回 400 `CONFIG_REQUIRED`。
 - 锁定状态：除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock`、`POST /api/v1/shutdown` 之外的受保护端点返回 423 `HOST_LOCKED`。
+
+### 模型列表发现
+
+`POST /api/v1/config/models` 用设置页填写的 Base URL / 协议 / API Key 拉取模型目录。请求（需 Bearer + `X-Mote-Protocol`；锁定 423）：
+
+```json
+{"base_url":"https://api.example.test/v1","protocol":"openai","api_key":"sk-..."}
+```
+
+- 字段校验：`base_url` 必填且必须是带 host 的 http(s) URL（允许 localhost/自建地址，不限制外网）；`protocol` 可省略（默认 `openai`，大小写不敏感）且只能是 `openai`/`anthropic`/`gemini`；`api_key` 可省略，但为空时只有**已保存 key 存在，且 `base_url`（仅忽略尾斜杠）与 `protocol` 都和已保存配置一致**才复用（Host 端读取已存 key，绝不回显或转发到别的 origin）；否则 400 `BAD_REQUEST`。请求里的 key 覆盖已存 key。
+- **OpenAI 兼容**：`GET {base_url}/models`（只去尾斜杠，保留已有版本路径，如 `https://api.openai.com/v1` → `/v1/models`），`Authorization: Bearer <key>`；解析 `data[].id`。
+- **Anthropic**：`GET {apiRoot}/models`，`x-api-key: <key>` + `anthropic-version: 2023-06-01`；`base_url` 可为裸 host（拼 `/v1/models`）、以 `/v1` 结尾、完整 `/v1/messages` 或 `/v1/models`（与 messages 端点共用同一 base URL 规范化）；`limit=1000` 并按 `has_more`/`last_id` 跟随 `after_id`（最多 20 页）；解析 `data[].id`。
+- **Gemini**：`base_url` 按 generateContent 规则（裸 host 补 `/v1beta`；已有 `/v1beta` 或 `/v1` 保留）后 `GET {root}/models?pageSize=1000`；`x-goog-api-key: <key>` 只放请求头（不在 URL 查询里）；按 `nextPageToken` 跟随 `pageToken`（最多 20 页）；解析 `models[].name` 并去掉 `models/` 前缀。
+- 响应：`200 {"models":["…"]}`——trim、去空、去重并按字符串升序排序（三协议一致，由 `internal/llm/modellist` 共享）；`models` 永不为 null；没有 key 字段。
+- 错误（错误信封同错误响应章节）：请求校验失败 400 `BAD_REQUEST`；上游非 2xx/无效 JSON/网络失败 502 `MODEL_LIST_FAILED`；20s 超时 504 `MODEL_LIST_TIMEOUT`；空列表 502 `MODEL_LIST_EMPTY`。上游错误 body 最多保留 2KB 预览，key 被替换为 `[REDACTED]`；错误/响应/日志中都不出现 key；若模型名意外包含 key 同样替换为 `[REDACTED]`。模型目录请求不跟随重定向（避免自定义鉴权头被重放），3xx 按非 2xx 错误处理；响应体上限 4MiB。
 
 ### 审批（提权工具 / Workspace 沙盒同意）
 
@@ -207,3 +224,5 @@ Host 启动并开始提供 HTTP 服务后，在 stdout 输出恰好一行 JSON�
 流式代理：`POST /api/ui/sessions/{id}/messages/stream`（cookie + `X-Mote-Web: 1` + 同源校验）把浏览器请求转发到 Host 的 SSE 端点并逐事件重新序列化（错误经 bearer 脱敏）；浏览器断开时取消上游请求。旧的 `POST /api/ui/sessions/{id}/messages` 保持同步 JSON 行为。详见 [streaming.md](streaming.md) 与 [webui.md](webui.md)。
 
 WebUI Client 另有一组自有同源接口 `/api/ui/*`（cookie 鉴权，写请求要求 `X-Mote-Web: 1` 与同源检查），只用于浏览器与 WebUI Client 间交互，不代替本章的 Host bearer 协议。审批代理为 `GET /api/ui/sessions/{id}/approval` 与 `POST /api/ui/sessions/{id}/approval`（POST 需 `X-Mote-Web: 1` + 同源；透传 Host 的 pending/决定，409→409；`GET /api/ui/status` 也包含 `workspace`）。详见 [webui.md](webui.md) 与 [workspace-approval.md](workspace-approval.md)。
+
+模型列表发现代理：`POST /api/ui/config/models`（cookie + `X-Mote-Web: 1` + 同源校验）把 `{base_url, protocol, api_key?}` 转发给 Host `POST /api/v1/config/models`，返回 `{models:[…]}`；Host 错误码/状态原样映射（`MODEL_LIST_FAILED`/`MODEL_LIST_EMPTY`→502、`MODEL_LIST_TIMEOUT`→504、`BAD_REQUEST`→400），Host bearer 与提交的 API key 都会从错误消息和返回的模型名中脱敏。`GET/PUT /api/ui/config` 的字段包含 `cli_language`（PUT 转发可选指针字段）。详见 [webui.md](webui.md)。

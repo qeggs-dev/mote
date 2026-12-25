@@ -220,15 +220,15 @@ func TestLineModeApprovalApproveAndReject(t *testing.T) {
 	h := newApprovalLineHost(t, approvalFixture("apr-line-1"))
 	out, errOut := runLineApproval(t, h, "read the outside note\nmaybe\nYES\n/quit\n")
 	for _, want := range []string{
-		"=== 审批", "Read the external release notes", "read_file",
+		"=== APPROVAL REQUIRED ===", "Read the external release notes", "read_file",
 		"D:\\outside\\notes.txt", "path resolves outside the workspace", "D:\\work\\repo",
-		"y/yes", "n/no", "已批准", "flow-done: read the outside note",
+		"y/yes", "n/no", "Approved, continuing", "flow-done: read the outside note",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("line approval output missing %q:\n%s", want, out)
 		}
 	}
-	if !strings.Contains(errOut, "无效输入") || !strings.Contains(errOut, "y/yes") {
+	if !strings.Contains(errOut, "Invalid input") || !strings.Contains(errOut, "y/yes") {
 		t.Errorf("invalid input hint missing from stderr: %q", errOut)
 	}
 	if strings.Contains(out, "\x1b[") || strings.Contains(errOut, "\x1b[") {
@@ -244,10 +244,10 @@ func TestLineModeApprovalApproveAndReject(t *testing.T) {
 
 	h2 := newApprovalLineHost(t, approvalFixture("apr-line-2"))
 	out2, _ := runLineApproval(t, h2, "second try\nno\n/quit\n")
-	if !strings.Contains(out2, "已拒绝") || !strings.Contains(out2, "flow-done: second try") {
+	if !strings.Contains(out2, "Rejected, waiting for the Agent") || !strings.Contains(out2, "flow-done: second try") {
 		t.Fatalf("reject flow output:\n%s", out2)
 	}
-	if strings.Contains(out2, "已批准") {
+	if strings.Contains(out2, "Approved, continuing") {
 		t.Error("rejected approval printed the approved notice")
 	}
 	d2 := h2.decisionLog()
@@ -265,7 +265,7 @@ func TestLineModeMultipleSerialApprovalsAndPollErrors(t *testing.T) {
 	h := newApprovalLineHost(t, approvalFixture("apr-m1"), second)
 	h.getFailures = 2 // transient poll errors must not freeze the flow
 	out, _ := runLineApproval(t, h, "do two things\nN\nyes\n/quit\n")
-	for _, want := range []string{"Read the external release notes", "Second external action", "dir C:\\Windows", "已拒绝", "已批准", "flow-done: do two things"} {
+	for _, want := range []string{"Read the external release notes", "Second external action", "dir C:\\Windows", "Rejected, waiting", "Approved, continuing", "flow-done: do two things"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("multi approval output missing %q:\n%s", want, out)
 		}

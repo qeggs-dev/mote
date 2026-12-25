@@ -25,67 +25,6 @@ type Streams struct {
 	Stderr io.Writer
 }
 
-const usageText = `mote — a small single-binary agent host
-
-Usage:
-  mote [flags]
-
-Flags:
-  --db PATH       SQLite database file (default "mote.db", relative to cwd)
-  --workspace DIR Workspace sandbox root. Operations inside it run freely; anything
-                  outside needs user approval. Omit it (or give an invalid path) and
-                  the Host asks for consent before the first file/shell/search
-                  call: approve creates the sandbox, reject runs in NO-SANDBOX
-                  mode (unrestricted file and shell access).
-  --client LIST   Clients to start: cli, web, cli,web, or none (default "cli")
-  --role ROLE     Module to load: starter (default), host, client-cli, client-web
-  --cli-mode MODE  CLI interface: tui (default full-screen conversational prompt
-                   on TTYs) or ansi (old-terminal compatibility: classic
-                   line-oriented mode, no ANSI Escape, no Markdown styling;
-                   works on TTYs and pipes). Takes precedence over MOTE_CLI_MODE.
-  --cli-vim BOOL  legacy alias: --cli-vim=false is equivalent to --cli-mode=ansi
-                   (default true). Conflicting explicit --cli-mode/--cli-vim
-                   values are rejected as a usage error.
-  --version       Print application and protocol versions
-  -h, --help      Show this help
-
-  Environment: MOTE_CLI_MODE=tui|ansi (and legacy MOTE_CLI_VIM=0 for ansi) is
-  read when --cli-mode is not given; starter passes its resolved mode to the CLI
-  child. Flags win over the environment; MOTE_CLI_MODE wins over MOTE_CLI_VIM.
-
-Interactive prompt (TTY, default tui):
-  Type and press Enter to send. A line starting with / runs a slash command
-  instead (/help lists commands; Tab completes, Tab again cycles matches).
-  Shift+Enter / Ctrl+J / \ then Enter   insert a newline (Shift+Enter works
-                                       where the terminal reports it; Ctrl+J
-                                       and backslash+Enter work everywhere)
-  Up/Down, Ctrl+P/Ctrl+N               move in multiline input, then history
-  PgUp/PgDn                            scroll the conversation
-  Esc                                  enter NORMAL modal editing, or interrupt a reply
-  Ctrl+C                               clear input (Up recalls), again exits;
-                                       interrupts a running reply
-  Ctrl+D                               delete char at cursor; twice on empty exits
-  Ctrl+A/E, Ctrl+K/U/W, Ctrl+Y         line start/end, kill, paste killed text
-  Tab                                  complete / slash commands; ? (empty) shortcuts
-  NORMAL modal: i a I A o O insert · h j k l move · 0 ^ $ w b e · gg/G
-              x X D dd yy p P C S cc s r{char} u undo · Enter sends · / command
-  NORMAL ':': :sessions :new [title] :use ID :history :export [file] :config
-              :status :version :help :quit :tools :expand N|all :collapse N|all :toggle N|all
-  Tool calls fold to "→ [N] tool · description"; :expand N shows full args/result.
-  Workspace: outside-workspace operations pause for approval in the input area
-  (type y/yes or n/no, case-insensitive, then Enter; Esc/Ctrl+C cancels the turn).
-  Full keymap and details: docs/cli.md
-
-ANSI mode (--cli-mode=ansi / --cli-vim=false / MOTE_CLI_MODE=ansi):
-  For old terminals and plain-text model output. Always uses the classic line loop
-  (a mote> prompt when stdin is a TTY), even on interactive terminals: no
-  full-screen UI, raw mode, alternate screen, cursor control, spinner, bracketed
-  paste, colours or Markdown SGR. Model text is printed verbatim.
-
-Starter preflights the database, generates a temporary Host token, starts Host
-and passes its loopback URL and token to Clients through environment variables.
-`
-
 // cliVimFromEnv interprets the MOTE_CLI_VIM value Starter passes to the CLI
 // child. Empty/unset means the new interactive prompt; 0/false/off/classic
 // keeps the classic line interface.
@@ -187,9 +126,20 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 	showVersion := fs.Bool("version", false, "print version")
 	cliVim := fs.Bool("cli-vim", true, "interactive conversational prompt with normal/insert modal editing (false = classic line mode)")
 	cliMode := fs.String("cli-mode", cliModeTUI, "CLI interface: tui (full-screen prompt) or ansi (classic line mode, no ANSI escapes)")
+	lang := ""
+	fs.StringVar(&lang, "lang", "", "CLI interface language code (default en; also reads MOTE_CLI_LANG)")
+	fs.StringVar(&lang, "language", "", "alias for --lang")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprint(streams.Stdout, usageText)
+			helpLang := clientcli.DefaultLanguage
+			if value, ok := flagValue(fs, "lang", "language"); ok {
+				if code, valid := clientcli.NormalizeLanguage(value); valid {
+					helpLang = code
+				}
+			} else if code, rerr := clientcli.RequestedLanguage("", false, os.Getenv(clientcli.LanguageEnvVar)); rerr == nil && code != "" {
+				helpLang = code
+			}
+			fmt.Fprint(streams.Stdout, clientcli.UsageText(helpLang))
 			return nil
 		}
 		return failure.New(failure.Usage, "%v", err)
@@ -200,15 +150,26 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 	if _, ok := normalizeCLIMode(*cliMode); !ok {
 		return failure.New(failure.Usage, "invalid --cli-mode %q (want tui or ansi)", *cliMode)
 	}
-	cliModeSet, cliVimSet := false, false
+	cliModeSet, cliVimSet, langSet := false, false, false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "cli-mode":
 			cliModeSet = true
 		case "cli-vim":
 			cliVimSet = true
+		case "lang", "language":
+			langSet = true
 		}
 	})
+	// Validate an explicit --lang even for roles that do not use a CLI
+	// language, so an unsupported value is always a clear usage error listing
+	// the supported locales. The environment is validated in the CLI paths
+	// below (like MOTE_CLI_MODE, --version/--role host ignore it).
+	if langSet {
+		if _, lerr := clientcli.RequestedLanguage(lang, true, ""); lerr != nil {
+			return lerr
+		}
+	}
 	if *showVersion {
 		fmt.Fprintf(streams.Stdout, "mote %s\nprotocol %s\n", version.App, version.Current)
 		return nil
@@ -224,6 +185,10 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 		if err != nil {
 			return err
 		}
+		langPref, err := clientcli.RequestedLanguage(lang, langSet, os.Getenv(clientcli.LanguageEnvVar))
+		if err != nil {
+			return err
+		}
 		return starter.Run(ctx, starter.Options{
 			DBPath:        *dbPath,
 			Workspace:     *workspace,
@@ -234,6 +199,7 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 			Env:           os.Environ(),
 			CLIMode:       mode,
 			DisableCLIVim: mode == cliModeANSI,
+			Lang:          langPref,
 		})
 	case "host":
 		return host.Run(ctx, host.Options{
@@ -248,6 +214,10 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 		if err != nil {
 			return err
 		}
+		langPref, err := clientcli.RequestedLanguage(lang, langSet, os.Getenv(clientcli.LanguageEnvVar))
+		if err != nil {
+			return err
+		}
 		return runClientCLI(ctx, clientcli.Options{
 			HostURL: os.Getenv("MOTE_HOST_URL"),
 			Token:   os.Getenv("MOTE_HOST_TOKEN"),
@@ -256,6 +226,7 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 			Err:     streams.Stderr,
 			Classic: mode == cliModeANSI,
 			Mode:    mode,
+			Lang:    langPref,
 		})
 	case "client-web":
 		return clientweb.Run(ctx, clientweb.Options{
@@ -266,4 +237,21 @@ func Run(ctx context.Context, args []string, streams Streams) error {
 	default:
 		return failure.New(failure.Usage, "unknown role %q (want starter, host, client-cli or client-web)", *role)
 	}
+}
+
+// flagValue returns the final value of the first explicitly set flag among
+// names (they share one variable for --lang/--language).
+func flagValue(fs *flag.FlagSet, names ...string) (string, bool) {
+	want := make(map[string]bool, len(names))
+	for _, name := range names {
+		want[name] = true
+	}
+	found, value := false, ""
+	fs.Visit(func(f *flag.Flag) {
+		if want[f.Name] {
+			found = true
+			value = f.Value.String()
+		}
+	})
+	return value, found
 }

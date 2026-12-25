@@ -46,7 +46,98 @@ printf '/status\n/quit\n' | ./mote
 - 全屏会话的聊天记录只显示在备用屏幕中，退出后不会写入主屏滚动区；需要保留内容
   请使用 :export [file] 或 WebUI / Session Log 导出。
 
+## 界面语言（`--lang` 与持久化默认）
+
+CLI 的静态界面文案支持 12 种语言；**默认是英语（en）**。语言只影响本机 CLI 的静态
+UI（启动摘要、`/help`、命令输出标签、TUI 状态/占位符/flash、审批卡片、快捷键面板、
+streaming live 状态、sandbox 摘要等），不会修改 Host/Agent 的模型输入、系统提示词，
+也不修改 WebUI 自己的 locale 设置。模型回复、工具名/参数/结果、用户输入、上下文以及
+命令名和 flag 名称保持原样。
+
+支持的语言代码（与 WebUI 的 12 个 locale 相同，顺序如下）：
+
+`en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `es`, `fr`, `de`, `it`, `pt-BR`, `ru`, `vi`
+
+### 启动参数、环境变量与优先级
+
+```sh
+./mote --lang zh-CN                 # 简体中文 TUI（本次启动）
+./mote --language ja                # --language 是 --lang 的别名
+./mote --lang=pt_br                 # 大小写不敏感，下划线等同连字符 → pt-BR
+MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
+./mote --lang ja --help             # 用法/帮助文本也按所选语言输出
+```
+
+解析优先级（从高到低）：
+
+1. 显式 `--lang CODE` / `--language CODE`；
+2. 环境变量 `MOTE_CLI_LANG`；
+3. Host 数据库 settings 表的全局设置 `cli.language`（通过 `GET /api/v1/config`
+   的 `cli_language` 字段读取，默认 `en`）；
+4. 默认 `en`。
+
+- 显式 flag 会覆盖环境变量（即使环境变量的值无效也不报错）；环境变量/flag 只影响本次
+  启动，**不会改写数据库**。未显式给语言时，CLI 先获取 `/config` 再决定最终 UI 语言：
+  `cli_language` 为可识别 locale 时使用它，空值或无法识别的值回退 `en`。
+- 值规范化（大小写不敏感、去首尾空白、`_` 等同 `-`）：精确代码如 `zh-cn`、
+  `pt-br`；语言基名 `en`/`ja`/`ko`/`es`/`fr`/`de`/`it`/`ru`/`vi`；
+  `zh`、`zh-Hans`、`zh-SG` → `zh-CN`；`zh-Hant`、`zh-HK`、`zh-MO` → `zh-TW`；
+  `pt`、`pt-PT` → `pt-BR`；带地区后缀的写法按基名映射（`en-US` → `en`、
+  `ja-JP` → `ja`、`fr-CA` → `fr` 等）。
+- 不支持的语言是 usage error，并列出全部可选 locale（例如
+  `invalid --lang "xx": unsupported language; supported locales: en, zh-CN, ...`）。
+  空字符串的显式 `--lang=` 也非法。`MOTE_CLI_LANG` 无效时同样报 usage error。
+- Starter 会把顶层 flag/env 解析出的**显式**语言通过 `MOTE_CLI_LANG` 传给
+  `--role client-cli` 子进程；未显式选择时不写这个变量，让 CLI 自己读取 Host 的
+  `cli_language`。直接运行 `--role client-cli --lang ja` 或设置 `MOTE_CLI_LANG` 也生效。
+  `--lang` 连同 `--role host` 等其它角色也会被提前校验（非法值报 usage error）。
+- 解析仍保持“flag > 环境变量 > 默认”；DB 设置位于环境变量与默认值之间，不会阻断显式
+  flag/env。
+
+### 持久化默认语言：`/config set language`
+
+```text
+/config show                    # 显示 base_url/model/streaming/language 等（API key 仍脱敏）
+/config set language zh-CN      # 持久化到 Host 的 settings key cli.language
+/config set language en         # 恢复英文默认
+```
+
+- `/config show` 输出增加一行 `language: <code>`（无设置时显示 `en`）。
+- `/config set language <code>` 调用 Host 更新 `cli_language` 并持久化；值按上面的规则
+  规范化成 canonical 代码（如 `zh_cn` → `zh-CN`）。非法值在 CLI 端就是 usage error
+  （列出可选 locale），不会发出更新；Host 端也会 400 校验。未配置模型时也可以只设置
+  语言（Host 接受仅 `cli_language` 的 PUT）。
+- 新设置对**下一次新启动的 CLI** 生效（当前会话的 UI 语言保持不变；`/config show`
+  会立即显示新值）。`/config set language` 写入的是全局默认；本次显式 `--lang` /
+  `MOTE_CLI_LANG` 仍可临时覆盖而不写入 DB。
+- CLI 从不直接打开 SQLite；语言设置由 Host 的 `/api/v1/config` 读写。
+
+### 本地化范围与布局
+
+- 本地化：启动摘要（connected 行、提示行、config 摘要、sandbox 模式/pending/warning
+  说明、配置读取 warning）、`/help` 整页与斜杠命令说明、`/status` `/version`
+  `/config` `/sessions` `/new` `/use` `/history` `/export` 的输出标签与错误、
+  `/config` 的校验提示、`/export` 保存结果、TUI 的 INSERT/NORMAL 状态徽标与
+  CHAT/COMMAND 路由、状态行提示、输入占位符、flash 消息、NORMAL 冒号命令帮助、快捷键
+  面板（标题/分组/说明/滚动提示）、审批卡片与 y/yes n/no 提示、streaming live
+  （Streaming/Thinking/压缩/工具运行中 完成 出错）、错误前缀、sandbox 说明等。
+- 未翻译：模型回复与推理正文、工具名/参数/结果、用户输入、AGENTS/上下文、命令名、
+  `--flag` 名、`INSERT`/`NORMAL`/`CHAT`/`COMMAND`/`APPROVAL` 等模式 token、
+  `docs/cli.md` 等路径。中文文案作为 `zh-CN` 目录保留（旧中文默认值即 zh-CN 翻译）。
+- 快捷键面板按**终端显示宽度**（CJK 宽字符、西里尔等均按 cell 宽度）测量列宽/折行/
+  滚动；翻译后 key 列超过 26 列会截断并保留对齐，窄终端（<58 列）退化为单列；标题、
+  行与页脚都受宽度约束。TUI 状态行/占位/审批提示按宽度选择候选或截断，不越界。
+- ANSI / 行模式（`--cli-mode=ansi`、管道、非 TTY）使用对应语言的纯文本提示（含
+  `[思考]`/`[thinking]` 等 thinking 前缀、审批 banner），仍保证不输出任何 ANSI
+  Escape；Markdown 仍原样输出。未知 key 或缺失翻译运行期回退英文（测试保证 12 个
+  locale 的 key 完整、格式动词一致）。
+- Host 的模型配置/Agent 系统提示不受 CLI 语言影响；WebUI 的 locale 仍由 WebUI 自己的
+  检测/设置管理，两边互不写入。
+
 ## 界面
+
+> 本节及后文的界面示例使用 `--lang zh-CN` 的中文文案；默认 `en` 下为对应的英文文案
+> （例如状态徽标为 `● INSERT · typing`，占位符为 `Type a message, or / for commands …`）。
 
 ```text
  对话 / 工具调用 / 错误 / 命令输出（可滚动，行宽自适应）

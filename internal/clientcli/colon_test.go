@@ -237,15 +237,15 @@ func TestColonToolCommands(t *testing.T) {
 
 	before := len(u.log.blocks)
 	_ = enterColon(t, u, "expand 99")
-	if len(u.log.blocks) == before || !logContains(u, "error: no tool entry [99]") {
+	if len(u.log.blocks) == before || !logContains(u, "error: 无工具条目 [99]") {
 		t.Fatal(":expand 99 did not report an error in the transcript")
 	}
 	_ = enterColon(t, u, "expand nope")
-	if !logContains(u, "error: invalid tool number") {
+	if !logContains(u, "error: 无效的工具编号") {
 		t.Fatal(":expand nope did not report a usage error")
 	}
 	_ = enterColon(t, u, "expand")
-	if !logContains(u, "error: usage: :expand <N|all>") {
+	if !logContains(u, "error: 用法: :expand <N|all>") {
 		t.Fatal(":expand without argument did not report usage")
 	}
 }

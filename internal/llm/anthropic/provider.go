@@ -119,17 +119,33 @@ func (p *Provider) Chat(ctx context.Context, req llm.Request) (llm.Response, err
 	return decoded.llmResponse()
 }
 
+// apiRoot normalizes an operator-supplied base URL to the /v1 API root. It
+// accepts a bare host, a URL ending in /v1, the full /v1/messages endpoint or
+// the full /v1/models endpoint. messagesEndpoint and modelsEndpoint both build
+// on it so the accepted base URL shapes cannot diverge.
+func apiRoot(baseURL string) string {
+	switch {
+	case strings.HasSuffix(baseURL, "/v1/messages"):
+		return strings.TrimSuffix(baseURL, "/messages")
+	case strings.HasSuffix(baseURL, "/v1/models"):
+		return strings.TrimSuffix(baseURL, "/models")
+	case strings.HasSuffix(baseURL, "/v1"):
+		return baseURL
+	default:
+		return baseURL + "/v1"
+	}
+}
+
 // messagesEndpoint normalizes an operator-supplied base URL to the Messages
 // endpoint. It accepts a bare host, a URL ending in /v1, and the full endpoint.
 func messagesEndpoint(baseURL string) string {
-	switch {
-	case strings.HasSuffix(baseURL, "/v1/messages"):
-		return baseURL
-	case strings.HasSuffix(baseURL, "/v1"):
-		return baseURL + "/messages"
-	default:
-		return baseURL + "/v1/messages"
-	}
+	return apiRoot(baseURL) + "/messages"
+}
+
+// modelsEndpoint normalizes the same accepted base URL shapes to the Models
+// catalog endpoint.
+func modelsEndpoint(baseURL string) string {
+	return apiRoot(baseURL) + "/models"
 }
 
 // statusError formats a non-2xx response without ever exposing the API key.

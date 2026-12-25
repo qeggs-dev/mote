@@ -1,51 +1,56 @@
 package clientcli
 
-import (
-	"fmt"
-	"strings"
-)
+import "strings"
 
-// renderToolEntry renders one dynamic tool block at the given terminal width.
-// The collapsed form is a single summary line carrying only the number, tool
-// name and description. Expanded form adds the full description, arguments and
-// result (result capped at maxToolResultRunes). Nothing here auto-expands.
+// renderToolEntry renders one dynamic tool block at the given terminal width in
+// the default (English) language. Callers that know the CLI language use
+// renderToolEntryLang.
 func renderToolEntry(e *toolEntry, width int) []renderedLog {
+	return renderToolEntryLang(DefaultLanguage, e, width)
+}
+
+// renderToolEntryLang renders one dynamic tool block at the given terminal
+// width. The collapsed form is a single summary line carrying only the number,
+// tool name and description. Expanded form adds the full description, arguments
+// and result (result capped at maxToolResultRunes). Nothing here auto-expands.
+func renderToolEntryLang(lang string, e *toolEntry, width int) []renderedLog {
 	if width < 1 {
 		width = 1
 	}
-	out := []renderedLog{{text: truncateDisplay(toolEntryHeader(e), width), kind: logTool}}
+	tr := func(key string, args ...any) string { return translate(lang, key, args...) }
+	out := []renderedLog{{text: truncateDisplay(toolEntryHeader(lang, e), width), kind: logTool}}
 	if !e.Expanded {
 		return out
 	}
 
-	out = append(out, renderedLog{text: truncateDisplay("  描述:", width), kind: logMeta})
+	out = append(out, renderedLog{text: truncateDisplay(tr("tool.label.description"), width), kind: logMeta})
 	fullDesc := strings.TrimSpace(e.Description)
 	if fullDesc == "" {
-		out = appendToolWrapped(out, "    ", "    ", toolNoDescription, logMeta, width)
+		out = appendToolWrapped(out, "    ", "    ", tr("tool.noDescription"), logMeta, width)
 	} else {
 		out = appendToolWrapped(out, "    ", "    ", e.Description, logPlain, width)
 	}
 
-	out = append(out, renderedLog{text: truncateDisplay("  参数:", width), kind: logMeta})
+	out = append(out, renderedLog{text: truncateDisplay(tr("tool.label.arguments"), width), kind: logMeta})
 	switch {
 	case !e.HasCall:
-		out = appendToolWrapped(out, "    ", "    ", "（未找到对应的 tool call）", logMeta, width)
+		out = appendToolWrapped(out, "    ", "    ", tr("tool.missingCall"), logMeta, width)
 	case !e.HasArgs || strings.TrimSpace(e.Args) == "":
-		out = appendToolWrapped(out, "    ", "    ", "（无参数）", logMeta, width)
+		out = appendToolWrapped(out, "    ", "    ", tr("tool.noArguments"), logMeta, width)
 	default:
 		out = appendToolWrapped(out, "    ", "    ", e.Args, logPlain, width)
 	}
 
-	out = append(out, renderedLog{text: truncateDisplay("  结果:", width), kind: logMeta})
+	out = append(out, renderedLog{text: truncateDisplay(tr("tool.label.result"), width), kind: logMeta})
 	switch {
 	case !e.HasResult:
-		out = appendToolWrapped(out, "    ", "    ", "（未返回结果）", logMeta, width)
+		out = appendToolWrapped(out, "    ", "    ", tr("tool.noResult"), logMeta, width)
 	case e.Result == "":
-		out = appendToolWrapped(out, "    ", "    ", "（空结果）", logMeta, width)
+		out = appendToolWrapped(out, "    ", "    ", tr("tool.emptyResult"), logMeta, width)
 	default:
 		text := e.Result
 		if rs := []rune(text); len(rs) > maxToolResultRunes {
-			text = string(rs[:maxToolResultRunes]) + fmt.Sprintf("\n…（结果已截断：共 %d 字符，仅显示前 %d 字符）", len(rs), maxToolResultRunes)
+			text = string(rs[:maxToolResultRunes]) + tr("tool.truncated", len(rs), maxToolResultRunes)
 		}
 		out = appendToolWrapped(out, "    ", "    ", text, logPlain, width)
 	}

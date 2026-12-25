@@ -8,35 +8,60 @@ type slashCommand struct {
 	summary string
 }
 
-// slashCommands mirrors /help and is used only for completion and hints. The
-// actual execution still goes through repl.command, so the two never diverge
-// in behaviour.
-var slashCommands = []slashCommand{
-	{name: "/status", summary: "show Host status"},
-	{name: "/version", summary: "show Host and protocol versions"},
-	{name: "/config", summary: "show LLM configuration; /config set URL MODEL [KEY]"},
-	{name: "/sessions", summary: "list sessions"},
-	{name: "/new", summary: "create and select a session (/new [title])"},
-	{name: "/use", summary: "select an existing session (/use SESSION-ID)"},
-	{name: "/history", summary: "show the selected session's messages"},
-	{name: "/export", summary: "write the selected session log JSON (/export [file])"},
-	{name: "/help", summary: "show help and the keymap"},
-	{name: "/quit", summary: "exit this Client (/exit is an alias)"},
-	{name: "/exit", summary: "exit this Client"},
+// slashCommandNames lists the commands in completion order. The summary for
+// each name comes from the selected CLI language catalog (see slashCommandsFor).
+var slashCommandNames = []string{
+	"/status", "/version", "/config", "/sessions", "/new", "/use",
+	"/history", "/export", "/help", "/quit", "/exit",
 }
 
-// slashMatches returns the commands whose name starts with text. Suggestions
-// apply only while the user is still typing the command name (no whitespace
-// yet, so "/config set ..." and ordinary multi-word prompts do not match).
+// slashSummaryKey maps a slash command name to its locale message key.
+var slashSummaryKey = map[string]string{
+	"/status":   "slash.status",
+	"/version":  "slash.version",
+	"/config":   "slash.config",
+	"/sessions": "slash.sessions",
+	"/new":      "slash.new",
+	"/use":      "slash.use",
+	"/history":  "slash.history",
+	"/export":   "slash.export",
+	"/help":     "slash.help",
+	"/quit":     "slash.quit",
+	"/exit":     "slash.exit",
+}
+
+// slashCommandsFor returns the completion menu with summaries localized to
+// lang. Command names themselves are never translated.
+func slashCommandsFor(lang string) []slashCommand {
+	out := make([]slashCommand, 0, len(slashCommandNames))
+	for _, name := range slashCommandNames {
+		out = append(out, slashCommand{name: name, summary: translate(lang, slashSummaryKey[name])})
+	}
+	return out
+}
+
+// slashCommands is the English completion menu, kept for tests and default
+// callers. slashMatchesFor is the language-aware form.
+var slashCommands = slashCommandsFor(DefaultLanguage)
+
+// slashMatches returns the English commands whose name starts with text.
 func slashMatches(text string) []slashCommand {
+	return slashMatchesFor(DefaultLanguage, text)
+}
+
+// slashMatchesFor returns the commands whose name starts with text, with
+// summaries in lang. Suggestions apply only while the user is still typing the
+// command name (no whitespace yet, so "/config set ..." and ordinary
+// multi-word prompts do not match).
+func slashMatchesFor(lang, text string) []slashCommand {
 	if len(text) == 0 || text[0] != '/' {
 		return nil
 	}
-	if strings.ContainsAny(text, " \t\n") {
+	if strings.ContainsAny(text, " 	\n") {
 		return nil
 	}
 	var out []slashCommand
-	for _, c := range slashCommands {
+	for _, c := range slashCommandsFor(lang) {
 		if strings.HasPrefix(c.name, text) {
 			out = append(out, c)
 		}

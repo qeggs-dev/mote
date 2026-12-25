@@ -1,7 +1,5 @@
 package clientcli
 
-import "fmt"
-
 // beginInsert switches to the default typing mode; callers may take an undo
 // snapshot and move the cursor first (i, a, I, A, o, O).
 func (u *vimUI) beginInsert() {
@@ -86,7 +84,7 @@ func (u *vimUI) handleNormalPending(p string, ev keyEvent) cliEffect {
 		return cliEffect{}
 	}
 	if ev.kind != keyRune {
-		u.flash = "未完成的模态命令已取消"
+		u.flash = u.t("normal.pendingCancelled")
 		return cliEffect{}
 	}
 	r := ev.r
@@ -96,7 +94,7 @@ func (u *vimUI) handleNormalPending(p string, ev keyEvent) cliEffect {
 			u.buf.pos = 0
 			u.goalX = -1
 		} else {
-			u.flash = fmt.Sprintf("未绑定 g%c", r)
+			u.flash = u.t("normal.unboundG", r)
 		}
 	case "d":
 		switch r {
@@ -109,19 +107,19 @@ func (u *vimUI) handleNormalPending(p string, ev keyEvent) cliEffect {
 		case '0':
 			u.deleteToStartOp()
 		default:
-			u.flash = fmt.Sprintf("未绑定 d%c", r)
+			u.flash = u.t("normal.unboundD", r)
 		}
 	case "y":
 		if r == 'y' {
 			u.yankCurrentLine()
 		} else {
-			u.flash = fmt.Sprintf("未绑定 y%c", r)
+			u.flash = u.t("normal.unboundY", r)
 		}
 	case "c":
 		if r == 'c' {
 			u.changeCurrentLine()
 		} else {
-			u.flash = fmt.Sprintf("未绑定 c%c", r)
+			u.flash = u.t("normal.unboundC", r)
 		}
 	case "r":
 		u.replaceChar(r)
@@ -225,11 +223,11 @@ func (u *vimUI) handleNormalRune(r rune) cliEffect {
 		u.pushUndo()
 		u.beginInsert()
 		u.buf.insertRune('/')
-		u.flash = "输入 / 命令名（Tab 补全）后 Enter 执行"
+		u.flash = u.t("normal.slashHint")
 	case ':':
 		u.openColon()
 	default:
-		u.flash = fmt.Sprintf("NORMAL 未绑定键 %q · ? 查看键位，i 返回输入", r)
+		u.flash = u.t("normal.unboundKey", r)
 	}
 	return cliEffect{}
 }
@@ -274,7 +272,7 @@ func (u *vimUI) deleteToEndOp() {
 	before := u.buf.clone()
 	k := u.buf.deleteToLineEnd()
 	if k == "" {
-		u.flash = "行尾没有可删除的内容"
+		u.flash = u.t("normal.noCharToDelete")
 		return
 	}
 	u.pushUndoCopy(before)
@@ -324,14 +322,14 @@ func (u *vimUI) deleteCurrentLine() {
 	u.buf.clamp()
 	u.pushUndoCopy(before)
 	u.goalX = -1
-	u.flash = "已删除 1 行 · p 粘贴"
+	u.flash = u.t("normal.deletedLine")
 }
 
 func (u *vimUI) yankCurrentLine() {
 	start, end := u.buf.lineBounds()
 	u.yankLine = string(u.buf.text[start:end])
 	u.hasYank = true
-	u.flash = "已复制 1 行 · p 粘贴"
+	u.flash = u.t("normal.yankedLine")
 }
 
 func (u *vimUI) changeCurrentLine() {
@@ -352,7 +350,7 @@ func (u *vimUI) replaceChar(r rune) {
 		return
 	}
 	if u.buf.pos >= len(u.buf.text) || u.buf.text[u.buf.pos] == '\n' {
-		u.flash = "光标下没有可替换的字符"
+		u.flash = u.t("normal.noReplaceChar")
 		return
 	}
 	before := u.buf.clone()
@@ -394,7 +392,7 @@ func (u *vimUI) substituteChar() {
 func (u *vimUI) joinNextLine() {
 	_, le := u.buf.lineBounds()
 	if le >= len(u.buf.text) {
-		u.flash = "没有下一行可合并"
+		u.flash = u.t("normal.noNextLine")
 		return
 	}
 	before := u.buf.clone()
@@ -425,7 +423,7 @@ func (u *vimUI) gotoLastLine() {
 
 func (u *vimUI) pasteAfter() {
 	if !u.hasYank {
-		u.flash = "没有可粘贴的内容 · 先用 yy 复制一行"
+		u.flash = u.t("normal.nothingToPaste")
 		return
 	}
 	before := u.buf.clone()
@@ -440,12 +438,12 @@ func (u *vimUI) pasteAfter() {
 	}
 	u.pushUndoCopy(before)
 	u.goalX = -1
-	u.flash = "已粘贴"
+	u.flash = u.t("normal.pasted")
 }
 
 func (u *vimUI) pasteBefore() {
 	if !u.hasYank {
-		u.flash = "没有可粘贴的内容 · 先用 yy 复制一行"
+		u.flash = u.t("normal.nothingToPaste")
 		return
 	}
 	before := u.buf.clone()
@@ -460,12 +458,12 @@ func (u *vimUI) pasteBefore() {
 	}
 	u.pushUndoCopy(before)
 	u.goalX = -1
-	u.flash = "已粘贴"
+	u.flash = u.t("normal.pasted")
 }
 
 func (u *vimUI) undoOnce() {
 	if len(u.undo) == 0 {
-		u.flash = "没有可撤销的更改"
+		u.flash = u.t("normal.nothingToUndo")
 		return
 	}
 	last := u.undo[len(u.undo)-1]
@@ -473,5 +471,5 @@ func (u *vimUI) undoOnce() {
 	u.buf = last
 	u.goalX = -1
 	u.pending = ""
-	u.flash = "已撤销"
+	u.flash = u.t("normal.undone")
 }

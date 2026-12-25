@@ -52,7 +52,7 @@ func trimExportPath(s string) string {
 // mote-session-<id>.json in the current directory when no path was given.
 func (r *repl) exportSession(arg string) error {
 	if r.current == "" {
-		return failure.New(failure.Usage, "no current session; use /new or send a message first")
+		return failure.New(failure.Usage, "%s", r.t("cmd.history.noSession"))
 	}
 	exp, err := r.api.ExportSession(r.ctx, r.current)
 	if err != nil {
@@ -81,6 +81,6 @@ func (r *repl) exportSession(arg string) error {
 	if abs, absErr := filepath.Abs(path); absErr == nil {
 		shown = abs
 	}
-	fmt.Fprintf(r.out, "exported session %s (%d entries) to %s\n", id, len(exp.Entries), shown)
+	fmt.Fprintf(r.out, r.t("cmd.export.done"), id, len(exp.Entries), shown)
 	return nil
 }

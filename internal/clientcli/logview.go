@@ -24,6 +24,9 @@ type logBlock struct {
 // Lines are wrapped only when rendered, so terminal resizes reflow the text.
 type logView struct {
 	blocks []logBlock
+	// lang localizes tool-entry chrome (labels, truncation notes). Empty falls
+	// back to English so a bare logView works in tests.
+	lang string
 }
 
 func (l *logView) append(text string, kind logKind) {
@@ -51,7 +54,7 @@ func (l *logView) appendOutput(text string) {
 		switch {
 		case strings.HasPrefix(trimmed, "→ "), strings.HasPrefix(trimmed, "← "):
 			kind = logTool
-		case strings.HasPrefix(trimmed, "(new session "):
+		case isNewSessionNotice(trimmed):
 			kind = logMeta
 		case strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "tokens]"):
 			kind = logMeta
@@ -98,7 +101,7 @@ func (l *logView) renderLines(width int) []renderedLog {
 	out := make([]renderedLog, 0, len(l.blocks))
 	for _, b := range l.blocks {
 		if b.tool != nil {
-			out = append(out, renderToolEntry(b.tool, width)...)
+			out = append(out, renderToolEntryLang(l.lang, b.tool, width)...)
 			continue
 		}
 		if b.markdown != "" {

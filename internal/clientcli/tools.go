@@ -13,8 +13,6 @@ import (
 const (
 	maxToolDescriptionRunes = 160
 	maxToolResultRunes      = 20000
-	toolNoDescription       = "（无描述）"
-	toolUnnamed             = "tool"
 )
 
 // toolEntry is one tool call plus its matching tool result. Tool calls are
@@ -69,25 +67,29 @@ func summarizeToolDescription(desc string) string {
 }
 
 func toolDisplayName(name string) string {
+	return toolDisplayNameLang(DefaultLanguage, name)
+}
+
+func toolDisplayNameLang(lang, name string) string {
 	name = oneLine(name)
 	if name == "" {
-		return toolUnnamed
+		return translate(lang, "tool.unnamed")
 	}
 	return name
 }
 
 // toolEntryHeader is the default one-line collapsed view. It carries only the
 // stable number, tool name and (summarised) description.
-func toolEntryHeader(e *toolEntry) string {
+func toolEntryHeader(lang string, e *toolEntry) string {
 	desc := summarizeToolDescription(e.Description)
 	if desc == "" {
-		desc = toolNoDescription
+		desc = translate(lang, "tool.noDescription")
 	}
 	suffix := ""
 	if e.Expanded {
-		suffix = "  [已展开]"
+		suffix = translate(lang, "tool.expandedSuffix")
 	}
-	return fmt.Sprintf("→ [%d] %s · %s%s", e.ID, toolDisplayName(e.Name), desc, suffix)
+	return fmt.Sprintf("→ [%d] %s · %s%s", e.ID, toolDisplayNameLang(lang, e.Name), desc, suffix)
 }
 
 func findToolForResult(entries []*toolEntry, callID string) *toolEntry {
@@ -179,10 +181,10 @@ func (u *vimUI) applyTurn(res wire.SendMessageResponse) {
 		printed = true
 	}
 	if !printed {
-		u.log.append("(empty response)", logPlain)
+		u.log.append(u.t("render.emptyResponse"), logPlain)
 	}
 	if res.ToolCalls > 0 {
-		u.log.append(fmt.Sprintf("[%d tool call(s), %d step(s), %d tokens]", res.ToolCalls, res.Steps, res.Usage.TotalTokens), logMeta)
+		u.log.append(u.t("render.toolSummary", res.ToolCalls, res.Steps, res.Usage.TotalTokens), logMeta)
 	}
 }
 
@@ -198,7 +200,7 @@ func (u *vimUI) toolByID(id int) *toolEntry {
 func (u *vimUI) commandToolState(op, args string) {
 	tokens := strings.Fields(args)
 	if len(tokens) == 0 {
-		u.log.append(fmt.Sprintf("error: usage: :%s <N|all>", op), logError)
+		u.log.append(u.t("tool.usage", op), logError)
 		return
 	}
 	all := false
@@ -211,7 +213,7 @@ func (u *vimUI) commandToolState(op, args string) {
 		}
 		n, err := strconv.Atoi(t)
 		if err != nil || n < 1 {
-			u.log.append(fmt.Sprintf("error: invalid tool number %q · usage: :%s <N|all>", tok, op), logError)
+			u.log.append(u.t("tool.invalidNumber", tok, op), logError)
 			return
 		}
 		ids = append(ids, n)
@@ -231,9 +233,9 @@ func (u *vimUI) commandToolState(op, args string) {
 			apply(e)
 		}
 		if len(u.tools) == 0 {
-			u.flash = "还没有工具条目"
+			u.flash = u.t("tool.none")
 		} else {
-			u.flash = fmt.Sprintf(":%s all · %d 个工具条目", op, len(u.tools))
+			u.flash = u.t("tool.allFlash", op, len(u.tools))
 		}
 		return
 	}
@@ -241,43 +243,43 @@ func (u *vimUI) commandToolState(op, args string) {
 	for _, id := range ids {
 		e := u.toolByID(id)
 		if e == nil {
-			u.log.append(fmt.Sprintf("error: no tool entry [%d] · :tools 查看列表", id), logError)
+			u.log.append(u.t("tool.noEntry", id), logError)
 			continue
 		}
 		apply(e)
 		applied++
 	}
 	if applied == 1 && len(ids) == 1 {
-		state := "折叠"
+		state := u.t("tool.state.collapsed")
 		if e := u.toolByID(ids[0]); e != nil && e.Expanded {
-			state = "展开"
+			state = u.t("tool.state.expanded")
 		}
 		switch op {
 		case "expand":
-			u.flash = fmt.Sprintf("[%d] 已展开", ids[0])
+			u.flash = u.t("tool.flash.expanded", ids[0])
 		case "collapse":
-			u.flash = fmt.Sprintf("[%d] 已折叠", ids[0])
+			u.flash = u.t("tool.flash.collapsed", ids[0])
 		case "toggle":
-			u.flash = fmt.Sprintf("[%d] %s", ids[0], state)
+			u.flash = u.t("tool.flash.state", ids[0], state)
 		}
 	}
 }
 
 func (u *vimUI) commandListTools() {
 	if len(u.tools) == 0 {
-		u.log.append("还没有工具条目", logMeta)
+		u.log.append(u.t("tool.none"), logMeta)
 		return
 	}
 	for _, e := range u.tools {
-		state := "折叠"
+		state := u.t("tool.state.collapsed")
 		if e.Expanded {
-			state = "展开"
+			state = u.t("tool.state.expanded")
 		}
 		desc := summarizeToolDescription(e.Description)
 		if desc == "" {
-			desc = toolNoDescription
+			desc = u.t("tool.noDescription")
 		}
-		u.log.append(fmt.Sprintf("[%d] %s · %s · %s", e.ID, toolDisplayName(e.Name), desc, state), logPlain)
+		u.log.append(fmt.Sprintf("[%d] %s · %s · %s", e.ID, toolDisplayNameLang(u.lang, e.Name), desc, state), logPlain)
 	}
 	u.scroll = 0
 }

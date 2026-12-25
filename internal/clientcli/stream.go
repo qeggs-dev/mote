@@ -14,6 +14,7 @@ import (
 // are printed from the final response after the turn completes.
 type lineStreamPrinter struct {
 	out            io.Writer
+	lang           string
 	wroteText      bool
 	wroteReasoning bool
 	needNewline    bool
@@ -30,7 +31,7 @@ func (p *lineStreamPrinter) handle(ev wire.StreamEvent) {
 				_, _ = io.WriteString(p.out, "\n")
 				p.needNewline = false
 			}
-			_, _ = io.WriteString(p.out, "[thinking] ")
+			_, _ = io.WriteString(p.out, translate(p.lang, "stream.thinkingPrefix"))
 			p.wroteReasoning = true
 		}
 		p.writePlain(ev.Delta)
@@ -196,16 +197,16 @@ func (u *vimUI) renderLiveLines(width int) []renderedLog {
 			out = append(out, renderedLog{text: line, kind: kind})
 		}
 	}
-	status := "✻ 流式输出"
+	status := u.t("live.streaming")
 	if l.step > 0 {
-		status += fmt.Sprintf(" · 第 %d 步", l.step)
+		status += u.t("live.step", l.step)
 	}
 	if l.compacting {
-		status = "✻ 正在压缩上下文…"
+		status = u.t("live.compacting")
 	}
 	add(status, logMeta)
 	if strings.TrimSpace(l.reasoning) != "" {
-		add("✻ 思考中…", logMeta)
+		add(u.t("live.reasoning"), logMeta)
 		lines := strings.Split(strings.TrimRight(l.reasoning, "\n"), "\n")
 		if len(lines) > 30 {
 			lines = append([]string{"…"}, lines[len(lines)-30:]...)
@@ -220,21 +221,21 @@ func (u *vimUI) renderLiveLines(width int) []renderedLog {
 		}
 	}
 	for _, t := range l.tools {
-		state := "运行中"
+		state := u.t("live.toolRunning")
 		if t.hasResult {
 			if t.isError {
-				state = "出错"
+				state = u.t("live.toolError")
 			} else {
-				state = "完成"
+				state = u.t("live.toolDone")
 			}
 		}
 		name := t.name
 		if name == "" {
-			name = "tool"
+			name = u.t("live.toolFallback")
 		}
 		text := fmt.Sprintf("→ %s · %s", name, state)
 		if t.arguments != "" {
-			text += " · " + summarizeArguments(t.arguments)
+			text += " · " + summarizeArguments(u.lang, t.arguments)
 		}
 		add(text, logTool)
 	}

@@ -17,20 +17,20 @@ mote web: http://127.0.0.1:<port>/?key=<browser-key>
 - 主区：按 `seq` 渲染完整 `session_log` 的 `entries`（不是只用模型可见的 `messages`）：`user/message` 为用户气泡；`assistant/message` 显示正文，并在 `reasoning` 非空时先显示一个默认折叠的「思维链 · 单行预览」块：summary 展示推理原文的**单行预览**（所有换行/连续空白折叠为空格，所以换行后直接接着显示下一行开头），超宽时用省略号截断且不换行；点击展开后显示原始多行全文（保留换行）。`tool/call` 用 `call_id` 找对应的 `tool/result`，把调用名、参数、结果全文放进**同一个**默认折叠的 `<details class="tool-group">` 卡片组；summary 形如「工具调用 · 编辑文件 · 更新 greeting.txt 的问候语」（工具名按界面语言本地化；操作描述取 `tool/call.data.arguments` JSON 的必填 `description` 字段，旧日志没有时回退「工具调用 · 工具名 · 参数摘要」），展开后包含「操作描述 / 调用参数 / 结果」三段、seq/time/call id 与错误/未完成/无对应调用的状态标注。没有对应结果的 call 和没有对应 call 的 result 都不会被丢弃。未知类型的未来日志行仍以折叠的原始 JSON 显示，便于审计。
 - 输入区：多行 textarea，`Enter` 发送、`Shift+Enter` 换行；`Esc` 关闭配置面板，或在输入框聚焦时清空草稿；输入框随内容自动长高（上限 200px 后内部滚动）。 回合进行中（发送按钮显示「插话」）输入框与按钮保持可用：按 Enter 不再开第二个回合，而是 `POST /api/ui/sessions/{id}/steer`；成功后清空输入、在消息末尾乐观显示带「插话」标签的用户气泡，等待原回合的最终响应返回后再按完整 `entries` 重绘。若回合刚好结束（409 `CONFLICT`）则显示提示并保留输入。
 - 底部会话统计栏：输入区下方的 `#stats-bar` 以四个指标组显示当前会话的轮/步与平均 tok/s、输入 token 与缓存命中率、总计 token、最近一次请求的上下文 token；无当前会话或尚无日志时隐藏。详见下节。
-- 设置面板：原「配置」弹窗扩展成含模型协议、Base URL、Model、API Key、思考强度、初始提示词、主题与 Host 密码/锁定的设置中心。API key 输入框始终为空（placeholder 提示已设置/未设置）；留空保存表示保留旧 key，响应只含 `api_key_set`，不含 key 明文。详见下节「设置、主题与 Host 锁定」。
+- 设置面板：一个弹窗内分成 4 个 ARIA 标签页——**模型与连接** / **生成与上下文** / **外观** / **安全与锁定**（详见下节），合并模型协议、Base URL、Model、API Key、获取模型列表、思考强度、初始提示词、上下文与流式开关、主题、CLI 默认语言以及 Host 密码/锁定。API key 输入框始终为空（placeholder 提示已设置/未设置）；留空保存表示保留旧 key，响应只含 `api_key_set`，不含 key 明文。
 - 主题：亮白与暗色两套，跟随 `prefers-color-scheme`；配色、细描边、圆角与系统字体栈对齐 DSH 的亮/暗视觉（见下节）。窄屏可用，无外部 CDN/字体/图片。
 
 ## 流式输出（默认开启）
 
 模型设置 `streaming=true`（Host 默认值）时，WebUI 的发送不再等整轮结束：`handleSend` 用 `fetch` POST 同源代理 `/api/ui/sessions/{id}/messages/stream`（`X-Mote-Web: 1`、`Accept: text/event-stream`），用 `ReadableStream` + `TextDecoder` 解析 SSE，实时更新聊天区末尾的临时 assistant 气泡：
 
-- `article.msg.role-assistant.streaming[data-streaming="true"]`：`.stream-status`（第 N 步 / 正在压缩上下文…）、默认折叠的 `details.reasoning`（summary 单行预览、展开完整 reasoning 原文）、`.live-content`（textContent 增量拼接）、`.live-tools` 中每个调用的运行中/完成/出错行（`data-call-id`；`→ tool 参数 · 状态`）。状态文案来自新 i18n key `stream.step` / `stream.compacting` / `stream.tool_running` / `stream.tool_done` / `stream.tool_error` / `stream.disconnected` / `stream.cancelled`。
+- `article.msg.role-assistant.streaming[data-streaming="true"]`：`.stream-status`（第 N 步 / 正在压缩上下文…）、默认折叠的 `details.reasoning`（summary 单行预览、展开完整 reasoning 原文）、`.live-content.md`（增量文本用安全 Markdown 渲染器重绘当前容器，见下节）、`.live-tools` 中每个调用的运行中/完成/出错行（`data-call-id`；`→ tool 参数 · 状态`）。状态文案来自新 i18n key `stream.step` / `stream.compacting` / `stream.tool_running` / `stream.tool_done` / `stream.tool_error` / `stream.disconnected` / `stream.cancelled`。
 - 增量到达时只更新 live DOM（不重绘已提交 entries）；收到 `done` 后清空 live，用 `response.entries` 走既有 `renderMessages` 完整渲染，所以最终正文只出现一次、折叠/审计视图与旧行为一致。
 - SSE `error` 事件、HTTP 非 2xx、流在 done 前断开、Abort 都清理临时 live 并恢复输入框内容（错误显示在 `#chat-error`）。锁定 Host 时 abort 正在进行的 fetch。
 - 审批轮询（300ms GET approval、POST 决定）与流同时运行：审批卡片显示时 live 气泡保留，批准后流继续。
 - 设置页新增 `#config-streaming` 复选框（`name="streaming"`，默认勾选）和 `config.streaming` / `config.streaming_hint` 12 语言文案；保存时与其它上下文设置一起按模型提交，未改字段仍可省略。`GET /api/ui/config` 的 `streaming` 会回填复选框（缺字段按非流式旧 Host）。
 - `streaming` 不为 true 时（用户关闭、旧 Host 缺字段）发送仍走原 `POST /api/ui/sessions/{id}/messages` 同步 JSON 路径，无增量、无 SSE。
-- 浏览器端实现全部用 `textContent`/DOM API，不注入 HTML。
+- 浏览器端实现只用 `textContent` 与 `createElement`/`createTextNode` 等 DOM API，不解析或注入 HTML。
 
 完整事件、Host SSE 端点、代理与容器细节见 [streaming.md](streaming.md)。
 
@@ -57,7 +57,17 @@ WebUI 的亮色主题以**亮白画布**为底（`#ffffff`），侧栏与低层 
 
 **可审计性**：工具组和思维链卡片的折叠只是显示层，日志原文、chat/tool 参数、结果（过长时仅截断显示并明确标出）、seq/time/call id、错误状态都保留在 DOM 中可展开查看；节点带有 `data-log-seq` / `data-log-type` / `data-call-id` / `data-state` 属性。数据源与完整审计查询见 [session-log.md](session-log.md)。
 
-页面脚本使用 `textContent`/DOM API 渲染模型与用户文本，不把消息当 HTML 插入；测试覆盖含 `<img onerror=...>` 的消息不进入 DOM 元素。
+页面脚本只使用 `createElement`/`createTextNode`/`textContent` 等 DOM API 渲染：用户/系统消息、reasoning、工具参数/结果仍是纯文本；assistant 正文走下述 Markdown 渲染器，模型文本从不作为 HTML 解析；测试覆盖含 `<img onerror=...>`、`<script>` 的消息不进入 DOM 元素。
+
+## Markdown 渲染（assistant 正文）
+
+只有 assistant 正文使用本地纯 JS Markdown 渲染：历史 `assistant/message.data.content` 与流式 live 气泡的 `.live-content.md`；用户输入、reasoning、tool 参数/结果、system 消息与未知日志保持原有的 `textContent` 纯文本。实现位于 `assets/app.js`（无外部依赖、无网络）：
+
+- **块级语法**：ATX 标题 `#`…`######`；段落与单换行（段落内换行输出 `<br>`，保留尾随空格）；围栏代码块（三个反引号或三个波浪线开头，可带语言标签显示在 `.md-code-head`，`pre` 保留缩进/换行且 `white-space: pre; overflow: auto` 可横向滚动；未闭合围栏延续到文末）；无序/有序列表（支持缩进嵌套、有序列表 `start`）；任务列表 `- [x]`/`- [ ]`（禁用 checkbox）；引用（可嵌套）；`---`/`***`/`___` 分隔线。未实现表格。
+- **行内语法**：`**粗体**` / `__粗体__`、`*斜体*` / `_斜体_`、`~~删除线~~`、行内代码（反引号，内部不再解析 Markdown）、`[text](url)`、`<https://…>` / 裸 http(s) 自动链接、`mailto:`，以及反斜杠转义。未闭合的强调/链接/行内代码保持字面文本；强调支持 `***both***`、`**bold *italic* tail**` 等常见嵌套；解析带递归与搜索长度/次数上限，避免超长/恶意输入拖死流式增量渲染。
+- **安全**：不解析内联 HTML；`<script>`、`<img onerror=…>`、`<iframe>`、`<svg>` 等都只成为文本节点。链接 URL 去掉 ASCII 控制/空白后只允许 `http`/`https`/`mailto` 白名单，拒绝 `javascript:`、`data:`、`vbscript:`、`file:`、相对/协议相对地址与含反斜杠的值；安全的锚点设置 `target="_blank" rel="noopener noreferrer"`；被拒绝的链接保留为字面 Markdown 文本，不生成 `<a>`。链接标签内不再解析嵌套链接，且标签文本仍按 DOM 文本渲染。全部输出通过 `createElement`/`createTextNode`/`textContent` 构造，无 HTML 注入 sink。
+- **流式**：每个 `text_delta` 只重绘当前 live 的 `.live-content.md`（从零重解析当前累计文本）；`done` 后清空 live 并按 `response.entries` 完整重绘收敛，最终正文只出现一次。`.md` 样式（标题、段落、列表、引用、`pre`/`code`、链接、`hr`；不含表格）使用现有亮/暗主题变量与系统字体；长词/链接 `overflow-wrap: anywhere`，代码块横向滚动。
+- **测试**：`markdown_test.go` 的 Node DOM harness 覆盖标题/段落/换行/强调/嵌套/转义、嵌套列表/任务列表/有序 start、引用/分隔线、围栏代码与未闭合、链接白名单与自动链接、原始 HTML/XSS 不变成元素、未闭合语法、空输入；`settings_runtime_test.go` 的流式场景覆盖增量 Markdown、关闭围栏、点选链接与 done 收敛无重复。
 
 
 ## 底部会话统计栏
@@ -76,20 +86,28 @@ WebUI 的亮色主题以**亮白画布**为底（`#ffffff`），侧栏与低层 
 
 ## 设置、主题与 Host 锁定
 
-左下角侧边栏底部的「设置」按钮打开扩展后的设置弹窗（原 `#config-panel` 模态，内部滚动分组）：
+左下角侧边栏底部的「设置」按钮打开设置弹窗（`#config-panel`）。弹窗内分成 **4 个标签页**：`#config-tab-model` 模型与连接 / `#config-tab-generation` 生成与上下文 / `#config-tab-appearance` 外观 / `#config-tab-security` 安全与锁定；对应 `role="tabpanel"` 面板 `#config-panel-model` / `#config-panel-generation` / `#config-panel-appearance` / `#config-panel-security`。同一时间只显示当前面板（其余 `hidden`），切换标签只改 `hidden`/ARIA，不重置任何未保存输入或错误状态；每次打开固定选第一页「模型与连接」。tab 是 `type="button" role="tab"`，带 `aria-selected` / `aria-controls` / `tabindex`；tablist 上有 `data-i18n-aria-label="config.tabs.label"`。键盘 ←/→ 循环、Home/End 跳到首/尾并聚焦；Enter 不会误提交。`#config-form` 包含 4 个面板与公共 footer（`#config-message` 与 `#config-cancel`/`#config-save`），保存时隐藏标签里的输入也随表单提交；Esc/取消/关闭/保存/密码操作保持原行为。
 
-- **模型**：协议 `<select id="config-protocol">`（`openai` 兼容 Chat Completions / `anthropic` Messages / `gemini` generateContent）、Base URL、Model、API Key（始终空白，留空保持旧 key，不回显）、思考强度 `<select id="config-reasoning">`（默认 / low / medium / high）、初始系统提示词 `<textarea id="config-system-prompt">`（空=内置默认；非空覆盖角色描述但 Host 仍追加每次工具调用必须带 `description` 的规则）。保存走 `PUT /api/ui/config`；GET 回填新字段；`password_set` 决定安全区状态。
+- **模型与连接**：协议 `<select id="config-protocol">`（`openai` 兼容 Chat Completions / `anthropic` Messages / `gemini` generateContent）、Base URL、Model、API Key（始终空白，留空保持旧 key，不回显）、**获取模型列表**按钮、可选模型按钮与 `datalist`（详见下节）。
+- **生成与上下文**：思考强度 `<select id="config-reasoning">`（默认 / low / medium / high）、初始系统提示词 `<textarea id="config-system-prompt">`（空=内置默认；非空覆盖角色描述但 Host 仍追加每次工具调用必须带 `description` 的规则），以及下述 per-model 上下文/流式项。保存走 `PUT /api/ui/config`；GET 回填全部字段；`password_set` 决定安全区状态。
 - **上下文压缩与流式（每模型）**：三个数字输入与两个开关——`#config-context-limit`（`context_limit_tokens`，默认 128000，1..4,000,000）、`#config-compact-after`（`compact_after_tokens`，默认上限的 75%；0 或留空在前端提交 0，由 Host 取 75%）、`#config-keep-recent`（`keep_recent_messages`，默认 100，0..1000）、`#config-send-reasoning`（`send_reasoning` checkbox，默认关闭，回传此前 assistant 的 reasoning 到后续模型请求，见 [llm.md](llm.md)）、`#config-streaming`（`streaming` checkbox，默认开启，关闭后整条链路使用非流式；见 [streaming.md](streaming.md)）。表单有 12 语言帮助文案，提示这些值按模型名分别保存；前端提交前校验整数范围与阈值 `<=` 上限，不合法只显示本地化错误且不发 PUT；保存成功用响应回填生效值（阈值 0 会显示 Host 返回的 75% 实际值）。仅改模型名且未改动上下文数值时，payload 不带这四个字段，让 Host 返回/加载目标模型已存设置；编辑了任一字段则整组发到新模型名下。旧客户端省略这些字段时 Host 保留 per-model 值。
-- **外观**：`<select id="config-theme">` 跟随系统 / 浅色 / 深色，保存在 `localStorage["mote.theme"]`，即时在 `<html data-theme="…">` 生效并在下次打开恢复；`system` 使用 `prefers-color-scheme`。CSS 对 `data-theme` 强制亮/暗 token，保留与 DSH 相同的配色、细描边与系统字体。
+- **外观**：`<select id="config-theme">` 跟随系统 / 浅色 / 深色，保存在 `localStorage["mote.theme"]`，即时在 `<html data-theme="…">` 生效并在下次打开恢复；`system` 使用 `prefers-color-scheme`。CSS 对 `data-theme` 强制亮/暗 token，保留与 DSH 相同的配色、细描边与系统字体。另有 **CLI 默认语言** `<select id="config-cli-language" name="cli_language">`：选项由 `i18n.languages` 动态生成（沿用现有 12 语言 native 名称），保存时随 config PUT 发送 `cli_language`，GET 回填；Host 将其存在全局 settings 的 `cli.language`（默认 `en`，不随模型切换；大小写不敏感规范化成 canonical locale code）。
 - **安全**：显示 `password_set` 状态；当前密码（已设置时必填）与新密码（password input，均不写 localStorage/日志；提交后清空）。「保存密码」调用 `PUT /api/ui/security/password`；「移除密码」提交空 `new_password`。已设置后改密码/移除都要当前密码。「立即锁定 Host」在已设密码时可用：`POST /api/ui/lock` 成功后清空界面会话、消息与密码字段，进入全屏锁定屏。
 - **锁定屏** `#lock-screen`：页面启动 `GET /api/ui/status` 若 `locked:true`（包括 Host 因加密数据库重启后直接处于锁定态），或刚点立即锁定，即显示密码输入与解锁按钮。此时只调用 `POST /api/ui/unlock`；错误显示本地化错误，成功后重新拉 status / config / 会话并恢复 UI。锁定时 status 的 `schema_version` 为 0。
 - **导出**：顶栏「导出会话日志」在无当前会话时禁用；点击通过 `GET /api/ui/sessions/{id}/export` 获取 `wire.SessionExport` JSON，用 Blob 下载 `mote-session-<id>.json`，不包含 API Key/bearer/密码。格式与字段见 [security.md](security.md#相关-api新增) 与 [protocol.md](protocol.md)。
 
 设置、锁定、解锁、插话与导出要求的 Host 行为、密码处理和加密边界见 [security.md](security.md)。
 
+### 获取模型列表（模型与连接标签）
+
+- 入口 `#config-models-fetch`（`type="button"`，带 `#config-models-spinner` 与 `#config-models-fetch-label`）：加载中 disabled、转圈、`aria-busy="true"` 并显示 `config.models.fetching`；重复点击忽略。请求 `POST /api/ui/config/models`，body `{base_url, protocol, api_key?}`。API Key 取当前输入框值（trim）；为空时**仅当**当前 Base URL（忽略尾斜杠）与协议都等于已保存配置且 `api_key_set` 才在 Host 端复用已保存 key（请求不带 `api_key` 字段）；否则前端直接显示 `config.models.need_key`，Host 也会以 400 校验。已存 key 从不回传浏览器。前端另对空 URL / 非 http(s) URL 给出 `config.models.need_url` / `invalid_url` 本地化错误且不发请求。
+- 成功：`#config-models-list` 显示可点击的模型按钮（`data-model`，点击填 `#config-model` 并高亮；仍可手动输入），`datalist#config-model-options` 提供输入补全；`#config-models-status`（role=status，aria-live=polite）显示 `config.models.loaded` 数量。加载中先清空旧列表，失败/空结果不写回输入框。
+- 失败：`#config-models-status` 加错误样式并显示本地化消息——`MODEL_LIST_TIMEOUT`→`config.models.timeout`、`MODEL_LIST_EMPTY`→`config.models.empty`、其它→`config.models.failed` 带 `formatError`；按钮/转圈恢复可重试，表单内容（URL、Key、Model、上下文、其他标签）保持不变；显示前把本次提交的 key 再次替换为 `[redacted]`（即使 Host/上游错误回显）。关闭设置、锁定或 HOST_LOCKED 会使在途请求的序号失效，迟到响应不写入已关闭面板；重新打开是干净状态。成功返回的模型名若含提交的 key 也会在前端脱敏。
+- 协议/端点/超时/错误码细节见 [protocol.md](protocol.md#模型列表发现)。
+
 ## 界面语言（i18n）
 
-WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，在页面中先于 app.js 加载）里，支持 **12 种常见语言**：`zh-CN` 简体中文、`zh-TW` 繁體中文、`en` English、`ja` 日本語、`ko` 한국어、`es` Español、`fr` Français、`de` Deutsch、`it` Italiano、`pt-BR` Português (Brasil)、`ru` Русский、`vi` Tiếng Việt。英文是最终 fallback；每个 locale 有同一套 158 个 key，支持 `{name}` 占位符插值、缺失 key 回退英文、显式指定 locale 后立即重绘。
+WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，在页面中先于 app.js 加载）里，支持 **12 种常见语言**：`zh-CN` 简体中文、`zh-TW` 繁體中文、`en` English、`ja` 日本語、`ko` 한국어、`es` Español、`fr` Français、`de` Deutsch、`it` Italiano、`pt-BR` Português (Brasil)、`ru` Русский、`vi` Tiếng Việt。英文是最终 fallback；每个 locale 有同一套 201 个 key，支持 `{name}` 占位符插值、缺失 key 回退英文、显式指定 locale 后立即重绘。新增 key：4 个标签页/模型列表/CLI 默认语言相关 `config.tabs.label`、`config.tab.model`、`config.tab.generation`、`config.models.*`（fetch/fetching/loaded/list_label/need_url/need_key/invalid_url/failed/empty/timeout/hint）与 `config.cli_language` / `config.cli_language_hint`。
 
 - **locale 选择优先级**：URL 查询参数 `?lang=…`（允许 `zh`、`zh-Hans`、`zh-Hant`、`zh-HK`、`pt`、`en-US` 等别名）→ 上次选择保存在 `localStorage["mote.locale"]`（只存语言偏好）→ `navigator.languages / navigator.language` → 英文。首次 `/?key=…&lang=ja` 的 key 兑换 303 会只去掉 `key` 并保留 `lang` 等查询参数；加载时与切换后都用 `history.replaceState` 把 `lang` 写入当前 URL（不增加历史项），并同步 `<html lang>`。
 - 顶栏的 `<select id="lang-select">` 用各自 native 名称列出 12 种语言，切换时即时更新状态条、会话列表/空态、消息折叠块的提示与按钮、配置面板、错误与占位文案，以及日期/数字格式（`toLocaleString`），不 reload 页面。页面 HTML 中保留中文 fallback 文本与 `data-i18n` / `data-i18n-placeholder` / `data-i18n-aria-label` 属性，脚本加载后按当前 locale 应用。
@@ -104,8 +122,9 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /api/ui/status` | Host 状态 + WebUI 版本 + **`workspace`** + **`sandbox_mode`**（pending/workspace/none） |
-| `GET /api/ui/config` | 脱敏配置（`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、`context_limit_tokens`、`compact_after_tokens`、`keep_recent_messages`、`send_reasoning`、`streaming`、`password_set`） |
-| `PUT /api/ui/config` | 配置更新请求代理到 Host `/api/v1/config`（上下文/推理开关等指针字段原样转发）；返回新的脱敏生效 config |
+| `GET /api/ui/config` | 脱敏配置（`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、`context_limit_tokens`、`compact_after_tokens`、`keep_recent_messages`、`send_reasoning`、`streaming`、`password_set`、`cli_language`） |
+| `PUT /api/ui/config` | 配置更新请求代理到 Host `/api/v1/config`（上下文/推理开关、`cli_language` 等指针字段原样转发；省略 `cli_language` 保留原值）；返回新的脱敏生效 config |
+| `POST /api/ui/config/models` | 模型列表发现代理：body `{base_url, protocol, api_key?}` → `{models:[…]}`（排序去重）；**必须带 `X-Mote-Web: 1` + 同源 + cookie**，缺字段/空列表/超时/上游失败映射为 400/502/504 与 Host 错误码；错误与返回模型名对提交 key 再次脱敏；已存 key 复用规则同下节 protocol |
 | `GET /api/ui/sessions` | `{sessions:[Session...]}` |
 | `POST /api/ui/sessions` | `{title}` → 201 `{session}` |
 | `GET /api/ui/sessions/{id}/messages` | `{session, messages:[...model-visible...], entries:[...完整 session_log...]}` |
@@ -132,3 +151,10 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 - pending 时页面顶部 `#sandbox-banner`（role=status）显示黄色提示：尚未建立沙盒，首次 file/shell/search 调用会请求同意，拒绝则进入无沙盒模式；none 时显示红色加粗 **NO-SANDBOX MODE** 警告：文件与 shell 工具可无审批访问任意路径，工作区边界不生效。workspace 模式隐藏 banner。`handleLocaleChange` 会重绘这两处文字。
 - i18n 新增 12 语言 key：`host.sandbox`、`sandbox.mode.workspace`、`sandbox.mode.pending`、`sandbox.mode.none`、`sandbox.pending.detail`、`sandbox.none.detail`。测试：`internal/clientweb/sandbox_ui_test.go` 静态检查标记/CSS/i18n/状态 DTO，`approval_proxy_test.go` 断言 status 代理带 `sandbox_mode`。
 - 审批卡片无需新字段：沙盒同意请求的 `tool:"workspace"`、`action:"sandbox"`、`target`/`workspace` 候选路径、description 与 reason 都走现有卡片显示。
+
+## 阶段 16：设置标签页、模型列表与 Markdown
+
+- **设置标签页**：`#config-panel` 拆成 `role="tablist"` + 4 个 `role="tab"`（`type="button"`）+ 4 个 `role="tabpanel"`（`aria-labelledby`/`aria-controls`/`aria-selected`/`aria-hidden 由 JS 同步 `hidden`/`tabindex`）；键盘 ←/→ 循环、Home/End；打开默认第一页；切换只改可见性，不丢输入/错误；`#config-form` 继续作为唯一表单，隐藏面板字段照常提交，`#config-save`/`#config-cancel`/`#config-close`/`#password-save`/`#password-remove`/`#lock-host`/`#config-message` 语义不变。窄屏下 `.config-tabs` 横向滚动、`.modal` 为 flex 列且 `overflow:hidden`，只有 `.tab-panel` 纵向滚动。
+- **模型列表**：新增 `POST /api/v1/config/models` 与 `POST /api/ui/config/models`，三协议（OpenAI 兼容 GET {base_url}/models Bearer；Anthropic v1/models x-api-key + anthropic-version + 分页；Gemini v1beta/models x-goog-api-key + pageSize=1000 + nextPageToken）结果排序去重；key 留空仅当 base_url（忽略尾斜杠）与协议匹配已保存配置时复用；错误码 `MODEL_LIST_FAILED`（502）/ `MODEL_LIST_TIMEOUT`（504）/ `MODEL_LIST_EMPTY`（502）；不跟随重定向；key 不写日志/响应/错误，上游错误 body 截断并脱敏，模型名中意外含 key 也会替换成 `[REDACTED]`。测试见 `internal/host/models_test.go`、`internal/llm/modellist/modellist_test.go`、`internal/llm/{openai,anthropic,gemini}/models_test.go`、`internal/clientweb/models_proxy_test.go`。
+- **Markdown**：`markdown_test.go` 的 Node harness（8 组场景）验证标题/段落/换行、强调/嵌套、列表/任务列表、引用/分隔线、围栏代码（含未闭合）、链接白名单/自动链接、原始 HTML/XSS、未闭合语法；`settings_runtime_test.go` 追加 3 个 DOM 场景（共 15）：标签页点击/键盘/ARIA/未保存状态/隐藏字段保存/Esc 重开；模型列表本地校验/loading/成功点选/manual 输入/失败脱敏/超时/空列表/重试/已存 key 复用/关闭失效；Markdown 流式增量 + XSS 片段 + done 收敛不重复。
+- **CLI 默认语言**：`GET/PUT /api/v1/config` 的 `cli_language`（全局 settings `cli.language`，默认 en；PUT 用 `*string` 可选，nil 保留；去空白大小写规范化 12 codes；显式空串重置 en；其它非法 400 不产生部分写入；仅 `cli_language` 的 PUT 在其它字段全空时可先于模型配置使用）。WebUI 外观标签的 `#config-cli-language` 随保存 PUT/回填。测试见 `internal/host/cli_language_test.go`、`internal/clientweb/cli_language_test.go` 与 DOM 场景。CLI 自身读取/参数在 CLI 侧实现。

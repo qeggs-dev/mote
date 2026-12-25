@@ -89,6 +89,10 @@ type api struct {
 	contextRegistry   *contextinject.Registry
 	contextClock      func() time.Time
 	contextDiagnostic func(contextinject.Diagnostic)
+
+	// modelsTimeout bounds one provider model-catalog request. Zero uses
+	// defaultModelListTimeout; tests may shorten it.
+	modelsTimeout time.Duration
 }
 
 // activeTurn is the in-flight Agent turn that may accept steer messages.
@@ -207,6 +211,12 @@ func (a *api) Handler() http.Handler {
 			default:
 				methodNotAllowed(w, "GET, PUT")
 			}
+		case "/api/v1/config/models":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w, http.MethodPost)
+				return
+			}
+			a.protect(a.handleListModels).ServeHTTP(w, r)
 		case "/api/v1/sessions":
 			switch r.Method {
 			case http.MethodGet:
@@ -376,6 +386,7 @@ type llmConfig struct {
 	ReasoningEffort string
 	SystemPrompt    string
 	PasswordSet     bool
+	CLILanguage     string
 }
 
 func validLLMProtocol(v string) bool {
@@ -422,10 +433,14 @@ func (a *api) readLLMConfig(ctx context.Context) (llmConfig, error) {
 	if err != nil {
 		return llmConfig{}, err
 	}
+	cliLanguage, _, err := a.store.GetSetting(ctx, settingCLILanguage)
+	if err != nil {
+		return llmConfig{}, err
+	}
 	return llmConfig{
 		BaseURL: base, Model: model, APIKey: key,
 		Protocol: protocol, ReasoningEffort: effort, SystemPrompt: prompt,
-		PasswordSet: a.passwordSet,
+		PasswordSet: a.passwordSet, CLILanguage: storedCLILanguage(cliLanguage),
 	}, nil
 }
 
@@ -436,6 +451,7 @@ func configResponseOf(cfg llmConfig, budget contextBudget) wire.ConfigResponse {
 		SystemPrompt:       cfg.SystemPrompt,
 		ContextLimitTokens: budget.ContextLimitTokens, CompactAfterTokens: budget.CompactAfterTokens,
 		KeepRecentMessages: budget.KeepRecentMessages, SendReasoning: budget.SendReasoning, Streaming: budget.Streaming, PasswordSet: cfg.PasswordSet,
+		CLILanguage: cfg.CLILanguage,
 	}
 }
 
@@ -470,6 +486,38 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	in.BaseURL = strings.TrimSpace(in.BaseURL)
 	in.Model = strings.TrimSpace(in.Model)
 	in.APIKey = strings.TrimSpace(in.APIKey)
+	ctx := r.Context()
+	// The global CLI language can be set before any model endpoint exists.
+	// A language-only update therefore skips the base_url/model requirement; it
+	// is accepted only when every other field is absent/empty, so a partial
+	// model configuration is still rejected exactly as before.
+	languageOnly := in.CLILanguage != nil && in.BaseURL == "" && in.Model == "" &&
+		in.APIKey == "" && in.Protocol == "" && in.ReasoningEffort == nil &&
+		in.SystemPrompt == nil && in.ContextLimitTokens == nil && in.CompactAfterTokens == nil &&
+		in.KeepRecentMessages == nil && in.SendReasoning == nil && in.Streaming == nil
+	if languageOnly {
+		cliLanguage, ok := canonicalCLILanguageInput(*in.CLILanguage)
+		if !ok {
+			writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "cli_language must be one of %s", cliLanguageList))
+			return
+		}
+		if err := a.store.SetSetting(ctx, settingCLILanguage, cliLanguage); err != nil {
+			writeFailure(w, err)
+			return
+		}
+		cfg, err := a.readLLMConfig(ctx)
+		if err != nil {
+			writeFailure(w, err)
+			return
+		}
+		budget, err := a.effectiveContextForModel(ctx, cfg.Model)
+		if err != nil {
+			writeFailure(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, configResponseOf(cfg, budget))
+		return
+	}
 	if in.BaseURL == "" || in.Model == "" {
 		writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "base_url and model are required"))
 		return
@@ -478,7 +526,6 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "base_url must be an http(s) URL with a host"))
 		return
 	}
-	ctx := r.Context()
 	existing, err := a.readLLMConfig(ctx)
 	if err != nil {
 		writeFailure(w, err)
@@ -511,6 +558,15 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		systemPrompt = candidate
+	}
+	cliLanguage := existing.CLILanguage
+	if in.CLILanguage != nil {
+		candidate, ok := canonicalCLILanguageInput(*in.CLILanguage)
+		if !ok {
+			writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "cli_language must be one of %s", cliLanguageList))
+			return
+		}
+		cliLanguage = candidate
 	}
 	// Per-model context settings are validated against the effective new model
 	// name before any setting is written. Omitted or null pointer fields keep the
@@ -551,6 +607,7 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		{store.SettingLLMBaseURL, in.BaseURL},
 		{store.SettingLLMModel, in.Model},
 		{store.SettingLLMProtocol, protocol},
+		{settingCLILanguage, cliLanguage},
 	} {
 		if err := a.store.SetSetting(ctx, kv.key, kv.value); err != nil {
 			writeFailure(w, err)

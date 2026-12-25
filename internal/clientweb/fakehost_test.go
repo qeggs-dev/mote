@@ -52,6 +52,8 @@ type fakeHost struct {
 	protocol        string
 	reasoningEffort string
 	systemPrompt    string
+	cliLanguage     string
+	models          []string
 	contexts        map[string]fakeModelContext
 	password        string
 	locked          bool
@@ -89,6 +91,8 @@ func newFakeHost(t *testing.T) *fakeHost {
 		model:       "test-model",
 		apiKey:      fakeAPIKey,
 		protocol:    "openai",
+		cliLanguage: "en",
+		models:      []string{"fake-model-a", "fake-model-b"},
 		contexts:    map[string]fakeModelContext{},
 		activeTurns: map[string]bool{},
 		approvals:   map[string]*wire.ApprovalRequest{},
@@ -257,7 +261,7 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			Protocol: f.protocol, ReasoningEffort: f.reasoningEffort, SystemPrompt: f.systemPrompt,
 			ContextLimitTokens: ctx.ContextLimitTokens, CompactAfterTokens: ctx.CompactAfterTokens,
 			KeepRecentMessages: ctx.KeepRecentMessages, SendReasoning: ctx.SendReasoning, Streaming: ctx.Streaming,
-			PasswordSet: f.password != "",
+			PasswordSet: f.password != "", CLILanguage: f.cliLanguage,
 		}
 		f.mu.Unlock()
 		writeTestJSON(w, http.StatusOK, cfg)
@@ -298,6 +302,14 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid keep_recent_messages"))
 			return
 		}
+		if in.CLILanguage != nil {
+			canonical, ok := testNormalizeCLILanguage(*in.CLILanguage)
+			if !ok {
+				writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "cli_language must be one of the 12 supported locale codes"))
+				return
+			}
+			in.CLILanguage = &canonical
+		}
 		f.mu.Lock()
 		f.baseURL = in.BaseURL
 		f.model = in.Model
@@ -312,6 +324,9 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.SystemPrompt != nil {
 			f.systemPrompt = *in.SystemPrompt
+		}
+		if in.CLILanguage != nil {
+			f.cliLanguage = *in.CLILanguage
 		}
 		ctx := f.effectiveContextLocked(in.Model)
 		if in.ContextLimitTokens != nil {
@@ -346,10 +361,24 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			Protocol: f.protocol, ReasoningEffort: f.reasoningEffort, SystemPrompt: f.systemPrompt,
 			ContextLimitTokens: ctx.ContextLimitTokens, CompactAfterTokens: ctx.CompactAfterTokens,
 			KeepRecentMessages: ctx.KeepRecentMessages, SendReasoning: ctx.SendReasoning, Streaming: ctx.Streaming,
-			PasswordSet: f.password != "",
+			PasswordSet: f.password != "", CLILanguage: f.cliLanguage,
 		}
 		f.mu.Unlock()
 		writeTestJSON(w, http.StatusOK, cfg)
+	case r.Method == http.MethodPost && path == "/api/v1/config/models":
+		var in wire.ModelListRequest
+		if err := json.Unmarshal(bodyBytes, &in); err != nil {
+			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid JSON request body"))
+			return
+		}
+		if strings.TrimSpace(in.BaseURL) == "" {
+			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "base_url is required for model discovery"))
+			return
+		}
+		f.mu.Lock()
+		models := append([]string{}, f.models...)
+		f.mu.Unlock()
+		writeTestJSON(w, http.StatusOK, wire.ModelListResponse{Models: models})
 	case r.Method == http.MethodPut && path == "/api/v1/security/password":
 		var in wire.PasswordUpdateRequest
 		if err := json.Unmarshal(bodyBytes, &in); err != nil {

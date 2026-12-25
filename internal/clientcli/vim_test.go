@@ -7,10 +7,16 @@ import (
 	"time"
 )
 
+// testUI builds the legacy test UI with the Simplified Chinese catalog pinned,
+// because the historical expectations were written against the old Chinese
+// default. Production defaults to English; see i18n_test.go for English/default
+// coverage.
 func testUI(w, h int) *vimUI {
 	log := &logView{}
 	log.append("welcome", logPlain)
-	return newVimUI(w, h, log)
+	u := newVimUI(w, h, log)
+	u.setLanguage("zh-CN")
+	return u
 }
 
 func feedText(u *vimUI, s string) {

@@ -112,7 +112,13 @@
       <button type="button" class="btn ghost small" id="config-close" aria-label="关闭设置" data-i18n-aria-label="config.close.label" data-i18n="config.close">关闭</button>
     </div>
     <form id="config-form" class="config-form" autocomplete="off">
-      <section class="settings-section">
+      <div class="config-tabs" id="config-tabs" role="tablist" aria-label="设置分区" data-i18n-aria-label="config.tabs.label">
+        <button type="button" class="config-tab active" id="config-tab-model" role="tab" aria-selected="true" aria-controls="config-panel-model" tabindex="0" data-i18n="config.tab.model">模型与连接</button>
+        <button type="button" class="config-tab" id="config-tab-generation" role="tab" aria-selected="false" aria-controls="config-panel-generation" tabindex="-1" data-i18n="config.tab.generation">生成与上下文</button>
+        <button type="button" class="config-tab" id="config-tab-appearance" role="tab" aria-selected="false" aria-controls="config-panel-appearance" tabindex="-1" data-i18n="appearance.title">外观</button>
+        <button type="button" class="config-tab" id="config-tab-security" role="tab" aria-selected="false" aria-controls="config-panel-security" tabindex="-1" data-i18n="security.title">安全与锁定</button>
+      </div>
+      <section class="settings-section tab-panel" id="config-panel-model" role="tabpanel" aria-labelledby="config-tab-model" tabindex="0">
         <h3 class="settings-heading" data-i18n="config.section_llm">LLM 配置</h3>
         <label class="field">
           <span data-i18n="config.protocol">API 协议</span>
@@ -128,7 +134,7 @@
         </label>
         <label class="field">
           <span data-i18n="config.model">模型</span>
-          <input type="text" id="config-model" name="model" placeholder="gpt-4o-mini" spellcheck="false">
+          <input type="text" id="config-model" name="model" placeholder="gpt-4o-mini" list="config-model-options" spellcheck="false">
         </label>
         <label class="field">
           <span data-i18n="config.api_key">API Key</span>
@@ -136,20 +142,18 @@
           <small id="config-key-hint" class="hint"></small>
         </label>
         <p class="hint" data-i18n="config.hint">API Key 输入框始终为空；留空表示保持已保存的 Key 不变。</p>
-        <label class="field">
-          <span data-i18n="config.reasoning">思考强度</span>
-          <select id="config-reasoning" name="reasoning_effort">
-            <option value="" data-i18n="reasoning.default">默认</option>
-            <option value="low" data-i18n="reasoning.low">低</option>
-            <option value="medium" data-i18n="reasoning.medium">中</option>
-            <option value="high" data-i18n="reasoning.high">高</option>
-          </select>
-        </label>
-        <label class="field">
-          <span data-i18n="config.system_prompt">系统提示词</span>
-          <textarea id="config-system-prompt" name="system_prompt" rows="4" placeholder="留空使用内置默认提示词" data-i18n-placeholder="config.system_prompt_placeholder" spellcheck="false"></textarea>
-        </label>
-        <p class="hint" data-i18n="config.system_prompt_hint">留空表示使用内置默认提示词。</p>
+        <div class="model-picker">
+          <button type="button" class="btn small model-fetch" id="config-models-fetch" aria-controls="config-models-list">
+            <span class="spinner" id="config-models-spinner" aria-hidden="true" hidden></span>
+            <span id="config-models-fetch-label" data-i18n="config.models.fetch">获取模型列表</span>
+          </button>
+          <p class="hint" id="config-models-hint" data-i18n="config.models.hint">使用当前填写的 Base URL、协议与 API Key 获取模型；API Key 留空时，仅在 Base URL 和协议与已保存配置一致时复用已保存的 Key。</p>
+          <p class="model-status" id="config-models-status" role="status" aria-live="polite" hidden></p>
+          <div class="model-options" id="config-models-list" role="group" aria-label="可选模型列表" data-i18n-aria-label="config.models.list_label" hidden></div>
+          <datalist id="config-model-options"></datalist>
+        </div>
+      </section>
+      <section class="settings-section tab-panel" id="config-panel-generation" role="tabpanel" aria-labelledby="config-tab-generation" tabindex="0" hidden>
         <h3 class="settings-heading" data-i18n="config.section_context">上下文压缩</h3>
         <p class="hint" data-i18n="config.context_per_model_hint">这些上下文设置按模型名分别保存；保存时会写入当前模型名下。</p>
         <label class="field">
@@ -167,6 +171,20 @@
           <input type="number" id="config-keep-recent" name="keep_recent_messages" min="0" max="1000" step="1" inputmode="numeric" placeholder="100">
         </label>
         <p class="hint" data-i18n="config.keep_recent_hint">压缩后保留最近 N 条消息（0–1000，默认 100）；保留尾部会按合法工具调用配对自动调整到安全边界。</p>
+        <label class="field">
+          <span data-i18n="config.reasoning">思考强度</span>
+          <select id="config-reasoning" name="reasoning_effort">
+            <option value="" data-i18n="reasoning.default">默认</option>
+            <option value="low" data-i18n="reasoning.low">低</option>
+            <option value="medium" data-i18n="reasoning.medium">中</option>
+            <option value="high" data-i18n="reasoning.high">高</option>
+          </select>
+        </label>
+        <label class="field">
+          <span data-i18n="config.system_prompt">系统提示词</span>
+          <textarea id="config-system-prompt" name="system_prompt" rows="4" placeholder="留空使用内置默认提示词" data-i18n-placeholder="config.system_prompt_placeholder" spellcheck="false"></textarea>
+        </label>
+        <p class="hint" data-i18n="config.system_prompt_hint">留空表示使用内置默认提示词。</p>
         <label class="field toggle-field">
           <span class="toggle-copy">
             <span data-i18n="config.send_reasoning">回传思维链</span>
@@ -181,48 +199,53 @@
           </span>
           <input type="checkbox" id="config-streaming" name="streaming" checked>
         </label>
-        <p class="form-message" id="config-message" role="alert" hidden></p>
-        <div class="modal-actions">
-          <button type="button" class="btn ghost" id="config-cancel" data-i18n="config.cancel">取消</button>
-          <button type="submit" class="btn primary" id="config-save" data-i18n="config.save">保存配置</button>
-        </div>
       </section>
-    </form>
-    <section class="settings-section">
-      <h3 class="settings-heading" data-i18n="appearance.title">外观</h3>
-      <label class="field">
-        <span data-i18n="appearance.theme">主题</span>
-        <select id="config-theme" name="theme">
-          <option value="system" data-i18n="theme.system">跟随系统</option>
-          <option value="light" data-i18n="theme.light">浅色</option>
-          <option value="dark" data-i18n="theme.dark">深色</option>
-        </select>
-      </label>
-      <p class="hint" data-i18n="appearance.hint">主题仅保存在此浏览器中。</p>
-    </section>
-    <section class="settings-section">
-      <h3 class="settings-heading" data-i18n="security.title">安全与锁定</h3>
-      <p class="hint" id="password-status"></p>
-      <label class="field">
-        <span data-i18n="security.current">当前密码</span>
-        <input type="password" id="config-current-password" name="current_password" autocomplete="current-password">
-      </label>
-      <label class="field">
-        <span data-i18n="security.new">新密码</span>
-        <input type="password" id="config-new-password" name="new_password" autocomplete="new-password">
-      </label>
-      <p class="hint" data-i18n="security.hint">密码仅用于锁定此 Host；保存后输入框会清空。</p>
-      <p class="form-message" id="security-message" role="alert" hidden></p>
+      <section class="settings-section tab-panel" id="config-panel-appearance" role="tabpanel" aria-labelledby="config-tab-appearance" tabindex="0" hidden>
+        <h3 class="settings-heading" data-i18n="appearance.title">外观</h3>
+        <label class="field">
+          <span data-i18n="appearance.theme">主题</span>
+          <select id="config-theme" name="theme">
+            <option value="system" data-i18n="theme.system">跟随系统</option>
+            <option value="light" data-i18n="theme.light">浅色</option>
+            <option value="dark" data-i18n="theme.dark">深色</option>
+          </select>
+        </label>
+        <p class="hint" data-i18n="appearance.hint">主题仅保存在此浏览器中。</p>
+        <label class="field">
+          <span data-i18n="config.cli_language">CLI 默认语言</span>
+          <select id="config-cli-language" name="cli_language"></select>
+        </label>
+        <p class="hint" data-i18n="config.cli_language_hint">命令行客户端默认使用的界面语言；保存在 Host 设置中，对此 Host 上的所有 CLI 会话生效。</p>
+      </section>
+      <section class="settings-section tab-panel" id="config-panel-security" role="tabpanel" aria-labelledby="config-tab-security" tabindex="0" hidden>
+        <h3 class="settings-heading" data-i18n="security.title">安全与锁定</h3>
+        <p class="hint" id="password-status"></p>
+        <label class="field">
+          <span data-i18n="security.current">当前密码</span>
+          <input type="password" id="config-current-password" name="current_password" autocomplete="current-password">
+        </label>
+        <label class="field">
+          <span data-i18n="security.new">新密码</span>
+          <input type="password" id="config-new-password" name="new_password" autocomplete="new-password">
+        </label>
+        <p class="hint" data-i18n="security.hint">密码仅用于锁定此 Host；保存后输入框会清空。</p>
+        <p class="form-message" id="security-message" role="alert" hidden></p>
+        <div class="modal-actions security-actions">
+          <button type="button" class="btn ghost" id="password-remove" data-i18n="security.remove">移除密码</button>
+          <button type="button" class="btn" id="password-save" data-i18n="security.save">保存密码</button>
+        </div>
+        <div class="security-lock-row">
+          <button type="button" class="btn danger" id="lock-host" data-i18n="security.lock">立即锁定 Host</button>
+          <span class="hint" id="lock-hint" data-i18n="security.lock_hint_unset">请先设置密码后再锁定。</span>
+        </div>
+        <p class="form-message" id="lock-message" role="alert" hidden></p>
+      </section>
+      <p class="form-message" id="config-message" role="alert" hidden></p>
       <div class="modal-actions">
-        <button type="button" class="btn ghost" id="password-remove" data-i18n="security.remove">移除密码</button>
-        <button type="button" class="btn" id="password-save" data-i18n="security.save">保存密码</button>
+        <button type="button" class="btn ghost" id="config-cancel" data-i18n="config.cancel">取消</button>
+        <button type="submit" class="btn primary" id="config-save" data-i18n="config.save">保存配置</button>
       </div>
-      <div class="security-lock-row">
-        <button type="button" class="btn danger" id="lock-host" data-i18n="security.lock">立即锁定 Host</button>
-        <span class="hint" id="lock-hint" data-i18n="security.lock_hint_unset">请先设置密码后再锁定。</span>
-      </div>
-      <p class="form-message" id="lock-message" role="alert" hidden></p>
-    </section>
+    </form>
   </section>
 </div>
 

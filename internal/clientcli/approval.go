@@ -30,31 +30,42 @@ func parseApprovalAnswer(raw string) (approve bool, ok bool) {
 }
 
 // approvalPromptLines formats the fields shown in both the TUI approval card
-// and the line-mode approval prompt.
+// and the line-mode approval prompt (English default).
 func approvalPromptLines(p *wire.ApprovalRequest) []string {
+	return approvalPromptLinesLang(DefaultLanguage, p)
+}
+
+// approvalPromptLinesLang is approvalPromptLines localized to lang.
+func approvalPromptLinesLang(lang string, p *wire.ApprovalRequest) []string {
 	lines := []string{
-		"需要审批: " + p.Description,
-		"工具: " + p.Tool + " · 操作: " + p.Action,
-		"目标: " + p.Target,
+		translate(lang, "approval.field.title", p.Description),
+		translate(lang, "approval.field.toolAction", p.Tool, p.Action),
+		translate(lang, "approval.field.target", p.Target),
 	}
 	if p.Reason != "" {
-		lines = append(lines, "原因: "+p.Reason)
+		lines = append(lines, translate(lang, "approval.field.reason", p.Reason))
 	}
 	if p.Workspace != "" {
-		lines = append(lines, "工作区: "+p.Workspace)
+		lines = append(lines, translate(lang, "approval.field.workspace", p.Workspace))
 	}
 	return lines
 }
 
 // writeApprovalPrompt writes the plain-text (ANSI / line-mode) approval input
-// prompt. It never emits ANSI Escape sequences.
+// prompt in the default language.
 func writeApprovalPrompt(w io.Writer, p *wire.ApprovalRequest) {
+	writeApprovalPromptLang(w, DefaultLanguage, p)
+}
+
+// writeApprovalPromptLang writes the plain-text (ANSI / line-mode) approval
+// input prompt in lang. It never emits ANSI Escape sequences.
+func writeApprovalPromptLang(w io.Writer, lang string, p *wire.ApprovalRequest) {
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "=== 审批 / APPROVAL REQUIRED ===")
-	for _, line := range approvalPromptLines(p) {
+	fmt.Fprintln(w, translate(lang, "approval.banner"))
+	for _, line := range approvalPromptLinesLang(lang, p) {
 		fmt.Fprintln(w, line)
 	}
-	fmt.Fprint(w, "输入 y/yes 批准，n/no 拒绝（不分大小写），Enter 提交: ")
+	fmt.Fprint(w, translate(lang, "approval.linePrompt"))
 }
 
 type lineChatResult struct {
@@ -75,14 +86,14 @@ func (r *repl) chatWithApproval(ctx context.Context, text string, lines <-chan s
 	if id, err := r.makeSessionIfNeeded(text); err != nil {
 		return false, err
 	} else if id != "" {
-		fmt.Fprintf(out, "(new session %s)\n", id)
+		fmt.Fprintln(out, r.t("cmd.newSessionNotice", id))
 	}
 	sessionID := r.current
 	sendCtx, cancelSend := context.WithCancel(ctx)
 	defer cancelSend()
 	streaming := r.streaming
 	events := make(chan wire.StreamEvent, 64)
-	printer := &lineStreamPrinter{out: out}
+	printer := &lineStreamPrinter{out: out, lang: r.lang}
 	done := make(chan lineChatResult, 1)
 	go func() {
 		var res wire.SendMessageResponse
@@ -150,12 +161,12 @@ func (r *repl) chatWithApproval(ctx context.Context, text string, lines <-chan s
 				// stdin closed while a decision was required: cancel the turn
 				// instead of hanging forever. Never treat EOF as approval.
 				cancelSend()
-				return false, errors.New("input closed while an approval was pending; the turn was canceled")
+				return false, errors.New(r.t("approval.inputClosed"))
 			}
 			approve, valid := parseApprovalAnswer(line)
 			if !valid {
-				fmt.Fprintf(errOut, "无效输入 %q：请输入 y/yes 或 n/no（不分大小写）\n", strings.TrimSpace(line))
-				writeApprovalPrompt(out, pending)
+				fmt.Fprintf(errOut, r.t("approval.lineInvalid"), strings.TrimSpace(line))
+				writeApprovalPromptLang(out, r.lang, pending)
 				continue
 			}
 			decideCtx, cancelDecide := context.WithTimeout(ctx, 10*time.Second)
@@ -163,18 +174,18 @@ func (r *repl) chatWithApproval(ctx context.Context, text string, lines <-chan s
 			cancelDecide()
 			if derr != nil {
 				if failure.CodeOf(derr) == failure.Conflict {
-					fmt.Fprintf(errOut, "审批已失效或已处理: %v\n", derr)
+					fmt.Fprintf(errOut, r.t("approval.lineStale"), derr)
 					pending = nil
 					continue
 				}
-				fmt.Fprintf(errOut, "提交审批失败: %v\n", derr)
-				writeApprovalPrompt(out, pending)
+				fmt.Fprintf(errOut, r.t("approval.lineSubmitFailed"), derr)
+				writeApprovalPromptLang(out, r.lang, pending)
 				continue
 			}
 			if approve {
-				fmt.Fprintln(out, "已批准，继续执行…")
+				fmt.Fprintln(out, r.t("approval.lineApproved"))
 			} else {
-				fmt.Fprintln(out, "已拒绝，等待 Agent 继续…")
+				fmt.Fprintln(out, r.t("approval.lineRejected"))
 			}
 			pending = nil
 		case <-ticker.C:
@@ -204,7 +215,7 @@ func (r *repl) chatWithApproval(ctx context.Context, text string, lines <-chan s
 				continue
 			}
 			pending = pr.pending
-			writeApprovalPrompt(out, pending)
+			writeApprovalPromptLang(out, r.lang, pending)
 		}
 	}
 }

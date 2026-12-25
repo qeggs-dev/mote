@@ -40,6 +40,16 @@ Anthropic 原生 extended-thinking 的历史 `thinking` block 必须携带原模
 - 摘要生成 transcript 不序列化 `Message.Reasoning`（只使用 content、tool_calls、tool result 与旧摘要）；历史 reasoning 不会 leak 进摘要记录之外的新请求。主模型在 `send_reasoning=true` 下看到摘要握手及 retained tail 后的请求时，会收到这些 Reasoning 字段的协议映射。
 - default `false` 的现有“不重放 reasoning”测试保持；开关 `true` 的 payload 级测试覆盖 OpenAI `reasoning_content`、Anthropic 普通 assistant text block、Gemini `thought` part，以及 Agent 多轮/工具调用/toggle/compaction 重放（`internal/llm/*/send_reasoning_test.go`、`internal/agent/send_reasoning_test.go`、`internal/host/send_reasoning_test.go`）。
 
+## 模型目录发现（ListModels）
+
+三个 Provider 包都提供 `ListModels(ctx, Config) ([]string, error)`，由 Host `POST /api/v1/config/models` 按协议调用；共同 helper 在 `internal/llm/modellist`（GET、错误 body 2KB 截断并脱敏、响应 4MiB 上限、排序去重、拒绝重定向以免自定义鉴权头跨 origin 重放）。URL 规则与聊天端点保持一致：
+
+- **OpenAI 兼容**：`{base_url}/models`（只去尾斜杠、保留 `/v1` 等已有版本路径），`Authorization: Bearer`。
+- **Anthropic**：与 Messages 共用 `apiRoot`（裸 host / `/v1` / 完整 `/v1/messages` / `/v1/models` 都能归一），`GET {root}/models?limit=1000`，`x-api-key` + `anthropic-version: 2023-06-01`，按 `has_more`/`last_id` 分页。
+- **Gemini**：与 generateContent 共用 `normalizeBaseURL`（裸 host 补 `/v1beta`，已有 `/v1beta` 或 `/v1` 保留），`GET {root}/models?pageSize=1000`，`x-goog-api-key` 头（不放 URL），按 `nextPageToken` 分页，解析 `models[].name` 去 `models/` 前缀。
+
+模型 id 统一 trim、去空、去重、排序；若 id 中意外包含 API key 会替换为 `[REDACTED]`。错误只含重定向/超时/无效 JSON/HTTP 状态等非敏感信息；完整错误码与保存 key 复用规则见 [protocol.md](protocol.md#模型列表发现)。
+
 ## 已知限制
 
 - 没有保存原始 reasoning 的协议签名（Anthropic `signature`、Gemini `thoughtSignature`），因此两家的原生 chain-of-thought 重放不是逐字节还原；明确取舍见上。

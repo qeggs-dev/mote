@@ -37,7 +37,12 @@
     approvalTimer: null,
     approvalSubmitting: false,
     live: null,
-    streamAbort: null
+    streamAbort: null,
+    configTab: 'model',
+    modelsLoading: false,
+    modelsSeq: 0,
+    modelsItems: [],
+    modelsStatus: null
   };
 
   function t(key, vars) { return i18n.t(key, vars); }
@@ -70,10 +75,25 @@
       configClose: byId('config-close'),
       configCancel: byId('config-cancel'),
       configForm: byId('config-form'),
+      configTabs: byId('config-tabs'),
+      configTabModel: byId('config-tab-model'),
+      configTabGeneration: byId('config-tab-generation'),
+      configTabAppearance: byId('config-tab-appearance'),
+      configTabSecurity: byId('config-tab-security'),
+      configPanelModel: byId('config-panel-model'),
+      configPanelGeneration: byId('config-panel-generation'),
+      configPanelAppearance: byId('config-panel-appearance'),
+      configPanelSecurity: byId('config-panel-security'),
       configBaseUrl: byId('config-base-url'),
       configModel: byId('config-model'),
       configApiKey: byId('config-api-key'),
       configKeyHint: byId('config-key-hint'),
+      configModelsFetch: byId('config-models-fetch'),
+      configModelsSpinner: byId('config-models-spinner'),
+      configModelsFetchLabel: byId('config-models-fetch-label'),
+      configModelsStatus: byId('config-models-status'),
+      configModelsList: byId('config-models-list'),
+      configModelOptions: byId('config-model-options'),
       configMessage: byId('config-message'),
       configSave: byId('config-save'),
       configProtocol: byId('config-protocol'),
@@ -85,6 +105,7 @@
       configSendReasoning: byId('config-send-reasoning'),
       configStreaming: byId('config-streaming'),
       configTheme: byId('config-theme'),
+      configCliLanguage: byId('config-cli-language'),
       configSummary: byId('config-summary'),
       passwordStatus: byId('password-status'),
       configCurrentPassword: byId('config-current-password'),
@@ -414,7 +435,237 @@
     if (els.configKeepRecent) { els.configKeepRecent.value = cfg.keep_recent_messages === undefined || cfg.keep_recent_messages === null ? '' : String(cfg.keep_recent_messages); }
     if (els.configSendReasoning) { els.configSendReasoning.checked = !!cfg.send_reasoning; }
     if (els.configStreaming) { els.configStreaming.checked = cfg.streaming !== false; }
+    if (els.configCliLanguage) { els.configCliLanguage.value = cfg.cli_language || 'en'; }
     if (els.configApiKey) { els.configApiKey.value = ''; }
+  }
+
+  // ---- settings tabs ------------------------------------------------------
+  // Four ARIA tabs share one form. Switching tabs only toggles hidden/ARIA
+  // state, so unsaved values and validation messages survive every switch.
+  function configTabRefs() {
+    return [
+      { name: 'model', tab: els.configTabModel, panel: els.configPanelModel },
+      { name: 'generation', tab: els.configTabGeneration, panel: els.configPanelGeneration },
+      { name: 'appearance', tab: els.configTabAppearance, panel: els.configPanelAppearance },
+      { name: 'security', tab: els.configTabSecurity, panel: els.configPanelSecurity }
+    ];
+  }
+
+  function selectConfigTab(name, opts) {
+    var refs = configTabRefs();
+    var target = null;
+    for (var i = 0; i < refs.length; i++) {
+      if (refs[i].name === name) { target = refs[i]; break; }
+    }
+    if (!target) { target = refs[0]; }
+    state.configTab = target.name;
+    for (var j = 0; j < refs.length; j++) {
+      var ref = refs[j];
+      var active = ref === target;
+      if (ref.tab) {
+        ref.tab.setAttribute('aria-selected', active ? 'true' : 'false');
+        ref.tab.setAttribute('tabindex', active ? '0' : '-1');
+        if (active) { ref.tab.classList.add('active'); } else { ref.tab.classList.remove('active'); }
+      }
+      if (ref.panel) { ref.panel.hidden = !active; }
+    }
+    if (opts && opts.focus && target.tab && typeof target.tab.focus === 'function') {
+      try { target.tab.focus(); } catch (err) {}
+    }
+  }
+
+  function handleConfigTabKey(ev, index) {
+    if (!ev) { return; }
+    var key = ev.key;
+    var refs = configTabRefs();
+    var next = index;
+    if (key === 'ArrowRight') { next = (index + 1) % refs.length; }
+    else if (key === 'ArrowLeft') { next = (index - 1 + refs.length) % refs.length; }
+    else if (key === 'Home') { next = 0; }
+    else if (key === 'End') { next = refs.length - 1; }
+    else { return; }
+    if (typeof ev.preventDefault === 'function') { ev.preventDefault(); }
+    selectConfigTab(refs[next].name, { focus: true });
+  }
+
+  // ---- model list discovery ------------------------------------------------
+  function trimmedBaseUrl(value) {
+    return String(value === undefined || value === null ? '' : value).trim().replace(/\/+$/, '');
+  }
+
+  function validModelBaseURL(value) {
+    return /^https?:\/\/[^\s\/?#]+(?:[\/?#][^\s]*)?$/i.test(String(value || '').trim());
+  }
+
+  // A blank API Key field only falls back to the saved key when the currently
+  // entered base URL and protocol still equal the saved configuration. The
+  // Host enforces the same rule; this check only gives an immediate message.
+  function canReuseSavedModelKey(baseURL, protocol) {
+    var cfg = state.config;
+    if (!cfg || !cfg.api_key_set || !cfg.base_url) { return false; }
+    if (trimmedBaseUrl(cfg.base_url) !== trimmedBaseUrl(baseURL)) { return false; }
+    return String(cfg.protocol || 'openai').toLowerCase() === String(protocol || 'openai').toLowerCase();
+  }
+
+  function redactKeyFromText(text, key) {
+    var s = asText(text);
+    if (!key) { return s; }
+    return s.split(key).join('[redacted]');
+  }
+
+  function modelStatusText(key, vars) {
+    switch (key) {
+      case 'config.models.fetching': return t('config.models.fetching');
+      case 'config.models.loaded': return t('config.models.loaded', vars);
+      case 'config.models.need_url': return t('config.models.need_url');
+      case 'config.models.need_key': return t('config.models.need_key');
+      case 'config.models.invalid_url': return t('config.models.invalid_url');
+      case 'config.models.failed': return t('config.models.failed', vars);
+      case 'config.models.empty': return t('config.models.empty');
+      case 'config.models.timeout': return t('config.models.timeout');
+      default: return '';
+    }
+  }
+
+  function renderModelsStatus() {
+    var el = els.configModelsStatus;
+    if (!el) { return; }
+    var st = state.modelsStatus;
+    if (!st) {
+      el.hidden = true;
+      el.textContent = '';
+      el.className = 'model-status';
+      return;
+    }
+    el.hidden = false;
+    el.className = 'model-status' + (st.kind === 'error' ? ' error' : '') + (st.kind === 'ok' ? ' ok' : '');
+    el.textContent = modelStatusText(st.key, st.vars);
+  }
+
+  function showModelsStatus(kind, key, vars) {
+    state.modelsStatus = { kind: kind, key: key, vars: vars || null };
+    renderModelsStatus();
+  }
+
+  function updateModelsFetchUi() {
+    var loading = !!state.modelsLoading;
+    if (els.configModelsFetch) {
+      els.configModelsFetch.disabled = loading;
+      els.configModelsFetch.setAttribute('aria-busy', loading ? 'true' : 'false');
+    }
+    if (els.configModelsSpinner) { els.configModelsSpinner.hidden = !loading; }
+    if (els.configModelsFetchLabel) {
+      els.configModelsFetchLabel.textContent = loading ? t('config.models.fetching') : t('config.models.fetch');
+    }
+  }
+
+  function clearModelOptions() {
+    if (els.configModelsList) {
+      els.configModelsList.textContent = '';
+      els.configModelsList.hidden = true;
+    }
+    if (els.configModelOptions) { els.configModelOptions.textContent = ''; }
+  }
+
+  function resetModelsUi() {
+    state.modelsSeq++;
+    state.modelsLoading = false;
+    state.modelsItems = [];
+    state.modelsStatus = null;
+    clearModelOptions();
+    renderModelsStatus();
+    updateModelsFetchUi();
+  }
+
+  function selectModelOption(model) {
+    if (els.configModel) { els.configModel.value = model; }
+    if (els.configModelsList) {
+      for (var i = 0; i < els.configModelsList.children.length; i++) {
+        var child = els.configModelsList.children[i];
+        if (child.getAttribute && child.getAttribute('data-model') === model) {
+          if (child.classList) { child.classList.add('selected'); }
+        } else if (child.classList) {
+          child.classList.remove('selected');
+        }
+      }
+    }
+    if (els.configModel && typeof els.configModel.focus === 'function') {
+      try { els.configModel.focus(); } catch (err) {}
+    }
+  }
+
+  function renderModelOptions(items) {
+    clearModelOptions();
+    if (!els.configModelsList) { return; }
+    for (var i = 0; i < items.length; i++) {
+      (function (model) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'model-option';
+        btn.setAttribute('data-model', model);
+        btn.textContent = model;
+        btn.addEventListener('click', function () { selectModelOption(model); });
+        els.configModelsList.appendChild(btn);
+        if (els.configModelOptions) {
+          var opt = document.createElement('option');
+          opt.value = model;
+          opt.setAttribute('value', model);
+          opt.textContent = model;
+          els.configModelOptions.appendChild(opt);
+        }
+      })(items[i]);
+    }
+    els.configModelsList.hidden = items.length === 0;
+  }
+
+  function handleFetchModels() {
+    if (state.modelsLoading) { return; }
+    var baseURL = els.configBaseUrl ? String(els.configBaseUrl.value).trim() : '';
+    var protocol = els.configProtocol ? els.configProtocol.value : 'openai';
+    var typedKey = els.configApiKey ? String(els.configApiKey.value).trim() : '';
+    if (!baseURL) { clearModelOptions(); showModelsStatus('error', 'config.models.need_url'); return; }
+    if (!validModelBaseURL(baseURL)) { clearModelOptions(); showModelsStatus('error', 'config.models.invalid_url'); return; }
+    if (!typedKey && !canReuseSavedModelKey(baseURL, protocol)) {
+      clearModelOptions();
+      showModelsStatus('error', 'config.models.need_key');
+      return;
+    }
+    var seq = ++state.modelsSeq;
+    state.modelsLoading = true;
+    state.modelsItems = [];
+    clearModelOptions();
+    updateModelsFetchUi();
+    showModelsStatus('loading', 'config.models.fetching');
+    var body = { base_url: baseURL, protocol: protocol };
+    if (typedKey) { body.api_key = typedKey; }
+    return api('POST', '/api/ui/config/models', body).then(function (data) {
+      if (seq !== state.modelsSeq) { return; }
+      var raw = data && Array.isArray(data.models) ? data.models : [];
+      var items = [];
+      for (var i = 0; i < raw.length; i++) {
+        var name = redactKeyFromText(asText(raw[i]).trim(), typedKey).trim();
+        if (name !== '') { items.push(name); }
+      }
+      state.modelsLoading = false;
+      if (items.length === 0) {
+        updateModelsFetchUi();
+        showModelsStatus('error', 'config.models.empty');
+        return;
+      }
+      state.modelsItems = items;
+      renderModelOptions(items);
+      updateModelsFetchUi();
+      showModelsStatus('ok', 'config.models.loaded', { count: formatNumber(items.length) });
+    }).catch(function (err) {
+      if (seq !== state.modelsSeq) { return; }
+      state.modelsLoading = false;
+      updateModelsFetchUi();
+      if (err && err.code === 'HOST_LOCKED') { return; }
+      if (err && err.code === 'MODEL_LIST_TIMEOUT') { showModelsStatus('error', 'config.models.timeout'); return; }
+      if (err && err.code === 'MODEL_LIST_EMPTY') { showModelsStatus('error', 'config.models.empty'); return; }
+      var message = redactKeyFromText(formatError(err), typedKey);
+      showModelsStatus('error', 'config.models.failed', { message: message });
+    });
   }
 
   function openConfig() {
@@ -423,9 +674,12 @@
     hideAlert(els.securityMessage);
     hideAlert(els.lockMessage);
     els.configPanel.hidden = false;
+    selectConfigTab('model');
+    resetModelsUi();
     if (els.configApiKey) { els.configApiKey.value = ''; }
     clearPasswordFields();
     if (els.configTheme) { els.configTheme.value = state.theme; }
+    if (els.configCliLanguage) { els.configCliLanguage.value = (state.config && state.config.cli_language) || 'en'; }
     updateConfigMeta();
     api('GET', '/api/ui/config').then(function (cfg) {
       if (state.locked) { return; }
@@ -434,7 +688,7 @@
       clearPasswordFields();
       updateConfigMeta();
       renderConfigSummary();
-      if (els.configBaseUrl) {
+      if (els.configBaseUrl && state.configTab === 'model') {
         els.configBaseUrl.focus();
         els.configBaseUrl.select();
       }
@@ -447,6 +701,7 @@
   function closeConfig() {
     if (!els.configPanel) { return; }
     els.configPanel.hidden = true;
+    resetModelsUi();
     if (els.configApiKey) { els.configApiKey.value = ''; }
     clearPasswordFields();
     hideAlert(els.configMessage);
@@ -488,6 +743,7 @@
       base_url: els.configBaseUrl.value.trim(),
       model: els.configModel.value.trim(),
       protocol: els.configProtocol ? els.configProtocol.value : 'openai',
+      cli_language: els.configCliLanguage ? els.configCliLanguage.value : 'en',
       reasoning_effort: els.configReasoning ? els.configReasoning.value : '',
       system_prompt: els.configSystemPrompt ? els.configSystemPrompt.value : ''
     };
@@ -756,7 +1012,580 @@
     wrap.appendChild(body);
   }
 
-  // Collapse all whitespace (including newlines) into single spaces so the
+  // ---- assistant Markdown rendering ---------------------------------------
+  // A small dependency-free renderer that builds DOM nodes only. Raw HTML is
+  // never interpreted: all model text becomes text nodes and only the
+  // supported Markdown structures are created as elements. Link targets are
+  // restricted to http(s) and mailto schemes.
+  var MD_TICK = '\u0060';
+  var MD_MAX_INLINE_DEPTH = 12;
+  var MD_MAX_INLINE_SEARCH = 4096;
+  var MD_MAX_EMPHASIS_SEARCHES = 1500;
+
+  function markdownIsBlank(line) { return /^[ \t]*$/.test(line); }
+
+  function markdownIndent(line) {
+    var n = 0;
+    for (var i = 0; i < line.length; i++) {
+      var ch = line.charAt(i);
+      if (ch === ' ') { n++; }
+      else if (ch === '\t') { n += 4 - (n % 4); }
+      else { break; }
+    }
+    return n;
+  }
+
+  function markdownStripIndent(line, count) {
+    var removed = 0;
+    var i = 0;
+    while (i < line.length && removed < count) {
+      var ch = line.charAt(i);
+      if (ch === ' ') { removed++; i++; }
+      else if (ch === '\t') { removed += 4 - (removed % 4); i++; }
+      else { break; }
+    }
+    return line.slice(i);
+  }
+
+  function markdownListMatch(line) {
+    var m = /^([ \t]*)([-+*])[ \t]+(.*)$/.exec(line);
+    if (m) {
+      return { indent: markdownIndent(m[1]), ordered: false, start: 1, marker: m[2], markerLen: 1, content: m[3] };
+    }
+    m = /^([ \t]*)(\d{1,9})([.)])[ \t]+(.*)$/.exec(line);
+    if (m) {
+      return { indent: markdownIndent(m[1]), ordered: true, start: parseInt(m[2], 10), marker: m[3], markerLen: m[2].length + 1, content: m[4] };
+    }
+    return null;
+  }
+
+  function markdownIsHR(line) {
+    return /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(line);
+  }
+
+  function markdownIsBlockStart(line) {
+    if (markdownIsBlank(line)) { return true; }
+    if (/^ {0,3}(#{1,6})(?:[ \t]+.*)?[ \t]*$/.test(line)) { return true; }
+    if (/^ {0,3}(\x60{3,}|~{3,})/.test(line)) { return true; }
+    if (markdownIsHR(line)) { return true; }
+    if (/^ {0,3}>/.test(line)) { return true; }
+    if (markdownListMatch(line)) { return true; }
+    return false;
+  }
+
+  function parseMarkdownList(lines, startIndex, firstInfo) {
+    var ordered = firstInfo.ordered;
+    var start = firstInfo.start;
+    var listIndent = firstInfo.indent;
+    var markerKey = firstInfo.marker;
+    var items = [];
+    var i = startIndex;
+    var n = lines.length;
+    while (i < n) {
+      if (markdownIsBlank(lines[i])) {
+        var peek = i;
+        while (peek < n && markdownIsBlank(lines[peek])) { peek++; }
+        var peekInfo = peek < n ? markdownListMatch(lines[peek]) : null;
+        if (peekInfo && peekInfo.indent === listIndent && peekInfo.ordered === ordered && peekInfo.marker === markerKey) {
+          i = peek;
+        } else {
+          break;
+        }
+      }
+      var info = markdownListMatch(lines[i]);
+      if (!info || info.indent !== listIndent || info.ordered !== ordered || info.marker !== markerKey) { break; }
+      var contentIndent = listIndent + info.markerLen + 1;
+      i++;
+      var itemLines = [info.content];
+      while (i < n) {
+        if (markdownIsBlank(lines[i])) {
+          var j = i;
+          while (j < n && markdownIsBlank(lines[j])) { j++; }
+          if (j >= n) { i = j; break; }
+          var jInfo = markdownListMatch(lines[j]);
+          if (jInfo && jInfo.indent === listIndent && jInfo.ordered === ordered && jInfo.marker === markerKey) { break; }
+          if (markdownIndent(lines[j]) <= listIndent) { break; }
+          for (var b = i; b < j; b++) { itemLines.push(''); }
+          i = j;
+          continue;
+        }
+        var line = lines[i];
+        var indent = markdownIndent(line);
+        if (indent <= listIndent) {
+          if (markdownListMatch(line)) { break; }
+          if (markdownIsBlockStart(line)) { break; }
+          itemLines.push(line.replace(/^[ \t]+/, ''));
+          i++;
+          continue;
+        }
+        itemLines.push(markdownStripIndent(line, Math.min(indent, contentIndent)));
+        i++;
+      }
+      var task = null;
+      var taskMatch = /^\[([ xX])\](?:[ \t]+(.*))?$/.exec(itemLines[0] || '');
+      if (taskMatch) {
+        task = taskMatch[1].toLowerCase() === 'x' ? 'checked' : 'unchecked';
+        itemLines[0] = taskMatch[2] || '';
+      }
+      items.push({ blocks: parseMarkdownBlocks(itemLines), task: task });
+    }
+    return { block: { type: 'list', ordered: ordered, start: start, items: items }, next: i };
+  }
+
+  function parseMarkdownBlocks(lines) {
+    var blocks = [];
+    var i = 0;
+    var n = lines.length;
+    while (i < n) {
+      var line = lines[i];
+      if (markdownIsBlank(line)) { i++; continue; }
+      var fence = /^ {0,3}(\x60{3,}|~{3,})[ \t]*(.*)$/.exec(line);
+      if (fence) {
+        var fenceChar = fence[1].charAt(0);
+        var fenceLen = fence[1].length;
+        var infoText = fence[2].trim();
+        var lang = infoText === '' ? '' : infoText.split(/\s+/)[0];
+        i++;
+        var codeLines = [];
+        while (i < n) {
+          var closing = /^ {0,3}(\x60{3,}|~{3,})[ \t]*$/.exec(lines[i]);
+          if (closing && closing[1].charAt(0) === fenceChar && closing[1].length >= fenceLen) { i++; break; }
+          codeLines.push(lines[i]);
+          i++;
+        }
+        blocks.push({ type: 'code', lang: lang, text: codeLines.join('\n') });
+        continue;
+      }
+      var heading = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/.exec(line);
+      if (heading) {
+        var headingText = heading[2] || '';
+        headingText = headingText.replace(/[ \t]+#+[ \t]*$/, '').trim();
+        blocks.push({ type: 'heading', level: heading[1].length, text: headingText });
+        i++;
+        continue;
+      }
+      if (markdownIsHR(line)) { blocks.push({ type: 'hr' }); i++; continue; }
+      if (/^ {0,3}>/.test(line)) {
+        var quoteLines = [];
+        while (i < n) {
+          var qm = /^ {0,3}>[ ]?(.*)$/.exec(lines[i]);
+          if (!qm) { break; }
+          quoteLines.push(qm[1]);
+          i++;
+        }
+        blocks.push({ type: 'blockquote', blocks: parseMarkdownBlocks(quoteLines) });
+        continue;
+      }
+      var listInfo = markdownListMatch(line);
+      if (listInfo && listInfo.indent <= 3) {
+        var parsedList = parseMarkdownList(lines, i, listInfo);
+        blocks.push(parsedList.block);
+        i = parsedList.next;
+        continue;
+      }
+      var paraLines = [line.replace(/^ {0,3}/, '')];
+      i++;
+      while (i < n) {
+        if (markdownIsBlank(lines[i])) { break; }
+        if (markdownIsBlockStart(lines[i])) { break; }
+        paraLines.push(lines[i].replace(/^ {0,3}/, ''));
+        i++;
+      }
+      blocks.push({ type: 'paragraph', text: paraLines.join('\n') });
+    }
+    return blocks;
+  }
+
+  function markdownLanguageToken(lang) {
+    return String(lang || '').replace(/[^A-Za-z0-9_+#.-]/g, '').slice(0, 32);
+  }
+
+  function appendMarkdownBlocks(parent, blocks) {
+    for (var i = 0; i < blocks.length; i++) { appendMarkdownBlock(parent, blocks[i]); }
+  }
+
+  function appendMarkdownBlock(parent, block) {
+    if (!block) { return; }
+    var node;
+    if (block.type === 'heading') {
+      node = document.createElement('h' + block.level);
+      appendMarkdownInline(node, block.text, null, 0);
+      parent.appendChild(node);
+      return;
+    }
+    if (block.type === 'paragraph') {
+      node = document.createElement('p');
+      appendMarkdownInline(node, block.text, null, 0);
+      parent.appendChild(node);
+      return;
+    }
+    if (block.type === 'code') {
+      node = document.createElement('div');
+      node.className = 'md-code-block';
+      if (block.lang) {
+        node.setAttribute('data-lang', block.lang);
+        var head = document.createElement('div');
+        head.className = 'md-code-head';
+        var langEl = document.createElement('span');
+        langEl.className = 'md-code-lang';
+        langEl.textContent = block.lang;
+        head.appendChild(langEl);
+        node.appendChild(head);
+      }
+      var pre = document.createElement('pre');
+      pre.className = 'md-pre';
+      var code = document.createElement('code');
+      var token = markdownLanguageToken(block.lang);
+      if (token) { code.className = 'language-' + token; }
+      code.textContent = block.text;
+      pre.appendChild(code);
+      node.appendChild(pre);
+      parent.appendChild(node);
+      return;
+    }
+    if (block.type === 'list') {
+      node = document.createElement(block.ordered ? 'ol' : 'ul');
+      if (block.ordered && block.start !== 1) { node.setAttribute('start', String(block.start)); }
+      for (var li = 0; li < block.items.length; li++) {
+        var item = block.items[li];
+        var itemNode = document.createElement('li');
+        if (item.task) {
+          itemNode.className = 'md-task-item';
+          var box = document.createElement('input');
+          box.setAttribute('type', 'checkbox');
+          box.className = 'md-task';
+          box.disabled = true;
+          box.checked = item.task === 'checked';
+          if (box.checked) { box.setAttribute('checked', ''); }
+          itemNode.appendChild(box);
+        }
+        appendMarkdownBlocks(itemNode, item.blocks);
+        node.appendChild(itemNode);
+      }
+      parent.appendChild(node);
+      return;
+    }
+    if (block.type === 'blockquote') {
+      node = document.createElement('blockquote');
+      appendMarkdownBlocks(node, block.blocks);
+      parent.appendChild(node);
+      return;
+    }
+    if (block.type === 'hr') {
+      parent.appendChild(document.createElement('hr'));
+    }
+  }
+
+  function markdownIsWordChar(ch) { return !!ch && /[A-Za-z0-9]/.test(ch); }
+
+  function markdownSafeUrl(raw) {
+    var cleaned = String(raw === undefined || raw === null ? '' : raw).replace(/[\u0000-\u0020\u007f]+/g, '');
+    if (cleaned === '') { return null; }
+    if (!/^(https?|mailto):/i.test(cleaned)) { return null; }
+    if (cleaned.indexOf('\\') >= 0) { return null; }
+    var colon = cleaned.indexOf(':');
+    var rest = cleaned.slice(colon + 1);
+    if (/^mailto:/i.test(cleaned)) {
+      return /^[^@\s]+@[^@\s]+$/i.test(rest) ? cleaned : null;
+    }
+    if (rest.slice(0, 2) !== '//' || rest.length <= 2) { return null; }
+    return cleaned;
+  }
+
+  function markdownSkipCodeSpan(text, j) {
+    var start = j;
+    while (text.charAt(j) === MD_TICK) { j++; }
+    var run = j - start;
+    if (run === 0) { return j; }
+    while (j < text.length) {
+      if (text.charAt(j) === MD_TICK) {
+        var k = j;
+        while (text.charAt(k) === MD_TICK) { k++; }
+        if (k - j === run) { return k; }
+        j = k;
+      } else {
+        j++;
+      }
+    }
+    return start + run;
+  }
+
+  function markdownFindClosing(text, from, ch, markerLen) {
+    var fallback = -1;
+    var limit = Math.min(text.length, from + MD_MAX_INLINE_SEARCH);
+    var j = from;
+    while (j < limit) {
+      var c = text.charAt(j);
+      if (c === '\\') { j += 2; continue; }
+      if (c === MD_TICK) { j = markdownSkipCodeSpan(text, j); continue; }
+      if (c !== ch) { j++; continue; }
+      var start = j;
+      while (text.charAt(j) === ch) { j++; }
+      var len = j - start;
+      if (len < markerLen) { continue; }
+      if (start === 0 || /\s/.test(text.charAt(start - 1))) { continue; }
+      if (ch === '_' && markdownIsWordChar(text.charAt(start + len))) { continue; }
+      if (len === markerLen) { return { start: start, length: len }; }
+      if (fallback < 0) { fallback = start; }
+    }
+    if (fallback < 0) { return null; }
+    var end = fallback;
+    while (text.charAt(end) === ch) { end++; }
+    return { start: fallback, length: end - fallback };
+  }
+
+  function markdownCount(text, ch) {
+    var n = 0;
+    for (var i = 0; i < text.length; i++) { if (text.charAt(i) === ch) { n++; } }
+    return n;
+  }
+
+  function markdownTrimAutolink(url) {
+    var out = url;
+    while (out.length > 0) {
+      var last = out.charAt(out.length - 1);
+      if ('.,;:!?。，；：！？'.indexOf(last) >= 0) { out = out.slice(0, -1); continue; }
+      if (last === ')' && markdownCount(out, '(') < markdownCount(out, ')')) { out = out.slice(0, -1); continue; }
+      if (last === ']' && markdownCount(out, '[') < markdownCount(out, ']')) { out = out.slice(0, -1); continue; }
+      if (last === '}' && markdownCount(out, '{') < markdownCount(out, '}')) { out = out.slice(0, -1); continue; }
+      break;
+    }
+    return out;
+  }
+
+  function appendMarkdownAnchor(parent, href, fill) {
+    var a = document.createElement('a');
+    a.className = 'md-link';
+    a.setAttribute('href', href);
+    a.setAttribute('target', '_blank');
+    a.setAttribute('rel', 'noopener noreferrer');
+    fill(a);
+    parent.appendChild(a);
+  }
+
+  function markdownParseLink(text, start) {
+    var depth = 0;
+    var j = start;
+    var limit = Math.min(text.length, start + MD_MAX_INLINE_SEARCH);
+    for (; j < limit; j++) {
+      var c = text.charAt(j);
+      if (c === '\\') { j++; continue; }
+      if (c === MD_TICK) { j = markdownSkipCodeSpan(text, j) - 1; continue; }
+      if (c === '[') { depth++; }
+      else if (c === ']') {
+        depth--;
+        if (depth === 0) { break; }
+      }
+    }
+    if (j >= limit || text.charAt(j) !== ']') { return null; }
+    if (text.charAt(j + 1) !== '(') { return null; }
+    var paren = 0;
+    var end = -1;
+    var parenLimit = Math.min(text.length, j + 1 + MD_MAX_INLINE_SEARCH);
+    for (var q = j + 1; q < parenLimit; q++) {
+      var c2 = text.charAt(q);
+      if (c2 === '\\') { q++; continue; }
+      if (c2 === '(') { paren++; }
+      else if (c2 === ')') {
+        paren--;
+        if (paren === 0) { end = q; break; }
+      }
+    }
+    if (end < 0) { return null; }
+    var inner = text.slice(j + 2, end).trim();
+    if (inner === '') { return null; }
+    var url = inner;
+    var spaceAt = inner.search(/[ \t\n]/);
+    if (spaceAt >= 0) { url = inner.slice(0, spaceAt); }
+    if (url.length >= 2 && url.charAt(0) === '<' && url.charAt(url.length - 1) === '>') {
+      url = url.slice(1, -1);
+    }
+    if (url === '') { return null; }
+    return { label: text.slice(start + 1, j), url: url, end: end + 1 };
+  }
+
+  function markdownEscapable(ch) {
+    return !!ch && /[\\\u0060*_{}\[\]()#+\-.!~<>|]/.test(ch);
+  }
+
+  function appendMarkdownInline(parent, text, options, depth) {
+    options = options || {};
+    if (!text) { return; }
+    if (depth > MD_MAX_INLINE_DEPTH) {
+      parent.appendChild(document.createTextNode(text));
+      return;
+    }
+    var allowLinks = options.allowLinks !== false;
+    var budget = options.budget || { searches: 0 };
+    var i = 0;
+    var n = text.length;
+    var buf = '';
+    function flush() {
+      if (buf !== '') { parent.appendChild(document.createTextNode(buf)); buf = ''; }
+    }
+    function recurse(element, inner) {
+      appendMarkdownInline(element, inner, { allowLinks: allowLinks, budget: budget }, depth + 1);
+    }
+    while (i < n) {
+      var ch = text.charAt(i);
+      if (ch === '\\' && i + 1 < n && markdownEscapable(text.charAt(i + 1))) {
+        buf += text.charAt(i + 1);
+        i += 2;
+        continue;
+      }
+      if (ch === '\n') {
+        flush();
+        parent.appendChild(document.createElement('br'));
+        i++;
+        continue;
+      }
+      if (ch === MD_TICK) {
+        var ticks = 1;
+        while (text.charAt(i + ticks) === MD_TICK) { ticks++; }
+        var codeClose = -1;
+        var scan = i + ticks;
+        while (scan < n) {
+          if (text.charAt(scan) === MD_TICK) {
+            var runEnd = scan;
+            while (text.charAt(runEnd) === MD_TICK) { runEnd++; }
+            if (runEnd - scan === ticks) { codeClose = scan; break; }
+            scan = runEnd;
+          } else {
+            scan++;
+          }
+        }
+        if (codeClose >= 0) {
+          var codeText = text.slice(i + ticks, codeClose).replace(/\n/g, ' ');
+          flush();
+          var codeEl = document.createElement('code');
+          codeEl.className = 'md-inline-code';
+          codeEl.textContent = codeText === '' ? ' ' : codeText;
+          parent.appendChild(codeEl);
+          i = codeClose + ticks;
+          continue;
+        }
+        buf += text.slice(i, i + ticks);
+        i += ticks;
+        continue;
+      }
+      if (ch === '[' && allowLinks) {
+        var parsedLink = markdownParseLink(text, i);
+        if (parsedLink) {
+          var safeLink = markdownSafeUrl(parsedLink.url);
+          if (safeLink) {
+            flush();
+            var linkEl = document.createElement('a');
+            linkEl.className = 'md-link';
+            linkEl.setAttribute('href', safeLink);
+            linkEl.setAttribute('target', '_blank');
+            linkEl.setAttribute('rel', 'noopener noreferrer');
+            appendMarkdownInline(linkEl, parsedLink.label, { allowLinks: false, budget: budget }, depth + 1);
+            parent.appendChild(linkEl);
+          } else {
+            buf += text.slice(i, parsedLink.end);
+          }
+          i = parsedLink.end;
+          continue;
+        }
+      }
+      if (ch === '<') {
+        var auto = /^<([^\s<>]+)>/.exec(text.slice(i));
+        if (auto) {
+          var autoUrl = markdownSafeUrl(auto[1]);
+          if (autoUrl) {
+            flush();
+            var autoText = auto[1];
+            appendMarkdownAnchor(parent, autoUrl, function (a) { a.textContent = autoText; });
+            i += auto[0].length;
+            continue;
+          }
+        }
+      }
+      if (allowLinks && (ch === 'h' || ch === 'H')) {
+        var bare = /^https?:\/\/[^\s<>"']+/i.exec(text.slice(i));
+        if (bare) {
+          var before = i > 0 ? text.charAt(i - 1) : '';
+          if (i === 0 || !markdownIsWordChar(before)) {
+            var trimmedUrl = markdownTrimAutolink(bare[0]);
+            var safeBare = trimmedUrl === '' ? null : markdownSafeUrl(trimmedUrl);
+            if (safeBare) {
+              flush();
+              var bareText = trimmedUrl;
+              appendMarkdownAnchor(parent, safeBare, function (a) { a.textContent = bareText; });
+              i += trimmedUrl.length;
+              continue;
+            }
+          }
+        }
+      }
+      if (ch === '*' || ch === '_' || ch === '~') {
+        var markRun = 1;
+        while (text.charAt(i + markRun) === ch) { markRun++; }
+        var markerLen = 0;
+        var kind = '';
+        if (ch === '~') {
+          if (markRun >= 2) { markerLen = 2; kind = 'del'; }
+        } else if (markRun >= 3) {
+          markerLen = 3; kind = 'triple';
+        } else if (markRun === 2) {
+          markerLen = 2; kind = 'strong';
+        } else {
+          markerLen = 1; kind = 'em';
+        }
+        var afterOpen = markerLen > 0 ? text.charAt(i + markerLen) : '';
+        var beforeOpen = i > 0 ? text.charAt(i - 1) : '';
+        var canOpen = markerLen > 0 && afterOpen !== '' && !/\s/.test(afterOpen);
+        if (ch === '_' && markdownIsWordChar(beforeOpen)) { canOpen = false; }
+        var closing = null;
+        if (canOpen && budget.searches < MD_MAX_EMPHASIS_SEARCHES) {
+          budget.searches++;
+          closing = markdownFindClosing(text, i + markerLen, ch, markerLen);
+        }
+        if (closing) {
+          var innerEnd = closing.start + closing.length - markerLen;
+          var innerText = text.slice(i + markerLen, innerEnd);
+          flush();
+          var wrapEl;
+          if (kind === 'del') {
+            wrapEl = document.createElement('del');
+            recurse(wrapEl, innerText);
+          } else if (kind === 'strong') {
+            wrapEl = document.createElement('strong');
+            recurse(wrapEl, innerText);
+          } else if (kind === 'triple') {
+            wrapEl = document.createElement('strong');
+            var emInside = document.createElement('em');
+            recurse(emInside, innerText);
+            wrapEl.appendChild(emInside);
+          } else {
+            wrapEl = document.createElement('em');
+            recurse(wrapEl, innerText);
+          }
+          parent.appendChild(wrapEl);
+          i = closing.start + closing.length;
+          continue;
+        }
+        buf += text.slice(i, i + Math.max(1, markRun));
+        i += Math.max(1, markRun);
+        continue;
+      }
+      buf += ch;
+      i++;
+    }
+    flush();
+  }
+
+  function renderMarkdownInto(container, source) {
+    if (!container) { return container; }
+    container.textContent = '';
+    var text = asText(source).replace(/\r\n?/g, '\n');
+    if (text === '') { return container; }
+    appendMarkdownBlocks(container, parseMarkdownBlocks(text.split('\n')));
+    return container;
+  }
+
+
+// Collapse all whitespace (including newlines) into single spaces so the
   // collapsed reasoning summary is one line that continues with the start of
   // the next source line. The exact multi-line text stays in the expanded body.
   function singleLineReasoning(reasoning) {
@@ -795,8 +1624,8 @@
     if (reasoning !== '') { wrap.appendChild(renderReasoning(entry, reasoning)); }
     if (content !== '') {
       var body = document.createElement('div');
-      body.className = 'msg-content';
-      body.textContent = content;
+      body.className = 'msg-content md';
+      renderMarkdownInto(body, content);
       wrap.appendChild(body);
     }
     return wrap;
@@ -1559,7 +2388,7 @@
     liveDom.reasoning.hidden = !hasReasoning;
     liveDom.summary.textContent = hasReasoning ? t('reasoning.summary', { preview: singleLineReasoning(live.reasoning) }) : '';
     liveDom.reasoningText.textContent = live.reasoning;
-    liveDom.content.textContent = live.content;
+    renderMarkdownInto(liveDom.content, live.content);
     liveDom.content.hidden = live.content === '';
     liveDom.tools.textContent = '';
     for (var i = 0; i < live.tools.length; i++) {
@@ -1597,7 +2426,7 @@
     details.appendChild(rbody);
     wrap.appendChild(details);
     var content = document.createElement('div');
-    content.className = 'msg-content live-content';
+    content.className = 'msg-content live-content md';
     wrap.appendChild(content);
     var tools = document.createElement('div');
     tools.className = 'live-tools';
@@ -1835,6 +2664,7 @@
     if (els.input) { els.input.value = ''; }
     if (els.unlockPassword) { els.unlockPassword.value = ''; }
     if (els.configPanel) { els.configPanel.hidden = true; }
+    resetModelsUi();
     hideAlert(els.configMessage);
     hideAlert(els.securityMessage);
     hideAlert(els.lockMessage);
@@ -1969,6 +2799,20 @@
     }
   }
 
+  // The CLI default-language select uses the same native language names as the
+  // top bar selector; the canonical locale value is stored on the Host.
+  function renderCliLanguageOptions() {
+    if (!els.configCliLanguage || !i18n) { return; }
+    els.configCliLanguage.textContent = '';
+    var langs = i18n.languages || [];
+    for (var i = 0; i < langs.length; i++) {
+      var option = document.createElement('option');
+      option.value = langs[i].code;
+      option.textContent = langs[i].name;
+      els.configCliLanguage.appendChild(option);
+    }
+  }
+
   function syncLanguageSelect() {
     if (els.langSelect && i18n) { els.langSelect.value = i18n.getLanguage(); }
   }
@@ -1983,6 +2827,8 @@
     if (state.hostChecked) { renderHostState(); renderSandboxState(state.hostStatus); }
     if (state.config || state.configError) { renderConfigSummary(); }
     updateConfigMeta();
+    updateModelsFetchUi();
+    renderModelsStatus();
     refreshAlert(els.chatError);
     refreshAlert(els.sessionsError);
     refreshAlert(els.configMessage);
@@ -1999,6 +2845,7 @@
   function setupLanguage() {
     if (!i18n) { return; }
     renderLanguageOptions();
+    renderCliLanguageOptions();
     syncLanguageSelect();
     if (els.langSelect) {
       els.langSelect.addEventListener('change', function () {
@@ -2024,6 +2871,17 @@
     els.configClose.addEventListener('click', closeConfig);
     els.configCancel.addEventListener('click', closeConfig);
     els.configForm.addEventListener('submit', saveConfig);
+    var tabRefs = configTabRefs();
+    for (var ti = 0; ti < tabRefs.length; ti++) {
+      (function (ref, index) {
+        if (!ref.tab) { return; }
+        ref.tab.addEventListener('click', function () { selectConfigTab(ref.name); });
+        ref.tab.addEventListener('keydown', function (ev) { handleConfigTabKey(ev, index); });
+      })(tabRefs[ti], ti);
+    }
+    if (els.configModelsFetch) {
+      els.configModelsFetch.addEventListener('click', handleFetchModels);
+    }
     els.configPanel.addEventListener('click', function (ev) {
       if (ev.target === els.configPanel) { closeConfig(); }
     });

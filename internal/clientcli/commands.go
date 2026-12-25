@@ -10,49 +10,9 @@ import (
 	"github.com/qeggs-dev/mote/internal/wire"
 )
 
-const helpText = `Commands:
-  /status                       show Host status
-  /version                      show Host application and protocol versions
-  /config                       show LLM configuration (API key stays redacted)
-  /config set URL MODEL [KEY]   configure an OpenAI-compatible endpoint
-  /config set model VALUE       change only one field (base_url|model|api_key)
-  /config set streaming BOOL    enable/disable streaming output (true|false)
-  /sessions                     list sessions
-  /new [title]                  create and select a session
-  /use SESSION-ID               select an existing session
-  /history                      show the selected session's messages
-  /export [file]                write Session Log JSON (default mote-session-<id>.json)
-  /help                         show this help
-  /quit, /exit                  exit this Client (other Clients keep running)
-
-Any other non-empty text is sent to the Agent; the selected session is created
-automatically on the first message. File tools and the shell tool can read,
-write, edit and run commands inside the Host workspace (shown at startup as
-"workspace: ..."). Accessing anything outside the workspace pauses the turn for
-approval: the input area becomes an approval input. Type y/yes to approve or
-n/no to reject (case-insensitive) and press Enter; Esc/Ctrl+C cancels the turn.
-
-Interactive prompt (TTY, --cli-vim=true):
-  Type and press Enter to send. A line starting with / runs a command instead;
-  Tab completes / commands (repeat Tab cycles). Shift+Enter, Ctrl+J, or a trailing
-  \ then Enter inserts a newline. Up/Down move in multiline input, then history.
-  Esc enters NORMAL modal editing or interrupts a reply; Ctrl+C clears input (again exits);
-  Ctrl+D deletes the char after the cursor (twice on empty exits); ? on empty
-  input shows the shortcut panel. Full keymap: docs/cli.md.
-NORMAL mode: i a I A o O insert; h j k l move; 0 ^ $ w b e; gg G; x X D dd;
-  yy p P; C S cc s; r{char}; J; u undo; / inserts / in INSERT; Enter sends.
-
-NORMAL commands (press : in NORMAL; Enter executes, Esc cancels):
-  :sessions    :new [title]    :use SESSION-ID    :history    :export [file]
-  :config      :status         :version   :help       :quit    :tools
-  :expand <N|all>   :collapse <N|all>   :toggle <N|all>
-  In the ':' prompt the leading ':' or '/' is optional. Tool calls are folded
-  by default to "→ [N] tool · description" lines. :expand N shows the full
-  arguments and result; :collapse N folds it again; :tools lists numbers and
-  states. A tool entry never expands automatically, even on an error.
-`
-
-const configUsage = "usage: /config [show] | /config set URL MODEL [KEY] | /config set FIELD VALUE"
+// helpText is the English /help body, kept for tests and default callers. The
+// command uses translate(r.lang, "cmd.help") so each locale gets its own text.
+var helpText = translate(DefaultLanguage, "cmd.help")
 
 // command handles one slash command. quit=true means the CLI should exit.
 func (r *repl) command(line string) (quit bool, err error) {
@@ -64,15 +24,15 @@ func (r *repl) command(line string) (quit bool, err error) {
 	rest := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
 	switch cmd {
 	case "/help":
-		fmt.Fprint(r.out, helpText)
+		fmt.Fprint(r.out, r.t("cmd.help"))
 		return false, nil
 	case "/status":
 		st, err := r.api.Status(r.ctx)
 		if err != nil {
 			return false, err
 		}
-		fmt.Fprintf(r.out, "status: %s\nhost version: %s\nprotocol: %s\nschema version: %d\nhost pid: %d\nstarted at: %s\n", st.Status, st.Version, st.Protocol, st.SchemaVersion, st.PID, st.StartedAt)
-		for _, line := range sandboxSummaryLines(st) {
+		fmt.Fprintf(r.out, r.t("cmd.status"), st.Status, st.Version, st.Protocol, st.SchemaVersion, st.PID, st.StartedAt)
+		for _, line := range sandboxSummaryLinesLang(r.lang, st) {
 			fmt.Fprintln(r.out, line)
 		}
 		return false, nil
@@ -81,7 +41,7 @@ func (r *repl) command(line string) (quit bool, err error) {
 		if err != nil {
 			return false, err
 		}
-		fmt.Fprintf(r.out, "host version: %s\nprotocol: %s\n", v.Version, v.Protocol)
+		fmt.Fprintf(r.out, r.t("cmd.version"), v.Version, v.Protocol)
 		return false, nil
 	case "/config":
 		return false, r.config(rest)
@@ -98,7 +58,7 @@ func (r *repl) command(line string) (quit bool, err error) {
 	case "/quit", "/exit":
 		return true, nil
 	default:
-		return false, failure.New(failure.Usage, "unknown command %s (try /help)", cmd)
+		return false, failure.New(failure.Usage, "%s", r.t("cmd.unknown", cmd))
 	}
 }
 
@@ -106,21 +66,21 @@ func (r *repl) config(rest string) error {
 	fields := strings.Fields(rest)
 	if len(fields) == 0 || strings.EqualFold(fields[0], "show") {
 		if len(fields) > 1 {
-			return failure.New(failure.Usage, configUsage)
+			return failure.New(failure.Usage, "%s", r.t("cmd.configUsage"))
 		}
 		cfg, err := r.api.GetConfig(r.ctx)
 		if err != nil {
 			return err
 		}
-		printConfig(r.out, cfg)
+		printConfig(r.lang, r.out, cfg)
 		return nil
 	}
 	if !strings.EqualFold(fields[0], "set") {
-		return failure.New(failure.Usage, configUsage)
+		return failure.New(failure.Usage, "%s", r.t("cmd.configUsage"))
 	}
 	args := fields[1:]
 	if len(args) == 0 {
-		return failure.New(failure.Usage, "missing fields: %s", configUsage)
+		return failure.New(failure.Usage, "%s", r.t("cmd.config.missingFields", r.t("cmd.configUsage")))
 	}
 	cur, err := r.api.GetConfig(r.ctx)
 	if err != nil {
@@ -128,6 +88,7 @@ func (r *repl) config(rest string) error {
 	}
 	change := wire.ConfigUpdateRequest{BaseURL: cur.BaseURL, Model: cur.Model}
 	secret := ""
+	languageOnly := false
 	if len(args) == 2 && isConfigField(args[0]) {
 		switch strings.ToLower(args[0]) {
 		case "base_url":
@@ -140,9 +101,18 @@ func (r *repl) config(rest string) error {
 		case "streaming":
 			flag, parseErr := strconv.ParseBool(strings.ToLower(args[1]))
 			if parseErr != nil {
-				return failure.New(failure.Usage, "streaming must be true or false")
+				return failure.New(failure.Usage, "%s", r.t("cmd.config.streamingBool"))
 			}
 			change.Streaming = &flag
+		case "language":
+			code, valid := NormalizeLanguage(args[1])
+			if !valid {
+				return failure.New(failure.Usage, "%s", r.t("cmd.config.invalidLanguage", args[1], LanguageList()))
+			}
+			change.CLILanguage = &code
+			// The Host accepts a language-only update without base_url/model, so
+			// the CLI language can be set before any endpoint is configured.
+			languageOnly = true
 		}
 	} else if len(args) == 2 || len(args) == 3 {
 		change.BaseURL, change.Model = args[0], args[1]
@@ -153,31 +123,31 @@ func (r *repl) config(rest string) error {
 	} else if len(args) == 1 {
 		if isConfigField(args[0]) {
 			name := strings.ToLower(args[0])
-			return failure.New(failure.Usage, "missing value for %s: /config set %s VALUE", name, name)
+			return failure.New(failure.Usage, "%s", r.t("cmd.config.missingValue", name, name))
 		}
-		return failure.New(failure.Usage, "missing MODEL: usage: /config set URL MODEL [KEY]")
+		return failure.New(failure.Usage, "%s", r.t("cmd.config.missingModel"))
 	} else {
-		return failure.New(failure.Usage, configUsage)
+		return failure.New(failure.Usage, "%s", r.t("cmd.configUsage"))
 	}
-	if change.BaseURL == "" || change.Model == "" {
+	if !languageOnly && (change.BaseURL == "" || change.Model == "") {
 		missing := "base_url"
 		if change.BaseURL != "" {
 			missing = "model"
 		}
-		return failure.New(failure.Usage, "missing %s: run /config set URL MODEL [KEY] to configure the endpoint", missing)
+		return failure.New(failure.Usage, "%s", r.t("cmd.config.missingField", missing))
 	}
 	cfg, err := r.api.UpdateConfig(r.ctx, change)
 	if err != nil {
 		return redactSecret(err, secret)
 	}
 	r.streaming = cfg.Streaming
-	printConfig(r.out, cfg)
+	printConfig(r.lang, r.out, cfg)
 	return nil
 }
 
 func isConfigField(s string) bool {
 	switch strings.ToLower(s) {
-	case "base_url", "model", "api_key", "streaming":
+	case "base_url", "model", "api_key", "streaming", "language":
 		return true
 	}
 	return false
@@ -196,8 +166,8 @@ func redactSecret(err error, secret string) error {
 	return failure.New(fe.Code, "%s", strings.ReplaceAll(fe.Message, secret, "[redacted]"))
 }
 
-func printConfig(w io.Writer, cfg wire.ConfigResponse) {
-	fmt.Fprintf(w, "base_url: %s\nmodel: %s\napi_key_set: %t\nstreaming: %t\n", cfg.BaseURL, cfg.Model, cfg.APIKeySet, cfg.Streaming)
+func printConfig(lang string, w io.Writer, cfg wire.ConfigResponse) {
+	fmt.Fprintf(w, translate(lang, "cmd.config.print"), cfg.BaseURL, cfg.Model, cfg.APIKeySet, cfg.Streaming, languageOrDefault(cfg.CLILanguage))
 }
 
 func (r *repl) sessions() error {
@@ -206,7 +176,7 @@ func (r *repl) sessions() error {
 		return err
 	}
 	if len(sessions) == 0 {
-		fmt.Fprintln(r.out, "no sessions")
+		fmt.Fprintln(r.out, r.t("cmd.sessions.empty"))
 		return nil
 	}
 	for _, s := range sessions {
@@ -222,45 +192,45 @@ func (r *repl) sessions() error {
 func (r *repl) newSession(title string) error {
 	title = strings.Join(strings.Fields(title), " ")
 	if title == "" {
-		title = "New chat"
+		title = r.t("cmd.session.defaultTitle")
 	}
 	sess, err := r.api.CreateSession(r.ctx, title)
 	if err != nil {
 		return err
 	}
 	r.current = sess.ID
-	fmt.Fprintf(r.out, "created session %s (%s)\n", sess.ID, sess.Title)
+	fmt.Fprintln(r.out, r.t("cmd.session.created", sess.ID, sess.Title))
 	return nil
 }
 
 func (r *repl) useSession(id string) error {
 	if id == "" {
-		return failure.New(failure.Usage, "usage: /use SESSION-ID")
+		return failure.New(failure.Usage, "%s", r.t("cmd.use.usage"))
 	}
 	hist, err := r.api.ListMessages(r.ctx, id)
 	if err != nil {
 		return err
 	}
 	r.current = id
-	fmt.Fprintf(r.out, "current session: %s (%s), %d message(s)\n", id, hist.Session.Title, len(hist.Messages))
+	fmt.Fprintln(r.out, r.t("cmd.use.current", id, hist.Session.Title, len(hist.Messages)))
 	return nil
 }
 
 func (r *repl) history() error {
 	if r.current == "" {
-		return failure.New(failure.Usage, "no current session; use /new or send a message first")
+		return failure.New(failure.Usage, "%s", r.t("cmd.history.noSession"))
 	}
 	hist, err := r.api.ListMessages(r.ctx, r.current)
 	if err != nil {
 		return err
 	}
 	if len(hist.Messages) == 0 {
-		fmt.Fprintln(r.out, "(no messages)")
+		fmt.Fprintln(r.out, r.t("cmd.history.empty"))
 		return nil
 	}
 	names := make(map[string]string)
 	for _, m := range hist.Messages {
-		printMessage(r.out, m, names)
+		printMessage(r.lang, r.out, m, names)
 	}
 	return nil
 }
@@ -272,7 +242,7 @@ func (r *repl) makeSessionIfNeeded(text string) (string, error) {
 	if r.current != "" {
 		return "", nil
 	}
-	sess, err := r.api.CreateSession(r.ctx, titleFromText(text))
+	sess, err := r.api.CreateSession(r.ctx, titleFromTextLang(r.lang, text))
 	if err != nil {
 		return "", err
 	}
@@ -286,7 +256,7 @@ func (r *repl) sendTurn(text string) (wire.SendMessageResponse, error) {
 	if id, err := r.makeSessionIfNeeded(text); err != nil {
 		return wire.SendMessageResponse{}, err
 	} else if id != "" {
-		fmt.Fprintf(r.out, "(new session %s)\n", id)
+		fmt.Fprintln(r.out, r.t("cmd.newSessionNotice", id))
 	}
 	return r.api.SendMessage(r.ctx, r.current, text)
 }
@@ -298,7 +268,7 @@ func (r *repl) sendTurnStreaming(text string, onEvent func(wire.StreamEvent)) (w
 	if id, err := r.makeSessionIfNeeded(text); err != nil {
 		return wire.SendMessageResponse{}, err
 	} else if id != "" {
-		fmt.Fprintf(r.out, "(new session %s)\n", id)
+		fmt.Fprintln(r.out, r.t("cmd.newSessionNotice", id))
 	}
 	if !r.streaming {
 		return r.api.SendMessage(r.ctx, r.current, text)

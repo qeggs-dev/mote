@@ -26,18 +26,18 @@ func (u *vimUI) findToolByCallID(callID string) *toolEntry {
 // stable when :history is issued more than once.
 func (u *vimUI) runHistory(r *repl) {
 	if r.current == "" {
-		u.log.append("error: no current session; use /new or send a message first", logError)
+		u.log.append(u.t("history.noSessionError"), logError)
 		u.scroll = 0
 		return
 	}
 	hist, err := r.api.ListMessages(r.ctx, r.current)
 	if err != nil {
-		u.log.append("error: "+err.Error(), logError)
+		u.log.append(u.t("error.prefix")+err.Error(), logError)
 		u.scroll = 0
 		return
 	}
 	if len(hist.Messages) == 0 {
-		u.log.append("(no messages)", logMeta)
+		u.log.append(u.t("cmd.history.empty"), logMeta)
 		u.scroll = 0
 		return
 	}

@@ -48,7 +48,7 @@ func TestHelpPanelLayoutAndScrollKeys(t *testing.T) {
 	}
 	u.handleKey(keyEvent{kind: keyRune, r: 'G'})
 	u.handleKey(keyEvent{kind: keyDown})
-	if u.helpScroll != len(buildHelpLines(innerWidth(u.width)))-u.layout().logRows {
+	if u.helpScroll != len(buildHelpLinesLang(u.lang, innerWidth(u.width)))-u.layout().logRows {
 		t.Fatalf("scroll not clamped to bottom: %d", u.helpScroll)
 	}
 	u.handleKey(keyEvent{kind: keyRune, r: 'g'})

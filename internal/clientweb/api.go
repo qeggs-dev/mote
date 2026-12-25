@@ -23,6 +23,7 @@ import (
 //	GET  /api/ui/status                       -> statusAPIResponse
 //	GET  /api/ui/config                       -> wire.ConfigResponse (never includes the key)
 //	PUT  /api/ui/config                       -> wire.ConfigResponse
+//	POST /api/ui/config/models                -> wire.ModelListResponse (model discovery; key never returned)
 //	GET  /api/ui/sessions                     -> {"sessions":[store.Session]}
 //	POST /api/ui/sessions                     -> {"session":store.Session} (201)
 //	GET  /api/ui/sessions/{id}/messages       -> wire.MessageListResponse
@@ -83,6 +84,7 @@ type updateConfigAPIRequest struct {
 	KeepRecentMessages *int    `json:"keep_recent_messages"`
 	SendReasoning      *bool   `json:"send_reasoning"`
 	Streaming          *bool   `json:"streaming"`
+	CLILanguage        *string `json:"cli_language"`
 }
 
 type sendMessageAPIRequest struct {
@@ -110,6 +112,15 @@ func (h *webHandler) serveAPI(w http.ResponseWriter, r *http.Request) {
 		default:
 			methodNotAllowedAPI(w, "GET, PUT")
 		}
+	case rest == "config/models":
+		if r.Method != http.MethodPost {
+			methodNotAllowedAPI(w, "POST")
+			return
+		}
+		if !h.requireSameOriginWrite(w, r) {
+			return
+		}
+		h.handleListModels(w, r)
 	case rest == "sessions":
 		switch r.Method {
 		case http.MethodGet:
@@ -303,6 +314,10 @@ func statusForHostError(err error) int {
 		return http.StatusConflict
 	case failure.Locked:
 		return http.StatusLocked
+	case codeModelListTimeout:
+		return http.StatusGatewayTimeout
+	case codeModelListFailed, codeModelListEmpty:
+		return http.StatusBadGateway
 	default:
 		return http.StatusBadGateway
 	}
@@ -380,6 +395,7 @@ func (h *webHandler) handleUpdateConfig(w http.ResponseWriter, r *http.Request) 
 		KeepRecentMessages: in.KeepRecentMessages,
 		SendReasoning:      in.SendReasoning,
 		Streaming:          in.Streaming,
+		CLILanguage:        in.CLILanguage,
 	})
 	if err != nil {
 		h.writeHostError(w, err)

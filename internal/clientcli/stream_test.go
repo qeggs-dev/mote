@@ -232,6 +232,7 @@ func TestStreamingDisabledUsesOriginalNonStreamingEndpoint(t *testing.T) {
 
 func newStreamingVimUI() *vimUI {
 	u := newVimUI(80, 24, &logView{})
+	u.setLanguage("zh-CN")
 	u.busy = true
 	u.activeSeq = 7
 	u.nextSeq = 7

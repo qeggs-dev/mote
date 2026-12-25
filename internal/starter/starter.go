@@ -20,6 +20,7 @@ import (
 	"github.com/qeggs-dev/mote/internal/apiclient"
 	"github.com/qeggs-dev/mote/internal/auth"
 	"github.com/qeggs-dev/mote/internal/childenv"
+	"github.com/qeggs-dev/mote/internal/clientcli"
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/preflight"
 	"github.com/qeggs-dev/mote/internal/version"
@@ -89,6 +90,12 @@ type Options struct {
 	// DisableCLIVim is the legacy switch kept for existing callers: when
 	// CLIMode is empty, true selects ansi mode and also passes MOTE_CLI_VIM=0.
 	DisableCLIVim bool
+
+	// Lang is the explicit CLI interface language resolved by the app from
+	// --lang/--language or MOTE_CLI_LANG. Empty means no explicit request:
+	// the CLI child then reads the Host's stored cli.language setting and
+	// falls back to en itself, so the Starter does not set MOTE_CLI_LANG.
+	Lang string
 }
 
 func (o *Options) withDefaults() error {
@@ -122,6 +129,11 @@ func (o *Options) withDefaults() error {
 		return err
 	}
 	o.CLIMode = mode
+	lang, err := resolveStarterLang(o.Lang, o.Env)
+	if err != nil {
+		return err
+	}
+	o.Lang = lang
 	// --workspace is optional. It is NOT defaulted to the cwd: with no
 	// explicit path the Host starts with the workspace sandbox pending and
 	// asks the user for consent before the first workspace-scoped tool call.
@@ -134,6 +146,29 @@ func (o *Options) withDefaults() error {
 		o.Workspace = abs
 	}
 	return nil
+}
+
+// resolveStarterLang applies the same language rules the app uses: a non-empty
+// explicit Lang is normalized; otherwise MOTE_CLI_LANG from the starter's
+// environment is used; otherwise "" is returned so the CLI child consults the
+// Host's saved cli.language setting before defaulting to en. Any duplicate
+// spelling is normalized to the canonical locale code.
+func resolveStarterLang(lang string, env []string) (string, error) {
+	if strings.TrimSpace(lang) != "" {
+		code, ok := clientcli.NormalizeLanguage(lang)
+		if !ok {
+			return "", failure.New(failure.Usage, "invalid CLI language %q; supported locales: %s", lang, clientcli.LanguageList())
+		}
+		return code, nil
+	}
+	if value, ok := lookupEnvValue(env, clientcli.LanguageEnvVar); ok && strings.TrimSpace(value) != "" {
+		code, valid := clientcli.NormalizeLanguage(value)
+		if !valid {
+			return "", failure.New(failure.Usage, "invalid %s %q; supported locales: %s", clientcli.LanguageEnvVar, value, clientcli.LanguageList())
+		}
+		return code, nil
+	}
+	return "", nil
 }
 
 // normalizeStarterCLIMode validates CLIMode and maps the legacy DisableCLIVim
@@ -199,7 +234,7 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	clientEnv := clientEnvironmentMode(opts.Env, hp.url, token, opts.CLIMode)
+	clientEnv := clientEnvironmentWithLang(opts.Env, hp.url, token, opts.CLIMode, opts.Lang)
 	procs := make([]*clientProcess, 0, len(opts.Clients))
 	events := make(chan clientResult, len(opts.Clients))
 	for _, kind := range opts.Clients {
@@ -272,10 +307,20 @@ func clientEnvironment(base []string, hostURL, token string, disableCLIVim bool)
 	return clientEnvironmentMode(base, hostURL, token, mode)
 }
 
-// clientEnvironmentMode is the environment handed to every selected Client.
-// MOTE_CLI_MODE is the authoritative mode (tui|ansi); MOTE_CLI_VIM remains as
-// the legacy spelling (1 for tui, 0 for ansi). The token never appears in argv.
+// clientEnvironmentMode is the environment handed to every selected Client
+// when the caller has no explicit CLI language (the child then reads the
+// Host's saved cli.language setting, defaulting to en).
 func clientEnvironmentMode(base []string, hostURL, token, mode string) []string {
+	return clientEnvironmentWithLang(base, hostURL, token, mode, "")
+}
+
+// clientEnvironmentWithLang is the environment handed to every selected
+// Client. MOTE_CLI_MODE is the authoritative mode (tui|ansi); MOTE_CLI_VIM
+// remains as the legacy spelling (1 for tui, 0 for ansi). An explicit CLI
+// language is forwarded as MOTE_CLI_LANG; when lang is empty the variable is
+// omitted so the CLI can use the Host's saved cli.language setting. The token
+// never appears in argv.
+func clientEnvironmentWithLang(base []string, hostURL, token, mode, lang string) []string {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode != "ansi" {
 		mode = "tui"
@@ -284,12 +329,16 @@ func clientEnvironmentMode(base []string, hostURL, token, mode string) []string 
 	if mode == "ansi" {
 		cliVim = "0"
 	}
-	return childenv.Sanitized(base, map[string]string{
+	overrides := map[string]string{
 		"MOTE_HOST_URL":   hostURL,
 		"MOTE_HOST_TOKEN": token,
 		"MOTE_CLI_MODE":   mode,
 		"MOTE_CLI_VIM":    cliVim,
-	})
+	}
+	if strings.TrimSpace(lang) != "" {
+		overrides[clientcli.LanguageEnvVar] = lang
+	}
+	return childenv.Sanitized(base, overrides)
 }
 
 // The host's context-budget overrides use MOTE_* names, so childenv would

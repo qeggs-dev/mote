@@ -15,14 +15,20 @@ const (
 	maxResultPreview   = 200
 )
 
-// titleFromText collapses whitespace and keeps auto-generated session titles
-// short enough to fit in a sidebar.
+// titleFromText is titleFromTextLang for the default (English) language.
 func titleFromText(text string) string {
+	return titleFromTextLang(DefaultLanguage, text)
+}
+
+// titleFromTextLang collapses whitespace and keeps auto-generated session
+// titles short enough to fit in a sidebar. An empty prompt uses the localized
+// "New chat" default title.
+func titleFromTextLang(lang, text string) string {
 	fields := strings.FieldsFunc(text, unicode.IsSpace)
 	s := strings.Join(fields, " ")
 	r := []rune(s)
 	if len(r) == 0 {
-		return "New chat"
+		return translate(lang, "cmd.session.defaultTitle")
 	}
 	if len(r) > 48 {
 		return string(r[:47]) + "…"
@@ -37,7 +43,7 @@ func oneLine(s string) string {
 
 // truncateRunes bounds a single-line preview and tells the user how much was
 // omitted, so large tool output never floods the terminal.
-func truncateRunes(s string, max int) string {
+func truncateRunes(lang, s string, max int) string {
 	if max <= 0 {
 		return s
 	}
@@ -45,48 +51,48 @@ func truncateRunes(s string, max int) string {
 	if len(r) <= max {
 		return s
 	}
-	return string(r[:max]) + fmt.Sprintf("… (+%d chars)", len(r)-max)
+	return string(r[:max]) + translate(lang, "render.moreChars", len(r)-max)
 }
 
-func summarizeArguments(raw string) string {
+func summarizeArguments(lang, raw string) string {
 	s := oneLine(raw)
 	if s == "" {
 		return ""
 	}
-	return truncateRunes(s, maxArgumentPreview)
+	return truncateRunes(lang, s, maxArgumentPreview)
 }
 
-func summarizeResult(content string) string {
+func summarizeResult(lang, content string) string {
 	s := strings.TrimSpace(content)
 	if s == "" {
-		return "(empty)"
+		return translate(lang, "render.emptyResult")
 	}
 	lines := strings.Split(s, "\n")
-	out := truncateRunes(oneLine(lines[0]), maxResultPreview)
+	out := truncateRunes(lang, oneLine(lines[0]), maxResultPreview)
 	if len(lines) > 1 {
-		out += fmt.Sprintf(" … (+%d more lines)", len(lines)-1)
+		out += translate(lang, "render.moreLines", len(lines)-1)
 	}
 	return out
 }
 
-func formatToolCall(tc llm.ToolCall) string {
+func formatToolCall(lang string, tc llm.ToolCall) string {
 	name := oneLine(tc.Name)
 	if name == "" {
-		name = "(unnamed tool)"
+		name = translate(lang, "render.unnamedTool")
 	}
-	args := summarizeArguments(tc.Arguments)
+	args := summarizeArguments(lang, tc.Arguments)
 	if args == "" {
 		return "→ " + name
 	}
 	return "→ " + name + " " + args
 }
 
-func formatToolResult(m llm.Message, names map[string]string) string {
+func formatToolResult(lang string, m llm.Message, names map[string]string) string {
 	name := names[m.ToolCallID]
 	if name == "" {
 		name = m.Name
 	}
-	preview := summarizeResult(m.Content)
+	preview := summarizeResult(lang, m.Content)
 	if name != "" {
 		return "← " + oneLine(name) + ": " + preview
 	}
@@ -121,10 +127,10 @@ func (r *repl) renderTurn(res wire.SendMessageResponse) {
 		printed = true
 	}
 	if !printed {
-		fmt.Fprintln(r.out, "(empty response)")
+		fmt.Fprintln(r.out, r.t("render.emptyResponse"))
 	}
 	if res.ToolCalls > 0 {
-		fmt.Fprintf(r.out, "[%d tool call(s), %d step(s), %d tokens]\n", res.ToolCalls, res.Steps, res.Usage.TotalTokens)
+		fmt.Fprintln(r.out, r.t("render.toolSummary", res.ToolCalls, res.Steps, res.Usage.TotalTokens))
 	}
 }
 
@@ -140,12 +146,12 @@ func (r *repl) printTurnMessage(m llm.Message, names map[string]string) bool {
 			if tc.ID != "" {
 				names[tc.ID] = tc.Name
 			}
-			fmt.Fprintln(r.out, formatToolCall(tc))
+			fmt.Fprintln(r.out, formatToolCall(r.lang, tc))
 			printed = true
 		}
 		return printed
 	case llm.RoleTool:
-		fmt.Fprintln(r.out, formatToolResult(m, names))
+		fmt.Fprintln(r.out, formatToolResult(r.lang, m, names))
 		return true
 	case llm.RoleUser:
 		// The prompt the user just typed is already on screen.
@@ -159,7 +165,7 @@ func (r *repl) printTurnMessage(m llm.Message, names map[string]string) bool {
 	return false
 }
 
-func printMessage(w io.Writer, m llm.Message, names map[string]string) {
+func printMessage(lang string, w io.Writer, m llm.Message, names map[string]string) {
 	switch m.Role {
 	case llm.RoleTool:
 		label := m.ToolCallID
@@ -170,9 +176,9 @@ func printMessage(w io.Writer, m llm.Message, names map[string]string) {
 		}
 		label = strings.TrimSpace(label)
 		if label == "" {
-			label = "result"
+			label = translate(lang, "render.toolResultLabel")
 		}
-		fmt.Fprintf(w, "[tool %s] %s\n", label, summarizeResult(m.Content))
+		fmt.Fprintf(w, "[tool %s] %s\n", label, summarizeResult(lang, m.Content))
 	case llm.RoleAssistant:
 		if m.Content != "" {
 			fmt.Fprintf(w, "[assistant] %s\n", m.Content)
@@ -181,7 +187,7 @@ func printMessage(w io.Writer, m llm.Message, names map[string]string) {
 			if tc.ID != "" {
 				names[tc.ID] = tc.Name
 			}
-			fmt.Fprintf(w, "[assistant tool call] %s %s\n", tc.Name, summarizeArguments(tc.Arguments))
+			fmt.Fprintf(w, translate(lang, "render.assistantToolCall")+"\n", tc.Name, summarizeArguments(lang, tc.Arguments))
 		}
 	case llm.RoleUser:
 		fmt.Fprintf(w, "[user] %s\n", m.Content)
@@ -216,10 +222,10 @@ func (r *repl) renderTurnStreamed(res wire.SendMessageResponse, wroteText bool) 
 					if tc.ID != "" {
 						names[tc.ID] = tc.Name
 					}
-					fmt.Fprintln(r.out, formatToolCall(tc))
+					fmt.Fprintln(r.out, formatToolCall(r.lang, tc))
 				}
 			case llm.RoleTool:
-				fmt.Fprintln(r.out, formatToolResult(m, names))
+				fmt.Fprintln(r.out, formatToolResult(r.lang, m, names))
 			case llm.RoleUser:
 				// Already displayed by the streamed text deltas.
 			default:
@@ -230,6 +236,6 @@ func (r *repl) renderTurnStreamed(res wire.SendMessageResponse, wroteText bool) 
 		}
 	}
 	if res.ToolCalls > 0 {
-		fmt.Fprintf(r.out, "[%d tool call(s), %d step(s), %d tokens]\n", res.ToolCalls, res.Steps, res.Usage.TotalTokens)
+		fmt.Fprintln(r.out, r.t("render.toolSummary", res.ToolCalls, res.Steps, res.Usage.TotalTokens))
 	}
 }

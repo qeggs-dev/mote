@@ -107,6 +107,19 @@ func newFakeHost(t *testing.T) (*httptest.Server, *fakeState) {
 				_ = failure.WriteJSON(w, failure.New(failure.BadRequest, "%s", msg))
 				return
 			}
+			if in.CLILanguage != nil {
+				code := strings.TrimSpace(*in.CLILanguage)
+				if code == "" {
+					st.config.CLILanguage = "en"
+				} else if norm, ok := NormalizeLanguage(code); ok {
+					st.config.CLILanguage = norm
+				} else {
+					st.mu.Unlock()
+					w.WriteHeader(http.StatusBadRequest)
+					_ = failure.WriteJSON(w, failure.New(failure.BadRequest, "cli_language must be one of %s", LanguageList()))
+					return
+				}
+			}
 			if in.APIKey != "" {
 				st.apiKey = in.APIKey
 				st.config.APIKeySet = true

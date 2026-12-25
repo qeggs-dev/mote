@@ -60,7 +60,7 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 	}
 	term, ttyErr := openTerminal(inFile, outFile)
 	if ttyErr != nil {
-		fmt.Fprintf(opts.Err, "warning: interactive editor unavailable: %v (using line mode)\n", ttyErr)
+		fmt.Fprintln(opts.Err, translate(r.lang, "startup.editorWarning", ttyErr))
 		return false, nil
 	}
 	defer term.Close()
@@ -69,9 +69,10 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 	if w, h, sizeErr := terminalSize(outFile); sizeErr == nil && w > 0 && h > 0 {
 		width, height = w, h
 	}
-	log := &logView{}
+	log := &logView{lang: r.lang}
 	log.append(startup, logPlain)
 	u := newVimUI(width, height, log)
+	u.setLanguage(r.lang)
 
 	keys := newKeySource(inFile, defaultEscTimeout)
 	results := make(chan chatResult, 4)
@@ -175,7 +176,7 @@ func (u *vimUI) runCommand(r *repl, line string) (quit bool) {
 		u.log.appendOutput(buf.String())
 	}
 	if err != nil {
-		u.log.append("error: "+err.Error(), logError)
+		u.log.append(u.t("error.prefix")+err.Error(), logError)
 	}
 	u.scroll = 0
 	u.goalX = -1
@@ -191,7 +192,7 @@ func (u *vimUI) startChat(base context.Context, r *repl, text string, results ch
 	// Create the session before launching the turn so the approval poller knows
 	// which session URL to query while SendMessage is blocked.
 	if id, err := r.makeSessionIfNeeded(text); err != nil {
-		u.log.append("error: "+err.Error(), logError)
+		u.log.append(u.t("error.prefix")+err.Error(), logError)
 		if u.buf.String() == "" && u.pendingText != "" {
 			u.buf = editBufferFromString(u.pendingText)
 			u.goalX = -1
@@ -199,7 +200,7 @@ func (u *vimUI) startChat(base context.Context, r *repl, text string, results ch
 		u.pendingText = ""
 		return
 	} else if id != "" {
-		u.log.append("(new session "+id+")", logMeta)
+		u.log.append(u.t("cmd.newSessionNotice", id), logMeta)
 	}
 	u.approvalResolved = map[string]bool{}
 	u.clearApprovalState()
@@ -309,9 +310,9 @@ func (u *vimUI) applyApprovalDecision(res approvalDecisionResult) bool {
 			u.clearApprovalState()
 		}
 		if res.approve {
-			u.log.append("✓ 已批准，等待 Agent 继续", logMeta)
+			u.log.append(u.t("loop.approvedLogged"), logMeta)
 		} else {
-			u.log.append("✕ 已拒绝，等待 Agent 继续", logMeta)
+			u.log.append(u.t("loop.rejectedLogged"), logMeta)
 		}
 		return true
 	}
@@ -320,12 +321,12 @@ func (u *vimUI) applyApprovalDecision(res approvalDecisionResult) bool {
 		if u.approval != nil && u.approval.ID == res.id {
 			u.clearApprovalState()
 		}
-		u.log.append("审批已失效或已被处理", logMeta)
+		u.log.append(u.t("loop.approvalStale"), logMeta)
 		return true
 	}
 	if u.approval != nil && u.approval.ID == res.id {
 		u.approvalBusy = false
-		u.approvalNote = "提交失败: " + res.err.Error() + " · 可重新输入 y/n 重试"
+		u.approvalNote = u.t("loop.approvalSubmitFailed", res.err.Error())
 	}
 	return true
 }

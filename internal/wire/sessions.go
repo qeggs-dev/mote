@@ -20,6 +20,9 @@ type ConfigResponse struct {
 	SendReasoning      bool   `json:"send_reasoning"`
 	Streaming          bool   `json:"streaming"`
 	PasswordSet        bool   `json:"password_set"`
+	// CLILanguage is the Host-wide default locale for the CLI client (one of
+	// zh-CN, zh-TW, en, ja, ko, es, fr, de, it, pt-BR, ru, vi; default en).
+	CLILanguage string `json:"cli_language"`
 }
 
 // ConfigUpdateRequest updates model, prompt, reasoning and per-model context
@@ -38,6 +41,26 @@ type ConfigUpdateRequest struct {
 	KeepRecentMessages *int    `json:"keep_recent_messages,omitempty"`
 	SendReasoning      *bool   `json:"send_reasoning,omitempty"`
 	Streaming          *bool   `json:"streaming,omitempty"`
+	// CLILanguage is optional: nil/omitted keeps the current global value, so
+	// older clients cannot overwrite it. A non-nil value is validated and
+	// case-normalized to the canonical locale code.
+	CLILanguage *string `json:"cli_language,omitempty"`
+}
+
+// ModelListRequest is the POST /api/v1/config/models body. The Host fetches the
+// provider's model catalog from BaseURL using Protocol and APIKey. An empty
+// APIKey asks the Host to reuse the saved key, but only when BaseURL and
+// Protocol match the saved configuration; the saved key is never returned.
+type ModelListRequest struct {
+	BaseURL  string `json:"base_url"`
+	Protocol string `json:"protocol,omitempty"`
+	APIKey   string `json:"api_key,omitempty"`
+}
+
+// ModelListResponse is the GET-able model catalog result: sorted, unique model
+// ids only. It never contains an API key or other credential material.
+type ModelListResponse struct {
+	Models []string `json:"models"`
 }
 
 // SessionListResponse is the GET /api/v1/sessions body.

@@ -214,7 +214,7 @@ class FakeNode {
     if (this._anchorSink) { this._anchorSink(this); }
     this.dispatch('click', { type: 'click', target: this, currentTarget: this, defaultPrevented: false, preventDefault: function () { this.defaultPrevented = true; } });
   }
-  focus() {}
+  focus() { FakeNode.lastFocused = this; }
   blur() {}
   select() {}
 }
@@ -257,7 +257,8 @@ function makeService(opts) {
       context_limit_tokens: 200000,
       compact_after_tokens: 150000,
       keep_recent_messages: 50,
-      send_reasoning: false
+      send_reasoning: false,
+      cli_language: 'en'
     },
     contexts: {
       'model-a': { context_limit_tokens: 200000, compact_after_tokens: 150000, keep_recent_messages: 50, send_reasoning: false },
@@ -298,6 +299,7 @@ function makeService(opts) {
       svc.config.base_url = b.base_url;
       svc.config.model = b.model;
       if (typeof b.protocol === 'string' && b.protocol !== '') { svc.config.protocol = b.protocol; }
+      if (typeof b.cli_language === 'string') { svc.config.cli_language = b.cli_language; }
       if (b.reasoning_effort !== undefined && b.reasoning_effort !== null) { svc.config.reasoning_effort = b.reasoning_effort; }
       if (b.system_prompt !== undefined && b.system_prompt !== null) { svc.config.system_prompt = b.system_prompt; }
       if (b.api_key) { svc.config.api_key_set = true; }
@@ -316,6 +318,11 @@ function makeService(opts) {
       }
       svc.contexts[b.model] = ctx;
       return { status: 200, body: configBody() };
+    },
+    'POST /api/ui/config/models': function (call) {
+      if (svc.locked) { return lockedErr(); }
+      if (svc.onModelRequest) { return svc.onModelRequest(call); }
+      return { status: 200, body: { models: ['model-a', 'model-b'] } };
     },
     'GET /api/ui/sessions': function () { return svc.locked ? lockedErr() : { status: 200, body: { sessions: copy(svc.sessions) } }; },
     'POST /api/ui/sessions': function (call) {
@@ -519,7 +526,12 @@ function createEnv(svc, options) {
     events: events,
     logs: logs,
     svc: svc,
-    i18n: sandbox.MoteI18n
+    i18n: sandbox.MoteI18n,
+    fireDocument: function (type, ev) {
+      const list = docListeners[type] || [];
+      for (let i = 0; i < list.length; i++) { list[i](ev); }
+      return ev;
+    }
   };
 }
 
@@ -1631,6 +1643,468 @@ async function testStreamingWithApprovalCoexist() {
   console.log('testStreamingWithApprovalCoexist ok');
 }
 
+function keydownEvent(key) {
+  return { type: 'keydown', key: key, target: null, currentTarget: null, defaultPrevented: false, preventDefault: function () { this.defaultPrevented = true; } };
+}
+
+function findTag(node, tag) {
+  if (!node) { return null; }
+  if (node.tagName === tag) { return node; }
+  const kids = node.children || [];
+  for (let i = 0; i < kids.length; i++) {
+    const found = findTag(kids[i], tag);
+    if (found) { return found; }
+  }
+  return null;
+}
+
+function findTagByClass(node, tag, cls) {
+  if (!node) { return null; }
+  if (node.tagName === tag && hasClass(node, cls)) { return node; }
+  const kids = node.children || [];
+  for (let i = 0; i < kids.length; i++) {
+    const found = findTagByClass(kids[i], tag, cls);
+    if (found) { return found; }
+  }
+  return null;
+}
+
+async function testSettingsTabsKeyboardAndStatePersistence() {
+  const env = createEnv(makeService());
+  await waitRounds();
+  const els = env.els;
+  const t = env.mote.t;
+  fire(els.configOpen, 'click');
+  await waitRounds();
+  assert.equal(env.mote.state.configTab, 'model');
+  assert.equal(els.configPanelModel.hidden, false);
+  assert.equal(els.configPanelGeneration.hidden, true);
+  assert.equal(els.configPanelAppearance.hidden, true);
+  assert.equal(els.configPanelSecurity.hidden, true);
+  assert.equal(els.configTabModel.getAttribute('aria-selected'), 'true');
+  assert.equal(els.configTabGeneration.getAttribute('aria-selected'), 'false');
+  assert.equal(els.configTabSecurity.getAttribute('aria-selected'), 'false');
+  assert.equal(els.configTabModel.getAttribute('tabindex'), '0');
+  assert.equal(els.configTabGeneration.getAttribute('tabindex'), '-1');
+  assert.equal(hasClass(els.configTabModel, 'active'), true);
+  assert.equal(hasClass(els.configTabGeneration, 'active'), false);
+  assert.equal(els.configCliLanguage.children.length, 12);
+  assert.deepEqual(els.configCliLanguage.children.map(function (o) { return o.value; }), Array.from(env.i18n.languages, function (l) { return l.code; }));
+  assert.deepEqual(els.configCliLanguage.children.map(function (o) { return o.textContent; }), Array.from(env.i18n.languages, function (l) { return l.name; }));
+  assert.equal(els.configCliLanguage.value, 'en');
+
+  // Type into every tab without saving, then leave a validation error visible.
+  els.configBaseUrl.value = 'https://changed.example.test/v1';
+  els.configModel.value = 'unsaved-model';
+  els.configApiKey.value = 'sk-unsaved-tab-secret';
+  els.configSystemPrompt.value = 'unsaved prompt';
+  els.configContextLimit.value = '0';
+  els.configTheme.value = 'dark';
+  els.configCliLanguage.value = 'ja';
+  els.configNewPassword.value = 'unsaved-password';
+  fire(els.configForm, 'submit');
+  await waitRounds(3);
+  assert.equal(els.configMessage.hidden, false);
+  assert.equal(els.configMessage.textContent, t('config.context_limit_invalid'));
+  const errorText = els.configMessage.textContent;
+  els.configContextLimit.value = '321000';
+
+  // Mouse switch to the generation tab keeps every unsaved value and the error.
+  els.configTabGeneration.click();
+  assert.equal(env.mote.state.configTab, 'generation');
+  assert.equal(els.configPanelModel.hidden, true);
+  assert.equal(els.configPanelGeneration.hidden, false);
+  assert.equal(els.configTabGeneration.getAttribute('aria-selected'), 'true');
+  assert.equal(els.configTabModel.getAttribute('aria-selected'), 'false');
+  assert.equal(els.configMessage.hidden, false);
+  assert.equal(els.configMessage.textContent, errorText);
+  assert.equal(els.configSystemPrompt.value, 'unsaved prompt');
+  assert.equal(els.configContextLimit.value, '321000');
+  assert.equal(els.configBaseUrl.value, 'https://changed.example.test/v1');
+  assert.equal(els.configModel.value, 'unsaved-model');
+  assert.equal(els.configApiKey.value, 'sk-unsaved-tab-secret');
+  assert.equal(els.configTheme.value, 'dark');
+  assert.equal(els.configCliLanguage.value, 'ja');
+  assert.equal(els.configNewPassword.value, 'unsaved-password');
+
+  // ArrowRight, End, ArrowRight (wrap), ArrowLeft (wrap), Home.
+  let ev = keydownEvent('ArrowRight');
+  els.configTabGeneration.dispatch('keydown', ev);
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(env.mote.state.configTab, 'appearance');
+  assert.equal(els.configPanelAppearance.hidden, false);
+  assert.equal(els.configPanelGeneration.hidden, true);
+  assert.equal(FakeNode.lastFocused, els.configTabAppearance);
+  assert.equal(els.configTabAppearance.getAttribute('tabindex'), '0');
+  assert.equal(els.configTabGeneration.getAttribute('tabindex'), '-1');
+
+  els.configTabAppearance.dispatch('keydown', keydownEvent('End'));
+  assert.equal(env.mote.state.configTab, 'security');
+  assert.equal(els.configPanelSecurity.hidden, false);
+  assert.equal(FakeNode.lastFocused, els.configTabSecurity);
+
+  els.configTabSecurity.dispatch('keydown', keydownEvent('ArrowRight'));
+  assert.equal(env.mote.state.configTab, 'model');
+  assert.equal(els.configPanelModel.hidden, false);
+  assert.equal(els.configPanelSecurity.hidden, true);
+
+  els.configTabModel.dispatch('keydown', keydownEvent('ArrowLeft'));
+  assert.equal(env.mote.state.configTab, 'security');
+  assert.equal(els.configPanelSecurity.hidden, false);
+
+  els.configTabSecurity.dispatch('keydown', keydownEvent('Home'));
+  assert.equal(env.mote.state.configTab, 'model');
+  assert.equal(els.configPanelModel.hidden, false);
+
+  const ignored = keydownEvent('Tab');
+  els.configTabModel.dispatch('keydown', ignored);
+  assert.equal(ignored.defaultPrevented, false);
+  assert.equal(env.mote.state.configTab, 'model');
+
+  // Everything typed survives visiting every tab.
+  assert.equal(els.configBaseUrl.value, 'https://changed.example.test/v1');
+  assert.equal(els.configModel.value, 'unsaved-model');
+  assert.equal(els.configApiKey.value, 'sk-unsaved-tab-secret');
+  assert.equal(els.configSystemPrompt.value, 'unsaved prompt');
+  assert.equal(els.configContextLimit.value, '321000');
+  assert.equal(els.configTheme.value, 'dark');
+  assert.equal(els.configCliLanguage.value, 'ja');
+  assert.equal(els.configNewPassword.value, 'unsaved-password');
+  assert.equal(els.configMessage.textContent, errorText);
+
+  // Save while another tab is visible: hidden-tab values are still submitted
+  // and the current tab is not reset by the response.
+  els.configTabSecurity.click();
+  assert.equal(env.mote.state.configTab, 'security');
+  fire(els.configForm, 'submit');
+  await waitRounds();
+  const put = lastCall(env, 'PUT', '/api/ui/config');
+  assert.ok(put);
+  assert.equal(put.body.base_url, 'https://changed.example.test/v1');
+  assert.equal(put.body.model, 'unsaved-model');
+  assert.equal(put.body.protocol, 'anthropic');
+  assert.equal(put.body.cli_language, 'ja');
+  assert.equal(put.body.system_prompt, 'unsaved prompt');
+  assert.equal(put.body.context_limit_tokens, 321000);
+  assert.equal(put.body.api_key, 'sk-unsaved-tab-secret');
+  assert.equal(env.mote.state.configTab, 'security');
+  assert.equal(els.configPanelSecurity.hidden, false);
+  assert.equal(els.configPanelModel.hidden, true);
+  assert.equal(els.configMessage.hidden, false);
+  assert.equal(hasClass(els.configMessage, 'ok'), true);
+  assert.equal(els.configApiKey.value, '');
+  assert.equal(env.mote.state.config.cli_language, 'ja');
+
+  // Escape still closes the modal; reopening always selects the first tab.
+  const esc = { type: 'keydown', key: 'Escape', defaultPrevented: false, preventDefault: function () { this.defaultPrevented = true; } };
+  env.fireDocument('keydown', esc);
+  assert.equal(esc.defaultPrevented, true);
+  assert.equal(els.configPanel.hidden, true);
+  fire(els.configOpen, 'click');
+  await waitRounds();
+  assert.equal(els.configPanel.hidden, false);
+  assert.equal(env.mote.state.configTab, 'model');
+  assert.equal(els.configPanelModel.hidden, false);
+  assert.equal(els.configPanelGeneration.hidden, true);
+  assert.equal(els.configPanelSecurity.hidden, true);
+  assert.equal(els.configTabModel.getAttribute('aria-selected'), 'true');
+  assert.equal(els.configCliLanguage.value, 'ja', 'saved cli_language is refilled from the config');
+  console.log('testSettingsTabsKeyboardAndStatePersistence ok');
+}
+
+async function testModelsFetchListLoadingFailureAndReuse() {
+  let pending = null;
+  const svc = makeService({ config: { protocol: 'openai', base_url: 'https://api.example.test/v1' } });
+  svc.onModelRequest = function () { return pending.promise; };
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  const t = env.mote.t;
+  const modelsPath = '/api/ui/config/models';
+  fire(els.configOpen, 'click');
+  await waitRounds();
+  assert.equal(els.configApiKey.value, '');
+
+  // Local validation: empty URL, invalid URL, and an empty key that cannot be reused.
+  els.configBaseUrl.value = '   ';
+  els.configApiKey.value = '';
+  fire(els.configModelsFetch, 'click');
+  await waitRounds(3);
+  assert.equal(els.configModelsStatus.hidden, false);
+  assert.equal(els.configModelsStatus.textContent, t('config.models.need_url'));
+  assert.equal(hasClass(els.configModelsStatus, 'error'), true);
+  assert.equal(els.configModelsFetch.disabled, false);
+  assert.equal(countCalls(env, 'POST', modelsPath), 0);
+
+  els.configBaseUrl.value = 'ftp://bad.example/v1';
+  els.configApiKey.value = 'sk-typed-model-secret';
+  fire(els.configModelsFetch, 'click');
+  await waitRounds(3);
+  assert.equal(els.configModelsStatus.textContent, t('config.models.invalid_url'));
+  assert.equal(countCalls(env, 'POST', modelsPath), 0);
+
+  els.configBaseUrl.value = 'https://other.example.test/v1';
+  els.configApiKey.value = '';
+  fire(els.configModelsFetch, 'click');
+  await waitRounds(3);
+  assert.equal(els.configModelsStatus.textContent, t('config.models.need_key'));
+  assert.equal(countCalls(env, 'POST', modelsPath), 0);
+
+  // A valid fetch: deferred response lets us inspect loading state.
+  pending = deferred();
+  els.configBaseUrl.value = 'https://new.example.test/v1';
+  els.configProtocol.value = 'anthropic';
+  els.configApiKey.value = 'sk-typed-model-secret';
+  els.configModel.value = 'manual-model';
+  els.configSystemPrompt.value = 'keep this prompt';
+  fire(els.configModelsFetch, 'click');
+  await waitRounds(3);
+  assert.equal(countCalls(env, 'POST', modelsPath), 1);
+  const call = lastCall(env, 'POST', modelsPath);
+  assert.equal(call.headers['X-Mote-Web'], '1');
+  assert.equal(call.body.base_url, 'https://new.example.test/v1');
+  assert.equal(call.body.protocol, 'anthropic');
+  assert.equal(call.body.api_key, 'sk-typed-model-secret');
+  assert.equal(els.configModelsFetch.disabled, true);
+  assert.equal(els.configModelsFetch.getAttribute('aria-busy'), 'true');
+  assert.equal(els.configModelsSpinner.hidden, false);
+  assert.equal(els.configModelsFetchLabel.textContent, t('config.models.fetching'));
+  assert.equal(els.configModelsStatus.textContent, t('config.models.fetching'));
+  assert.equal(els.configModel.value, 'manual-model');
+
+  // A second click while loading is ignored.
+  fire(els.configModelsFetch, 'click');
+  await waitRounds(2);
+  assert.equal(countCalls(env, 'POST', modelsPath), 1);
+
+  pending.resolve({ status: 200, body: { models: ['zeta-model', 'alpha-model'] } });
+  await waitRounds(8);
+  assert.equal(els.configModelsFetch.disabled, false);
+  assert.equal(els.configModelsFetch.getAttribute('aria-busy'), 'false');
+  assert.equal(els.configModelsSpinner.hidden, true);
+  assert.equal(els.configModelsFetchLabel.textContent, t('config.models.fetch'));
+  assert.equal(els.configModelsStatus.hidden, false);
+  assert.equal(hasClass(els.configModelsStatus, 'ok'), true);
+  assert.equal(els.configModelsStatus.textContent, t('config.models.loaded', { count: '2' }));
+  assert.equal(els.configModelsList.hidden, false);
+  assert.equal(els.configModelsList.children.length, 2);
+  assert.equal(els.configModelsList.children[0].tagName, 'BUTTON');
+  assert.equal(els.configModelsList.children[0].type, 'button');
+  assert.equal(els.configModelsList.children[0].getAttribute('data-model'), 'zeta-model');
+  assert.equal(els.configModelsList.children[1].textContent, 'alpha-model');
+  assert.equal(els.configModelOptions.children.length, 2);
+  assert.equal(els.configModelOptions.children[1].value, 'alpha-model');
+
+  // Clicking an option fills the model input; manual typing still works.
+  els.configModelsList.children[1].click();
+  assert.equal(els.configModel.value, 'alpha-model');
+  assert.equal(hasClass(els.configModelsList.children[1], 'selected'), true);
+  assert.equal(hasClass(els.configModelsList.children[0], 'selected'), false);
+  els.configModel.value = 'typed-manually';
+  assert.equal(els.configModel.value, 'typed-manually');
+
+  // Fetching never clears form fields or leaks the key into storage/logs/DOM.
+  assert.equal(els.configBaseUrl.value, 'https://new.example.test/v1');
+  assert.equal(els.configApiKey.value, 'sk-typed-model-secret');
+  assert.equal(els.configSystemPrompt.value, 'keep this prompt');
+  assert.equal(els.configTheme.value, 'system');
+  assert.equal(JSON.stringify(env.storage).indexOf('sk-typed-model-secret'), -1);
+  assert.equal(JSON.stringify(env.logs).indexOf('sk-typed-model-secret'), -1);
+  assert.equal(els.configPanel.textContent.indexOf('sk-typed-model-secret'), -1);
+
+  // Failure: the inline error is localized, the key is redacted even if the
+  // upstream/Host message echoes it, and the button becomes clickable again.
+  pending = deferred();
+  fire(els.configModelsFetch, 'click');
+  await waitRounds(3);
+  assert.equal(els.configModelsFetch.disabled, true);
+  pending.resolve({ status: 502, body: { error: { code: 'MODEL_LIST_FAILED', message: 'upstream said sk-typed-model-secret bad' } } });
+  await waitRounds(8);
+  const expectedFailed = t('config.models.failed', { message: t('error.code_message', { code: 'MODEL_LIST_FAILED', message: 'upstream said [redacted] bad' }) });
+  assert.equal(els.configModelsStatus.textContent, expectedFailed);
+  assert.equal(hasClass(els.configModelsStatus, 'error'), true);
+  assert.equal(els.configModelsStatus.textContent.indexOf('sk-typed-model-secret'), -1);
+  assert.equal(els.configModelsFetch.disabled, false);
+  assert.equal(els.configModelsSpinner.hidden, true);
+  assert.equal(els.configModelsList.hidden, true);
+  assert.equal(els.configModel.value, 'typed-manually');
+  assert.equal(els.configBaseUrl.value, 'https://new.example.test/v1');
+  assert.equal(els.configApiKey.value, 'sk-typed-model-secret');
+  assert.equal(els.configSystemPrompt.value, 'keep this prompt');
+  assert.equal(JSON.stringify(env.storage).indexOf('sk-typed-model-secret'), -1);
+  assert.equal(JSON.stringify(env.logs).indexOf('sk-typed-model-secret'), -1);
+  assert.equal(els.configPanel.textContent.indexOf('sk-typed-model-secret'), -1);
+
+  // Timeout and empty-list codes map to dedicated localized messages.
+  pending = deferred();
+  fire(els.configModelsFetch, 'click');
+  await waitRounds(3);
+  pending.resolve({ status: 504, body: { error: { code: 'MODEL_LIST_TIMEOUT', message: 'timed out' } } });
+  await waitRounds(8);
+  assert.equal(els.configModelsStatus.textContent, t('config.models.timeout'));
+  assert.equal(els.configModelsFetch.disabled, false);
+
+  pending = deferred();
+  fire(els.configModelsFetch, 'click');
+  await waitRounds(3);
+  pending.resolve({ status: 200, body: { models: [] } });
+  await waitRounds(8);
+  assert.equal(els.configModelsStatus.textContent, t('config.models.empty'));
+  assert.equal(els.configModelsFetch.disabled, false);
+
+  // Retry after failures succeeds.
+  pending = deferred();
+  fire(els.configModelsFetch, 'click');
+  await waitRounds(3);
+  pending.resolve({ status: 200, body: { models: ['retry-model'] } });
+  await waitRounds(8);
+  assert.equal(els.configModelsStatus.textContent, t('config.models.loaded', { count: '1' }));
+  assert.equal(els.configModelsList.children[0].textContent, 'retry-model');
+
+  // Saved-key reuse: blank key + identical base URL/protocol sends no api_key
+  // field, while changing either one without a key is blocked locally.
+  let reuseCall = null;
+  const svc2 = makeService();
+  svc2.onModelRequest = function (call) { reuseCall = call; return { status: 200, body: { models: ['claude-reused'] } }; };
+  const env2 = createEnv(svc2);
+  await waitRounds();
+  fire(env2.els.configOpen, 'click');
+  await waitRounds();
+  assert.equal(env2.els.configApiKey.value, '');
+  assert.equal(env2.els.configBaseUrl.value, 'https://api.example.test/v1');
+  assert.equal(env2.els.configProtocol.value, 'anthropic');
+  fire(env2.els.configModelsFetch, 'click');
+  await waitRounds(8);
+  assert.ok(reuseCall);
+  assert.equal(Object.prototype.hasOwnProperty.call(reuseCall.body, 'api_key'), false);
+  assert.equal(reuseCall.body.base_url, 'https://api.example.test/v1');
+  assert.equal(reuseCall.body.protocol, 'anthropic');
+  assert.equal(env2.els.configModelsStatus.textContent, env2.mote.t('config.models.loaded', { count: '1' }));
+  assert.equal(countCalls(env2, 'POST', modelsPath), 1);
+
+  env2.els.configBaseUrl.value = 'https://elsewhere.example.test/v1';
+  fire(env2.els.configModelsFetch, 'click');
+  await waitRounds(3);
+  assert.equal(env2.els.configModelsStatus.textContent, env2.mote.t('config.models.need_key'));
+  assert.equal(countCalls(env2, 'POST', modelsPath), 1);
+
+  env2.els.configBaseUrl.value = 'https://api.example.test/v1';
+  env2.els.configProtocol.value = 'openai';
+  fire(env2.els.configModelsFetch, 'click');
+  await waitRounds(3);
+  assert.equal(env2.els.configModelsStatus.textContent, env2.mote.t('config.models.need_key'));
+  assert.equal(countCalls(env2, 'POST', modelsPath), 1);
+
+  // Closing while a request is in flight invalidates the late response.
+  let late = deferred();
+  const svc3 = makeService();
+  svc3.onModelRequest = function () { return late.promise; };
+  const env3 = createEnv(svc3);
+  await waitRounds();
+  fire(env3.els.configOpen, 'click');
+  await waitRounds();
+  fire(env3.els.configModelsFetch, 'click');
+  await waitRounds(3);
+  assert.equal(env3.els.configModelsFetch.disabled, true);
+  fire(env3.els.configClose, 'click');
+  await waitRounds(2);
+  assert.equal(env3.els.configPanel.hidden, true);
+  late.resolve({ status: 200, body: { models: ['stale-model'] } });
+  await waitRounds(8);
+  fire(env3.els.configOpen, 'click');
+  await waitRounds();
+  assert.equal(env3.els.configModelsStatus.hidden, true);
+  assert.equal(env3.els.configModelsList.hidden, true);
+  assert.equal(env3.els.configModelsFetch.disabled, false);
+  assert.equal(env3.els.configModelsList.children.length, 0);
+  console.log('testModelsFetchListLoadingFailureAndReuse ok');
+}
+
+async function testMarkdownStreamingAndDoneConvergence() {
+  const sc = makeStreamController();
+  const TICK = String.fromCharCode(96);
+  const d1 = '## Tit';
+  const d2 = '<img src=x onerror=alert(1)> and **bo';
+  const d3 = 'ld** ' + TICK + 'co';
+  const d4 = 'de' + TICK + ' [safe](https://safe.example/x) [bad](javascript:alert(1))';
+  const finalContent = d1 + d2 + d3 + d4;
+  const finalEntries = [
+    { seq: 1, type: 'user/message', time: '2026-01-02T03:04:05Z', data: { text: 'render md' } },
+    { seq: 2, type: 'assistant/message', time: '2026-01-02T03:04:08Z', data: { content: finalContent } }
+  ];
+  const svc = makeService({
+    config: { streaming: true },
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages/stream': function () { return { status: 200, streamController: sc }; }
+    }
+  });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  els.input.value = 'render md';
+  fire(els.composer, 'submit');
+  await waitRounds(6);
+  sc.push(sseFrame({ type: 'step_started', step: 1 }));
+  sc.push(sseFrame({ type: 'text_delta', step: 1, delta: d1 }));
+  await waitRounds(2);
+  let live = liveNode(env);
+  assert.ok(live, 'live bubble missing');
+  let content = findClass(live, 'live-content');
+  assert.ok(hasClass(content, 'md'), 'live content must use the Markdown renderer');
+  assert.ok(findTag(content, 'H2'), 'partial streaming Markdown should render a heading');
+  assert.equal(content.textContent, 'Tit');
+
+  sc.push(sseFrame({ type: 'text_delta', step: 1, delta: d2 }));
+  await waitRounds(2);
+  live = liveNode(env);
+  content = findClass(live, 'live-content');
+  assert.equal(findTag(content, 'IMG'), null, 'raw HTML in a streamed delta must never become an element');
+  assert.equal(findTag(content, 'SCRIPT'), null);
+  assert.ok(content.textContent.indexOf('<img src=x onerror=alert(1)>') !== -1, 'raw HTML should stay literal text');
+  assert.equal(findTag(content, 'STRONG'), null, 'unclosed emphasis stays literal');
+
+  sc.push(sseFrame({ type: 'text_delta', step: 1, delta: d3 }));
+  await waitRounds(2);
+  content = findClass(liveNode(env), 'live-content');
+  assert.ok(findTag(content, 'STRONG'), 'emphasis appears once its closing delimiter streams in');
+  assert.equal(findTag(content, 'CODE'), null, 'an unclosed code span stays literal until its closing backtick arrives');
+  assert.equal(findTag(content, 'IMG'), null);
+
+  sc.push(sseFrame({ type: 'text_delta', step: 1, delta: d4 }));
+  await waitRounds(2);
+  content = findClass(liveNode(env), 'live-content');
+  assert.ok(findTag(content, 'CODE'), 'inline code appears incrementally once closed');
+  const liveLinks = [];
+  (function walk(n) { if (n.tagName === 'A') { liveLinks.push(n); } (n.children || []).forEach(walk); })(content);
+  assert.equal(liveLinks.length, 1, 'only the safe link becomes an anchor');
+  assert.equal(liveLinks[0].getAttribute('href'), 'https://safe.example/x');
+  assert.ok(content.textContent.indexOf('javascript:alert(1)') !== -1, 'rejected link stays visible as literal text');
+
+  sc.push(sseFrame({ type: 'done', response: { content: finalContent, steps: 1, tool_calls: 0, usage: {}, messages: [], entries: copy(finalEntries) } }));
+  await waitRounds(16);
+  assert.equal(env.mote.state.sending, false);
+  assert.equal(env.mote.state.live, null);
+  assert.equal(liveNode(env), null, 'live bubble disappears after done');
+  assert.equal(findClass(els.messages, 'live-content'), null);
+  const assistant = els.messages.children.filter(function (n) { return n.getAttribute && n.getAttribute('data-log-seq') === '2'; })[0];
+  assert.ok(assistant);
+  const finalBody = findTagByClass(assistant, 'DIV', 'msg-content');
+  assert.ok(finalBody);
+  assert.ok(hasClass(finalBody, 'md'));
+  assert.ok(findTag(finalBody, 'H2'));
+  assert.ok(findTag(finalBody, 'STRONG'));
+  assert.ok(findTag(finalBody, 'CODE'));
+  assert.equal(findTag(finalBody, 'IMG'), null);
+  assert.equal(findTag(finalBody, 'SCRIPT'), null);
+  const finalLink = findTag(finalBody, 'A');
+  assert.ok(finalLink);
+  assert.equal(finalLink.getAttribute('href'), 'https://safe.example/x');
+  assert.equal(finalLink.getAttribute('target'), '_blank');
+  assert.equal(finalLink.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(els.messages.textContent.split('Tit').length - 1, 1, 'done must not duplicate the streamed heading');
+  console.log('testMarkdownStreamingAndDoneConvergence ok');
+}
+
 (async function () {
   try {
     await testStartupSettingsAndTheme();
@@ -1645,7 +2119,10 @@ async function testStreamingWithApprovalCoexist() {
     await testStreamingErrorAndDisconnectCleanup();
     await testStreamingConfigToggleUsesNonStreamPath();
     await testStreamingWithApprovalCoexist();
-    console.log(JSON.stringify({ ok: true, scenarios: 12 }));
+    await testSettingsTabsKeyboardAndStatePersistence();
+    await testModelsFetchListLoadingFailureAndReuse();
+    await testMarkdownStreamingAndDoneConvergence();
+    console.log(JSON.stringify({ ok: true, scenarios: 15 }));
     process.exit(0);
   } catch (err) {
     console.error(err && err.stack ? err.stack : err);

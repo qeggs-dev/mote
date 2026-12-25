@@ -2,7 +2,6 @@ package clientcli
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
@@ -18,11 +17,14 @@ const (
 	modeNormal
 )
 
-func (m editMode) badge() string {
+// badge returns the mode label shown at the left of the status line. The
+// INSERT / NORMAL token stays stable in every language (it is the mode name);
+// the trailing descriptor is localized. An empty lang falls back to English.
+func (m editMode) badge(lang string) string {
 	if m == modeNormal {
-		return "NORMAL · 模态"
+		return translate(lang, "badge.normal")
 	}
-	return "INSERT · 输入"
+	return translate(lang, "badge.insert")
 }
 
 type cliEffectKind int
@@ -48,7 +50,6 @@ const (
 	maxHistory        = 500
 	maxUndo           = 200
 	spinnerInterval   = 120 * time.Millisecond
-	busyHint          = "Esc / Ctrl+C 中断"
 	scrollOnNewOutput = 0
 )
 
@@ -57,6 +58,7 @@ const (
 // event loop executes, and renderFrame turns the state into an ANSI frame.
 type vimUI struct {
 	width, height int
+	lang          string
 	mode          editMode
 	buf           editBuffer
 	goalX         int // desired column for repeated Up/Down, -1 = derive
@@ -135,6 +137,7 @@ func newVimUI(width, height int, log *logView) *vimUI {
 	return &vimUI{
 		width:            width,
 		height:           height,
+		lang:             DefaultLanguage,
 		mode:             modeInsert,
 		goalX:            -1,
 		log:              log,
@@ -144,6 +147,21 @@ func newVimUI(width, height int, log *logView) *vimUI {
 		now:              time.Now,
 		approvalResolved: map[string]bool{},
 	}
+}
+
+// setLanguage switches the UI language and its transcript's localized tool
+// labels. Tests use it to pin the legacy Chinese expectations; production
+// creates the UI with the language resolved from flag/env/Host settings.
+func (u *vimUI) setLanguage(lang string) {
+	u.lang = lang
+	if u.log != nil {
+		u.log.lang = lang
+	}
+}
+
+// t translates one CLI message key in the UI's selected language.
+func (u *vimUI) t(key string, args ...any) string {
+	return translate(u.lang, key, args...)
 }
 
 func (u *vimUI) contentWidth() int {
@@ -241,9 +259,9 @@ func (u *vimUI) interrupt() {
 	u.spin = 0
 	u.pendingText = ""
 	u.clearApprovalState()
-	u.log.append("✻ 已中断回复 · 可继续输入，或 /history 查看已保存内容", logMeta)
+	u.log.append(u.t("log.interrupted"), logMeta)
 	u.scroll = 0
-	u.flash = "已中断回复"
+	u.flash = u.t("flash.interrupted")
 }
 
 func (u *vimUI) pressCtrlC() cliEffect {
@@ -260,10 +278,10 @@ func (u *vimUI) pressCtrlC() cliEffect {
 		u.buf = editBuffer{}
 		u.histIdx = -1
 		u.histDraft = ""
-		u.flash = "已清空输入 · 再按 Ctrl+C 退出（Up 可找回草稿）"
+		u.flash = u.t("flash.cleared")
 		return cliEffect{}
 	}
-	u.flash = "再按一次 Ctrl+C 退出 · Ctrl+D 也可退出"
+	u.flash = u.t("flash.ctrlCExit")
 	return cliEffect{}
 }
 
@@ -280,7 +298,7 @@ func (u *vimUI) pressCtrlD() cliEffect {
 		return cliEffect{kind: effectExit}
 	}
 	u.lastCtrlD = now
-	u.flash = "再按一次 Ctrl+D 退出"
+	u.flash = u.t("flash.ctrlDExit")
 	return cliEffect{}
 }
 
@@ -457,7 +475,7 @@ func (u *vimUI) killWordForward() {
 
 func (u *vimUI) yankKill() {
 	if u.killRing == "" {
-		u.flash = "没有可粘贴的删除内容（Ctrl+K/U/W 会存入）"
+		u.flash = u.t("flash.killEmpty")
 		return
 	}
 	u.buf.insertText(u.killRing)
@@ -473,7 +491,7 @@ func (u *vimUI) stashOrRestore() {
 		u.goalX = -1
 		u.histIdx = -1
 		u.histDraft = ""
-		u.flash = "已暂存输入 · 空输入时再按 Ctrl+S 恢复"
+		u.flash = u.t("flash.stashed")
 		return
 	}
 	if u.hasStash {
@@ -481,10 +499,10 @@ func (u *vimUI) stashOrRestore() {
 		u.mode = u.stashMode
 		u.hasStash = false
 		u.goalX = -1
-		u.flash = "已恢复暂存的输入"
+		u.flash = u.t("flash.restored")
 		return
 	}
-	u.flash = "没有暂存的输入 · 有文字时按 Ctrl+S 可暂存"
+	u.flash = u.t("flash.noStash")
 }
 
 // submit routes a submitted prompt: a leading "/" is a slash command, anything
@@ -493,11 +511,11 @@ func (u *vimUI) stashOrRestore() {
 func (u *vimUI) submit() cliEffect {
 	text := strings.TrimSpace(u.buf.String())
 	if text == "" {
-		u.flash = "输入为空 · 输入消息，或 /help 查看命令"
+		u.flash = u.t("flash.emptySubmit")
 		return cliEffect{}
 	}
 	if text == "/" {
-		u.flash = "继续输入命令名（Tab 补全），或按 ? 查看快捷键"
+		u.flash = u.t("flash.slashOnly")
 		return cliEffect{}
 	}
 	u.pushHistory(text)
@@ -546,11 +564,11 @@ func (u *vimUI) historyPrev() {
 		text := u.clearedDraft
 		u.clearedDraft = ""
 		u.loadBuffer(text)
-		u.flash = "已找回清空的草稿"
+		u.flash = u.t("flash.draftRecovered")
 		return
 	}
 	if len(u.hist) == 0 {
-		u.flash = "没有历史记录"
+		u.flash = u.t("flash.noHistory")
 		return
 	}
 	if u.histIdx == -1 {
@@ -559,7 +577,7 @@ func (u *vimUI) historyPrev() {
 	} else if u.histIdx > 0 {
 		u.histIdx--
 	} else {
-		u.flash = "已在最早的历史记录"
+		u.flash = u.t("flash.oldestHistory")
 		return
 	}
 	u.loadBuffer(u.hist[u.histIdx])
@@ -587,9 +605,9 @@ func (u *vimUI) resetCompletion() {
 }
 
 func (u *vimUI) completeSlash() {
-	matches := slashMatches(u.buf.String())
+	matches := slashMatchesFor(u.lang, u.buf.String())
 	if len(matches) == 0 {
-		u.flash = "Tab 仅用于补全 / 命令"
+		u.flash = u.t("flash.tabOnlySlash")
 		return
 	}
 	text := u.buf.String()
@@ -604,7 +622,7 @@ func (u *vimUI) completeSlash() {
 	chosen := u.completeCycle[u.completeIdx]
 	u.buf = editBufferFromString(chosen.name)
 	u.goalX = -1
-	u.flash = fmt.Sprintf("Tab 补全 %s（%d/%d）", chosen.name, u.completeIdx+1, len(u.completeCycle))
+	u.flash = u.t("flash.tabComplete", chosen.name, u.completeIdx+1, len(u.completeCycle))
 }
 
 func (u *vimUI) scrollBy(delta int) {
@@ -657,7 +675,7 @@ func (u *vimUI) finishChat(res chatResult) bool {
 	}
 	if res.err != nil {
 		if res.canceled {
-			u.log.append("✻ 已中断回复", logMeta)
+			u.log.append(u.t("log.interruptedShort"), logMeta)
 		} else {
 			u.log.append("error: "+res.err.Error(), logError)
 			if u.buf.String() == "" && u.pendingText != "" {
@@ -706,7 +724,7 @@ func (u *vimUI) applyApproval(p *wire.ApprovalRequest) {
 	u.approvalBusy = false
 	u.approvalNote = ""
 	u.goalX = -1
-	u.log.append("⚠ 待审批: "+oneLine(p.Description), logMeta)
+	u.log.append(u.t("log.approvalPending", oneLine(p.Description)), logMeta)
 }
 
 // markApprovalResolved records that id was decided (or was already stale) so a
@@ -780,10 +798,10 @@ func (u *vimUI) submitApproval() cliEffect {
 	}
 	approve, ok := parseApprovalAnswer(u.approvalBuf.String())
 	if !ok {
-		u.approvalNote = "无效输入：请输入 y/yes 或 n/no（不区分大小写）"
+		u.approvalNote = u.t("approval.invalid")
 		return cliEffect{}
 	}
 	u.approvalBusy = true
-	u.approvalNote = "提交审批中…"
+	u.approvalNote = u.t("approval.submitting")
 	return cliEffect{kind: effectApproval, text: u.approval.ID, approve: approve}
 }
