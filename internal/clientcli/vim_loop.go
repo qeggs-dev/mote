@@ -181,7 +181,8 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 // capturing its stdout/stderr so it becomes part of the transcript instead of
 // writing over the full-screen prompt. Two TUI-only commands are routed here:
 // /chos opens the interactive picker instead of printing the line-mode hint,
-// and /sessions uses the shared paging helper so its page metadata can arm
+// /history replays through the Markdown-aware folded transcript renderer, and
+// /sessions uses the shared paging helper so its page metadata can arm
 // mouse-wheel page turns. Classic / ANSI clients keep using repl.command.
 func (u *vimUI) runCommand(r *repl, line string) (quit bool) {
 	oldOut, oldErr := r.out, r.errOut
@@ -195,6 +196,8 @@ func (u *vimUI) runCommand(r *repl, line string) (quit bool) {
 	switch cmd {
 	case "/chos":
 		u.openChos(r)
+	case "/history":
+		u.runHistory(r)
 	case "/sessions":
 		info, err = r.sessionsPage(rest)
 	default:

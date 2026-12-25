@@ -341,7 +341,7 @@ Ctrl+A/E/K/U/W/Y 也可编辑。命令名不区分大小写；输入里前导的
 | `:chos` | TUI 中打开交互式会话选择器（↑/↓、滚轮/PgUp/PgDn、Enter 切换、Esc 取消；见「/chos：交互式会话选择器」） |
 | `:new [title]` | 新建并选中会话 |
 | `:use SESSION-ID \| #N` | 切换到现有会话：完整 SID，或当前页第 N 个（1-based；`N`/`#N` 均可） |
-| `:history` | 用 WebUI 式 transcript 重放当前会话（工具条目折叠；重复执行按 call id 复用编号与展开状态）。INSERT 里的 /history 仍保留旧的摘要行格式 |
+| `:history` | 用 WebUI 式 transcript 重放当前会话（工具条目折叠；重复执行按 call id 复用编号与展开状态）。交互 TUI 中的 `/history` 也走同一套 Markdown 渲染路径；经典逐行 / ANSI 的 `/history` 仍保留纯文本摘要格式 |
 | `:export [file]` | 通过 apiclient.ExportSession 导出 Session Log JSON；无参数时写到当前目录的 `mote-session-<id>.json`，并在 transcript 打印保存路径；路径可带空格（首尾引号可选） |
 | `:config` / `:config set ...` | 同 /config：显示 base_url/model/api_key_set（不回显 API Key），也可设置配置 |
 | `:status` / `:version` | 同 /status、/version |
@@ -354,7 +354,8 @@ Ctrl+A/E/K/U/W/Y 也可编辑。命令名不区分大小写；输入里前导的
 
 - 以上命令映射到现有能力：/sessions、/chos、/new、/use、/config、/status、/version、/help、
   /quit 与新增 /export 仍走 repl.command（TUI 的 `/chos` 与 `/sessions` 由 `runCommand`
-  分别打开选择器、启用滚轮翻页，其余仍直接走 repl.command）；`:history` 通过现有 ListMessages 能力渲染
+  分别打开选择器、启用滚轮翻页，`/history` 也由 `runCommand` 转入下面的 Markdown 感知回放，
+  其余仍直接走 repl.command）；`:history` 与 TUI `/history` 通过现有 ListMessages 能力渲染
   WebUI 式折叠 transcript（已出现过的工具按 call id 复用条目与展开状态）；
   `expand/collapse/toggle/tools` 由交互 UI 本地处理。未知的 `:` 名称仍交给
   repl.command 报错（错误进 transcript）。
@@ -390,11 +391,11 @@ ToolCallID 对应的 tool 结果合成一个工具条目；assistant 文本按�
 
 ## Markdown 渲染（assistant 文本）
 
-交互式 transcript 中，assistant/model 的普通文本（实时回复与 `:history` 回放）走真正的 HTML 中间层：
+交互式 transcript 中，assistant/model 的普通文本（实时回复、TUI 的 `/history` 与 `:history` 回放）走真正的 HTML 中间层：
 
 `sanitizeMarkdownSource → goldmark（extension.GFM，保留 raw HTML）→ HTML 字符串 → golang.org/x/net/html 解析 → 安全 allowlist 清理树 → ANSI SGR / GFM 表格`
 
-最终仍产出 `[]renderedLog{text, styled}`：`text` 是纯文本，`logView` 用 `displayWidth` 计宽、折行、滚动；`styled` 只附加渲染器自己生成的 SGR。用户回显、命令输出、工具参数/结果、错误与面板保持原样式；非 TTY、管道和 `--cli-mode=ansi` 仍逐行输出原始 Markdown，不调用该管线。流式 live 在 `done` 前仍是纯文本，回合结束后按最终内容渲染一次。`:history` 回放同样渲染 Markdown，正文前用 dim 的 `[assistant]` 标签行分隔；INSERT 中的旧 `/history` 仍为纯文本摘要。
+最终仍产出 `[]renderedLog{text, styled}`：`text` 是纯文本，`logView` 用 `displayWidth` 计宽、折行、滚动；`styled` 只附加渲染器自己生成的 SGR。用户回显、命令输出、工具参数/结果、错误与面板保持原样式；非 TTY、管道和 `--cli-mode=ansi` 仍逐行输出原始 Markdown，不调用该管线。流式 live 在 `done` 前仍是纯文本，回合结束后按最终内容渲染一次。`:history` 与 TUI `/history` 回放同样渲染 Markdown，正文前用 dim 的 `[assistant]` 标签行分隔；经典 ANSI/管道的 `/history` 仍保持纯文本摘要。
 
 | 输入 | TUI 渲染 |
 | --- | --- |
@@ -441,7 +442,7 @@ ToolCallID 对应的 tool 结果合成一个工具条目；assistant 文本按�
 - 外观：`┌─┬─┐` 顶边、`│` 行/列边、`├─┼─┤` 表头分隔、`└─┴─┘` 底边；每列内容左右各 1 空格 padding。交互输出不会残留原始的 `|` 或 `---` 分隔行。默认边框 dim、表头加粗青色，不主动加背景色；单元格/表格上的 HTML/CSS `color`/`background-color`（如 `<font color>`、`bgcolor`）可控制 fg/bg 与所有 SGR 形状。`NO_COLOR` 只去掉颜色。
 - 宽度/高度：列宽按 `displayWidth` 计算（CJK 双宽；ANSI SGR 不计宽，所有测量基于 `renderedLog.text` 纯文本）。先算自然列宽；若 `sum(自然列宽) + 3*列数 + 1 > width`（`3*列数+1` 是每列左右 padding 与边框），从最宽的列开始逐格压缩（列内容宽度下限 2），再把单元格按词边界/CJK 字符边界折行；超过整列宽度的无空格长串按字符强制折行，不截断内容。每个逻辑行的 rowHeight = 该行所有单元格折行后的最大行数；在 rowHeight 个物理行里重复画出左右 `│` 与列分隔 `│`，每格按对齐补空格。同一次渲染的每条表格行 displayWidth 相同且 `<= width`；多出来的物理行就是同一逻辑行折到下方继续画。
 - 降级：当每列压到最小内容宽度 2 仍放不下（`sum(min(自然列宽,2)) + 3*列数 + 1 > width`，例如宽 24 放 5 个较宽的列）时，不输出框线表格，而是把原始 Markdown 行按宽度折成纯文本（保留原始 `|`/`---`，每行仍 `<= width`，内容不丢）。自然列宽本来就能放下的窄表格不会降级。
-- 集成：表格只在交互 TUI 的 assistant/history Markdown 中渲染。`logView` 按当前宽度重新渲染（窗口缩放自动重排，行数、滚动与 PageUp/PageDown 按物理行计算）；流式回复的 live 区块在完成前仍是普通文本，回合结束写入 log 后渲染成表格；`--cli-mode=ansi`、非 TTY 与管道保持原始 Markdown 文本，不输出 ANSI 或 box-drawing 表格。`:history` 回放同样渲染表格；INSERT 中的旧 `/history` 仍为纯文本摘要。
+- 集成：表格只在交互 TUI 的 assistant/history Markdown 中渲染。`logView` 按当前宽度重新渲染（窗口缩放自动重排，行数、滚动与 PageUp/PageDown 按物理行计算）；流式回复的 live 区块在完成前仍是普通文本，回合结束写入 log 后渲染成表格；`--cli-mode=ansi`、非 TTY 与管道保持原始 Markdown 文本，不输出 ANSI 或 box-drawing 表格。`:history` 与 TUI `/history` 回放同样渲染表格；经典 ANSI/管道的 `/history` 仍为纯文本摘要。
 
 实现位于 `internal/clientcli/markdown.go`、`markdown_sgr.go`、`markdown_html.go`、`markdown_html_style.go`、`markdown_html_render.go` 与 `markdown_table.go`；依赖 `github.com/yuin/goldmark v1.7.13`（GFM + unsafe raw HTML）与 `golang.org/x/net v0.42.0`（HTML5 tokenizer/树解析），均由 `go.mod` 固定并可离线构建。测试见 `markdown_test.go`、`markdown_table_test.go`、`markdown_html_test.go`、`markdown_style_test.go`：覆盖真实 HTML 中间字符串、内联/块级 HTML allowlist、危险标签/属性/URL、实体 ESC 注入、CJK 宽度与折行重开 SGR、完整 SGR 属性矩阵（含冒号子参数 4:2/4:3）、颜色语法与 NO_COLOR。
 
