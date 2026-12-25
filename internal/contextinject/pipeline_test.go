@@ -310,7 +310,7 @@ func TestPipelineEnvironmentAndClockRefreshPerCollect(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 24, 21, 53, 9, 0, time.FixedZone("Asia/Shanghai", 8*60*60))
-	env := Env{OS: "windows", Arch: "amd64", Workspace: "C:\\ws", Cwd: "C:\\ws", Shell: "cmd.exe /d /s /c", SandboxMode: "workspace"}
+	env := Env{OS: "windows", Arch: "amd64", Workspace: "C:\\ws", Cwd: "C:\\ws", Shell: DefaultShell("windows"), SandboxMode: "workspace"}
 	p := NewPipeline(reg, Options{
 		Clock:       func() time.Time { return now },
 		Environment: func(context.Context) Env { return env },

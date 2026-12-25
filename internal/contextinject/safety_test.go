@@ -125,7 +125,7 @@ func TestBuiltinsNeverExposeEnvironmentSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := Env{OS: "windows", Arch: "amd64", Workspace: root, Cwd: root, Shell: "cmd.exe /d /s /c", SandboxMode: "workspace", Tools: []string{"read_file"}}
+	env := Env{OS: "windows", Arch: "amd64", Workspace: root, Cwd: root, Shell: DefaultShell("windows"), SandboxMode: "workspace", Tools: []string{"read_file"}}
 	p := NewPipeline(reg, Options{Clock: func() time.Time { return time.Unix(1, 0) }, Environment: func(context.Context) Env { return env }})
 	res := p.Collect(context.Background(), Request{SessionID: "ses_secret"})
 	for _, secret := range []string{hostSecret, apiSecret, otherSecret} {

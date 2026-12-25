@@ -309,7 +309,7 @@ func TestHostBuildAgentUsesPerModelBudgetOverEnv(t *testing.T) {
 	keepZero := 0
 	configBody := wire.ConfigUpdateRequest{
 		BaseURL: provider.URL + "/v1", Model: "model-override", APIKey: "k",
-		ContextLimitTokens: hostIntPtr(40000), CompactAfterTokens: hostIntPtr(15000), KeepRecentMessages: &keepZero,
+		ContextLimitTokens: hostIntPtr(40000), CompactAfterTokens: hostIntPtr(16500), KeepRecentMessages: &keepZero,
 	}
 	w := jsonCall(t, h, http.MethodPut, "/api/v1/config", configBody)
 	if w.Code != http.StatusOK {
@@ -317,8 +317,8 @@ func TestHostBuildAgentUsesPerModelBudgetOverEnv(t *testing.T) {
 	}
 	var cfg wire.ConfigResponse
 	_ = json.Unmarshal(w.Body.Bytes(), &cfg)
-	if cfg.ContextLimitTokens != 40000 || cfg.CompactAfterTokens != 15000 || cfg.KeepRecentMessages != 0 {
-		t.Fatalf("PUT config effective context = %+v, want 40000/15000/0 over env", cfg)
+	if cfg.ContextLimitTokens != 40000 || cfg.CompactAfterTokens != 16500 || cfg.KeepRecentMessages != 0 {
+		t.Fatalf("PUT config effective context = %+v, want 40000/16500/0 over env", cfg)
 	}
 	created := jsonCall(t, h, http.MethodPost, "/api/v1/sessions", wire.CreateSessionRequest{Title: "model budget integration"})
 	var session wire.SessionResponse
@@ -342,8 +342,8 @@ func TestHostBuildAgentUsesPerModelBudgetOverEnv(t *testing.T) {
 			found = boundary.Compaction
 		}
 	}
-	if !found || boundary.TriggerTokens != 15000 || boundary.Text != "MODEL_BRIEF" {
-		t.Fatalf("boundary = %+v (found %v), want per-model trigger 15000 not env 10000", boundary, found)
+	if !found || boundary.TriggerTokens != 16500 || boundary.Text != "MODEL_BRIEF" {
+		t.Fatalf("boundary = %+v (found %v), want per-model trigger 16500 not env 10000", boundary, found)
 	}
 	if len(boundary.KeptMessages) != 0 {
 		t.Fatalf("explicit keep_recent_messages=0 wrote %d kept messages", len(boundary.KeptMessages))

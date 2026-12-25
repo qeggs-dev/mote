@@ -38,14 +38,14 @@ func toolMessageByCallID(res wire.SendMessageResponse, callID string) (string, b
 
 func slowEchoCommand() string {
 	if runtime.GOOS == "windows" {
-		return "ping -n 4 127.0.0.1 >NUL & echo async-done"
+		return "Start-Sleep -Seconds 2; Write-Output 'async-done'"
 	}
 	return "sleep 2; echo async-done"
 }
 
 func longSleepCommand() string {
 	if runtime.GOOS == "windows" {
-		return "ping -n 60 127.0.0.1 >NUL"
+		return "Start-Sleep -Seconds 60"
 	}
 	return "sleep 60"
 }

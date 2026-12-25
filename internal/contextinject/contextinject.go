@@ -138,10 +138,12 @@ func EnvFromOS() Env {
 	return Env{OS: runtime.GOOS, Arch: runtime.GOARCH, Cwd: wd, Shell: DefaultShell(runtime.GOOS)}
 }
 
-// DefaultShell describes the shell the shell tool uses on goos.
+// DefaultShell describes the shell the shell tool uses on goos. Windows uses
+// the built-in Windows PowerShell 5.1 executable with an encoded wrapper
+// script; Unix keeps /bin/sh -c.
 func DefaultShell(goos string) string {
 	if goos == "windows" {
-		return "cmd.exe /d /s /c"
+		return "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <base64 UTF-16LE script>"
 	}
 	return "/bin/sh -c"
 }

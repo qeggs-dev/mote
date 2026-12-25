@@ -91,7 +91,7 @@ func TestSchemaRequiresDescriptionAndCommand(t *testing.T) {
 	if schema.Additional == nil || *schema.Additional {
 		t.Fatal("additionalProperties must be false")
 	}
-	for _, key := range []string{"description", "command", "cwd", "timeout_seconds"} {
+	for _, key := range []string{"description", "command", "cwd", "timeout_seconds", "encoding"} {
 		prop, ok := schema.Properties[key]
 		if !ok {
 			t.Fatalf("schema missing property %q", key)
@@ -111,6 +111,7 @@ func TestSchemaRequiresDescriptionAndCommand(t *testing.T) {
 		`{"description":"run echo","command":"echo hi","timeout_seconds":0}`,
 		`{"description":"run echo","command":"echo hi","timeout_seconds":301}`,
 		`{"description":"run echo","command":"echo hi","cwd":"does-not-exist-xyz"}`,
+		`{"description":"run echo","command":"echo hi","encoding":"definitely-not-an-encoding"}`,
 	} {
 		if _, err := tl.Execute(ctx, json.RawMessage(raw)); err == nil {
 			t.Errorf("Execute(%s) succeeded, want error", raw)
@@ -141,7 +142,7 @@ func TestWorkspaceCommandsRunWithoutApproval(t *testing.T) {
 
 	cat := "cat inside.txt"
 	if runtime.GOOS == "windows" {
-		cat = "type inside.txt"
+		cat = "Get-Content -LiteralPath inside.txt"
 	}
 	out, err = callShell(t, tl, ctxWith(rec), map[string]any{"description": "Read the inside note", "command": cat})
 	if err != nil || !strings.Contains(out, "inside-data") {
@@ -152,7 +153,7 @@ func TestWorkspaceCommandsRunWithoutApproval(t *testing.T) {
 	// without approval.
 	cat2 := "cat deep.txt"
 	if runtime.GOOS == "windows" {
-		cat2 = "type deep.txt"
+		cat2 = "Get-Content -LiteralPath deep.txt"
 	}
 	out, err = callShell(t, tl, ctxWith(rec), map[string]any{"description": "Read a file from the subdirectory", "command": cat2, "cwd": "sub"})
 	if err != nil || !strings.Contains(out, "deep-data") {
@@ -166,9 +167,6 @@ func TestWorkspaceCommandsRunWithoutApproval(t *testing.T) {
 func TestNonZeroExitIsReturnedAsNormalResult(t *testing.T) {
 	tl := New(t.TempDir())
 	cmd := "exit 3"
-	if runtime.GOOS == "windows" {
-		cmd = "exit /b 3"
-	}
 	out, err := callShell(t, tl, context.Background(), map[string]any{"description": "Exit with status 3", "command": cmd})
 	if err != nil {
 		t.Fatalf("non-zero exit returned error: %v", err)
@@ -190,7 +188,7 @@ func TestOutsideCommandDeniedWithoutApproval(t *testing.T) {
 
 	var cmd string
 	if runtime.GOOS == "windows" {
-		cmd = `type "` + outside + `"`
+		cmd = `Get-Content -LiteralPath "` + outside + `"`
 	} else {
 		cmd = "cat " + outside
 	}
@@ -249,8 +247,8 @@ func TestRelativeTraversalAndCwdOutsideDenied(t *testing.T) {
 
 	var traversal, catX string
 	if runtime.GOOS == "windows" {
-		traversal = `type ..\..\outside.txt`
-		catX = "type x.txt"
+		traversal = `Get-Content -LiteralPath '..\..\outside.txt'`
+		catX = "Get-Content -LiteralPath 'x.txt'"
 	} else {
 		traversal = "cat ../../outside.txt"
 		catX = "cat x.txt"
@@ -298,7 +296,7 @@ func TestEnvAndTildeReferencesDenied(t *testing.T) {
 	tl := New(root)
 	var cmd string
 	if runtime.GOOS == "windows" {
-		cmd = "echo %USERPROFILE%"
+		cmd = "Write-Output $env:USERPROFILE"
 	} else {
 		cmd = "echo $HOME"
 	}
@@ -328,7 +326,7 @@ func TestTimeoutKillsCommandAndReturnsPartialResult(t *testing.T) {
 	tl := New(root)
 	cmd := "sleep 5"
 	if runtime.GOOS == "windows" {
-		cmd = "ping -n 10 127.0.0.1"
+		cmd = "Start-Sleep -Seconds 10"
 	}
 	started := time.Now()
 	out, err := callShell(t, tl, context.Background(), map[string]any{"description": "Sleep longer than the timeout", "command": cmd, "timeout_seconds": 1})
@@ -350,7 +348,7 @@ func TestLargeOutputIsTruncatedAndTerminatesCommand(t *testing.T) {
 	tl.maxOutputBytes = 1024
 	cmd := "seq 1 5000"
 	if runtime.GOOS == "windows" {
-		cmd = "for /L %i in (1,1,5000) do @echo 012345678901234567890123456789012345678901234567890123456789"
+		cmd = "1..5000 | ForEach-Object { '012345678901234567890123456789012345678901234567890123456789' }"
 	}
 	out, err := callShell(t, tl, context.Background(), map[string]any{"description": "Produce more output than the capture limit", "command": cmd, "timeout_seconds": 20})
 	if err != nil {
@@ -371,7 +369,7 @@ func TestChildEnvironmentStripsMoteVariables(t *testing.T) {
 	tl := New(root)
 	cmd := "env"
 	if runtime.GOOS == "windows" {
-		cmd = "set"
+		cmd = "Get-ChildItem Env: | ForEach-Object { $_.Name + '=' + $_.Value }"
 	}
 	out, err := callShell(t, tl, context.Background(), map[string]any{"description": "List the child environment", "command": cmd})
 	if err != nil {
@@ -412,7 +410,7 @@ func TestElevatedApprovalCancelIsContextError(t *testing.T) {
 	}()
 	cmd := "echo /outside"
 	if runtime.GOOS == "windows" {
-		cmd = "echo C:\\outside"
+		cmd = `Write-Output 'C:\outside'`
 	}
 	_, err := callShell(t, tl, ctx, map[string]any{"description": "Echo outside path", "command": cmd})
 	if !errors.Is(err, context.Canceled) {

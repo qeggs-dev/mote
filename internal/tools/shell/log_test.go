@@ -64,7 +64,7 @@ func latestShellLog(t *testing.T, st *store.Store) store.ShellLog {
 // bigOutputCommand prints roughly 6 KiB across many lines on every platform.
 func bigOutputCommand() string {
 	if runtime.GOOS == "windows" {
-		return "for /L %i in (1,1,200) do @echo 012345678901234567890123456789"
+		return "1..200 | ForEach-Object { '012345678901234567890123456789' }"
 	}
 	return "i=0; while [ $i -lt 200 ]; do echo 012345678901234567890123456789; i=$((i+1)); done"
 }
@@ -139,7 +139,7 @@ func TestShellExecutionPersistsStdoutAndStderrSeparately(t *testing.T) {
 	tl := NewWithLogStore(root, st)
 	var cmd string
 	if runtime.GOOS == "windows" {
-		cmd = "echo out-line& echo err-line 1>&2"
+		cmd = "Write-Output 'out-line'; [Console]::Error.WriteLine('err-line')"
 	} else {
 		cmd = "printf 'out-line\n'; printf 'err-line\n' >&2"
 	}
@@ -200,7 +200,7 @@ func TestShellLogPersistsNonZeroExit(t *testing.T) {
 	tl := NewWithLogStore(root, st)
 	var cmd string
 	if runtime.GOOS == "windows" {
-		cmd = "echo out-before-fail& echo bad-news 1>&2& exit /b 7"
+		cmd = "Write-Output 'out-before-fail'; [Console]::Error.WriteLine('bad-news'); exit 7"
 	} else {
 		cmd = "printf 'out-before-fail\n'; printf 'bad-news\n' >&2; exit 7"
 	}
@@ -229,7 +229,7 @@ func TestShellLogPersistsTimeoutPartialOutput(t *testing.T) {
 	tl := NewWithLogStore(root, st)
 	var cmd string
 	if runtime.GOOS == "windows" {
-		cmd = "echo before-timeout& ping -n 10 127.0.0.1 >nul"
+		cmd = "Write-Output 'before-timeout'; Start-Sleep -Seconds 10"
 	} else {
 		cmd = "printf 'before-timeout\n'; sleep 5"
 	}
@@ -258,7 +258,7 @@ func TestShellLogPersistsOnContextCancellation(t *testing.T) {
 	tl := NewWithLogStore(root, st)
 	var cmd string
 	if runtime.GOOS == "windows" {
-		cmd = "echo before-cancel& echo ready> ready.flag& ping -n 10 127.0.0.1 >nul"
+		cmd = "Write-Output 'before-cancel'; Set-Content -LiteralPath 'ready.flag' -Value 'ready'; Start-Sleep -Seconds 10"
 	} else {
 		cmd = "printf 'before-cancel\n'; touch ready.flag; sleep 5"
 	}

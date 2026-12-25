@@ -41,7 +41,7 @@ func TestHostWiresSearchChunkMemoryAndShellLogTools(t *testing.T) {
 	var requests []map[string]any
 	shellIDRe := regexp.MustCompile(`shell_log_id: (\d+)`)
 	shellID := int64(0)
-	shellCmd := "echo shell-out& echo shell-err 1>&2"
+	shellCmd := "Write-Output 'shell-out'; [Console]::Error.WriteLine('shell-err')"
 	if runtime.GOOS != "windows" {
 		shellCmd = "printf 'shell-out\n'; printf 'shell-err\n' >&2"
 	}

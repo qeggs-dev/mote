@@ -10,7 +10,7 @@ Workspace 沙盒有三种状态：`workspace`（显式有效 `--workspace DIR` �
 | `edit_file` | `description`、`path`、`old_text`、`new_text` | `replace_all`（默认 false） | 精确字面替换；0 次报错；多次且未设 `replace_all` 报错且不修改；原子写回 |
 | `glob` | `description`、`pattern` | `path`、`limit`（默认 200，最大 2000） | 按文件名 glob 查找，返回排序的 Workspace 相对路径；见下文 |
 | `grep` | `description`、`pattern`（Go RE2） | `path`、`include`、`limit`（默认 100，最大 1000）、`case_sensitive`（默认 true） | 搜内容，返回 `path:line:col: 摘要`；跳过二进制/超大文件/超长行；见下文 |
-| `shell` | `description`、`command` | `cwd`、`timeout_seconds`（1..300，缺省 30） | 在 Workspace 运行命令；stdout/stderr 分开捕获并自动存入 SQLite `shell_logs`；输出预览有界，可用 `read_shell_log` 分页读完整日志 |
+| `shell` | `description`、`command` | `cwd`、`timeout_seconds`（1..300，缺省 30）、`encoding`（缺省 `utf-8`） | 在 Workspace 运行命令（Windows 用 Windows PowerShell 5.1，Unix 用 `/bin/sh -c`）；stdout/stderr 分开捕获，按 `encoding` 解码为 UTF-8 后自动存入 SQLite `shell_logs`；输出预览有界，可用 `read_shell_log` 分页读完整日志 |
 | `read_shell_log` | `description`、`id` | `stream`（`stdout`/`stderr`/`both`，默认 `both`）、`offset`（0-based 字节）、`limit`（1..65536，默认 16384，每流） | 按 `shell_log_id` 查询 SQLite 中保存的完整 stdout/stderr；返回元数据 + 分页文本 |
 | `memory_write` | `description`、`content` | `tags`（字符串数组，或逗号分隔字符串） | 写入持久记忆到同一个 `mote.db`，返回 `memory_id` |
 | `memory_search` | `description`、`query` | `limit`（默认 10，最大 50） | 参数化 LIKE 关键词搜索；返回 id、tags、更新时间与有界摘要 |
@@ -42,7 +42,7 @@ Workspace 沙盒有三种状态：`workspace`（显式有效 `--workspace DIR` �
 
 ### elevated 提权路线（无沙箱、审批后功能相同）
 
-以下 7 个工具是普通工具的**显式提权对应物**：参数 schema（必填/可选字段、类型、`additionalProperties:false`、`description` 必填）与普通版一致，英文说明强调 approval/unsandboxed；成功后与普通版共用同一实现，结果格式、错误、原子写、分片读写、glob/grep 跳过与 limit、shell 的日志/预览/超时/进程树终止/ctx 取消和环境清理完全相同，只是**没有 Workspace 边界，也不跑 shell 静态扫描**。
+以下 7 个工具是普通工具的**显式提权对应物**：参数 schema（必填/可选字段、类型、`additionalProperties:false`、`description` 必填）与普通版一致，英文说明强调 approval/unsandboxed；成功后与普通版共用同一实现，结果格式、错误、原子写、分片读写、glob/grep 跳过与 limit、shell 的日志/预览/编码/超时/进程树终止/ctx 取消和环境清理完全相同，只是**没有 Workspace 边界，也不跑 shell 静态扫描**。
 
 | elevated 工具 | 对应普通工具 | 行为 |
 |---|---|---|
@@ -52,11 +52,11 @@ Workspace 沙盒有三种状态：`workspace`（显式有效 `--workspace DIR` �
 | `edit_file_elevated` | `edit_file` | 批准后无边界精确替换任意文件 |
 | `glob_elevated` | `glob` | 批准后以任意外部起点做文件名搜索，输出相对 Workspace 的路径 |
 | `grep_elevated` | `grep` | 批准后以任意外部起点搜内容，跳过/限制规则相同 |
-| `shell_elevated` | `shell` | 批准后无边界、任意 cwd、任意命令运行，不跑外部扫描；输出/日志/超时/取消与 `shell` 相同，结果多一行 `elevated: true` |
+| `shell_elevated` | `shell` | 批准后无边界、任意 cwd、任意命令运行，不跑外部扫描；输出/日志/编码/超时/取消与 `shell` 相同，结果多一行 `elevated: true` |
 
 **子代理**的 registry 仍然只有四个普通文件工具（`list_dir`、`read_file`、`write_file`、`edit_file`，自动带有新的分片参数），**不提供任何 elevated 工具**，也不含 `shell`、`glob`/`grep`、`read_shell_log`、`memory_*`、`subagent` 与 `title`；因此子代理被 Workspace 沙盒限制（越界只会得到 sandbox denied，无法提权），也不能修改任何会话标题。父 Agent 的完整工具集在 `internal/host/api.go` 的 `buildAgent` 组装；搜索在 `internal/tools/search`，记忆在 `internal/tools/memory`，`read_shell_log` 在 `internal/tools/shell/logtool.go`，`title` 在 `internal/tools/title`。
 
-所有工具的名字、英文描述与 JSON Schema 都由 `Definition()` 暴露给模型；所有 schema 都是 `additionalProperties:false`。参数 JSON 的字段名与上表一致（`old_text`、`new_text`、`replace_all`、`case_sensitive`、`timeout_seconds` 等为 snake_case）。
+所有工具的名字、英文描述与 JSON Schema 都由 `Definition()` 暴露给模型；所有 schema 都是 `additionalProperties:false`。参数 JSON 的字段名与上表一致（`old_text`、`new_text`、`replace_all`、`case_sensitive`、`timeout_seconds`、`encoding` 等为 snake_case）。
 
 工具使用规则（`description` 必填、workspace 普通沙盒/直接拒绝 vs `*_elevated` 审批后无沙箱、`async_run`/`wait_task`、`read_shell_log`、`subagent`、`title` 等）现在由每次请求的上下文注入 `tool-guidance` 提供，并只描述本次真正提供的工具（父 Agent 提供 `title` 时会提示在会话主题清楚后设置简洁、有辨识度的标题；子代理仅四个普通文件工具时不会看到 `async_run`/memory、`title` 或 elevated 提示，只看到普通工具的 sandbox denied 规则）；记忆工具的使用提示在 `memory-guidance`。`defaultSystemPrompt` 只保留角色/工作方式，自定义 `system_prompt` 也原样使用。注入的契约、优先级与安全边界见 [context-injection.md](context-injection.md)。
 
@@ -137,21 +137,22 @@ line4
 
 ## shell / shell_elevated：执行与自动保存日志
 
-参数（`additionalProperties:false`，英文参数说明；两者参数一致）：`description`（必填）、`command`（必填、非空、无 NUL）、`cwd`（可选，相对 Workspace 或绝对路径；必须是已存在目录）、`timeout_seconds`（可选整数 1..300，缺省 30）。
+参数（`additionalProperties:false`，英文参数说明；两者参数一致）：`description`（必填）、`command`（必填、非空、无 NUL）、`cwd`（可选，相对 Workspace 或绝对路径；必须是已存在目录）、`timeout_seconds`（可选整数 1..300，缺省 30）、`encoding`（可选字符串，缺省 `utf-8`；支持的别名与语义见下文「Windows PowerShell 后端、encoding 与 timeout_seconds」）。
 
 - **普通 `shell`（workspace 模式）**：cwd 必须在 Workspace 内且静态扫描无 finding，否则 **直接 sandbox denied、不启动进程**，错误提示改用 `shell_elevated`。Workspace 内正常命令无审批。
-- **`shell_elevated`（提权无沙箱）**：workspace 模式下每次调用先 `approval.Ask`（`Tool:"shell_elevated"`, `Action:"elevated_shell"`, `Target`=完整命令，`Reason` 以 “Elevation requested … unsandboxed …” 说明）；批准后可以任意 cwd、任意命令、不跑外部扫描，但复用完全相同的捕获/预览/日志/超时/进程树终止/ctx 取消/`MOTE_*` 清理实现。结果在 `timed_out` 后多一行 `elevated: true`（普通 shell 输出不变）。`shell_logs` 表结构未变，`read_shell_log` 不单列 elevated 标记（结果中的 `elevated: true` 与 `shell_log_id` 可关联）。`none` 模式下 `shell_elevated` 直接执行、不审批；`pending` 下先同意沙盒（批准→workspace 后仍需 elevated 审批；拒绝→none 后直接执行）。
+- **`shell_elevated`（提权无沙箱）**：workspace 模式下每次调用先 `approval.Ask`（`Tool:"shell_elevated"`, `Action:"elevated_shell"`, `Target`=完整命令，`Reason` 以 “Elevation requested … unsandboxed …” 说明）；批准后可以任意 cwd、任意命令、不跑外部扫描，但复用完全相同的捕获/预览/编码/日志/超时/进程树终止/ctx 取消/`MOTE_*` 清理实现。结果多一行 `encoding: <规范名>`，并在 `timed_out` 后多一行 `elevated: true`（普通 shell 无 elevated 行）。`shell_logs` 表结构未变，`read_shell_log` 不单列 elevated 标记（结果中的 `elevated: true` 与 `shell_log_id` 可关联）。`none` 模式下 `shell_elevated` 直接执行、不审批；`pending` 下先同意沙盒（批准→workspace 后仍需 elevated 审批；拒绝→none 后直接执行）。
 
-- Windows：`cmd.exe /d /s /c "<command>"`；Unix：`/bin/sh -c <command>`；stdin 为 null。子进程环境经 `childenv.Sanitized` 删除**所有 `MOTE_*`**（含 `MOTE_HOST_TOKEN`），PATH 等保留。
+- Windows：Windows PowerShell 5.1（系统自带 `powershell.exe`）实际 argv 为 `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <base64 UTF-16LE wrapper>`；wrapper 内把用户命令按 base64 UTF-8 解码后得到 PowerShell 脚本执行（引号、换行、Unicode 不经过 Windows 命令行解析），并先在用户脚本前设置所选编码。Unix：`/bin/sh -c <command>`，行为不变。stdin 为 null。子进程环境经 `childenv.Sanitized` 删除**所有 `MOTE_*`**（含 `MOTE_HOST_TOKEN`），PATH 等保留。
 - 超时/ctx 取消杀整个进程树：Unix 进程组 SIGKILL，Windows Job Object（`KILL_ON_JOB_CLOSE` + `TerminateJobObject`）。
-- **捕获与预览是两层上限**：每流硬捕获上限 `DefaultMaxCaptureBytes = 4 MiB`（`Tool.maxOutputBytes` 测试可覆盖），**捕获到的全部字节**（含两个流分开）保存到 `shell_logs`；返回给模型的预览每流默认 `DefaultPreviewBytes = 64 KiB`。超过捕获上限时终止命令、置 `truncated=true` 并记录已捕获的 4 MiB（因此日志本身可能不完整，文档与 `read_shell_log` 都以 `truncated` 明确标注）。预览被截断不影响完整捕获落库。
-- **每次实际启动的 shell 执行都会自动保存日志**：成功、非零退出、超时、输出截断，以及调用方 `ctx` 取消（取消时仍先用脱离取消的 5 秒上下文保存已捕获的 stdout/stderr，然后把 `ctx.Err()` 返回给 Agent）。参数错误、审批拒绝/取消、进程无法启动不会产生日志。Host 通过 `shell.NewWithAccess(workspaceAccessor{a: a}, a.store)` 注入动态沙盒状态与 `*store.Store`，并用 `shellTool.Elevated()` 注册共享同一 access/log sink 的 `shell_elevated`；独立单测用的 `shell.New(root)` 不持久化（保持旧输出形状，无 `shell_log_id` 行）。`shell_elevated` 的结果与普通 shell 相同，只在 `timed_out` 后多 `elevated: true`。
+- **捕获与预览是两层上限**：每流硬捕获上限 `DefaultMaxCaptureBytes = 4 MiB`（`Tool.maxOutputBytes` 测试可覆盖），**捕获到的全部原始字节**（两个流分开，按 `encoding` 解码成 UTF-8 后）保存到 `shell_logs`；返回给模型的预览每流默认 `DefaultPreviewBytes = 64 KiB`（按解码后的 UTF-8 字节计，截断时回退到 rune 边界）。超过原始字节捕获上限时终止命令、置 `truncated=true` 并保存已捕获的 4 MiB 原始字节解码后的文本（因此日志本身可能不完整，文档与 `read_shell_log` 都以 `truncated` 明确标注）。预览被截断不影响完整捕获落库。
+- **每次实际启动的 shell 执行都会自动保存日志**：成功、非零退出、超时、输出截断，以及调用方 `ctx` 取消（取消时仍先用脱离取消的 5 秒上下文保存已捕获的 stdout/stderr，然后把 `ctx.Err()` 返回给 Agent）。参数错误、审批拒绝/取消、进程无法启动不会产生日志。Host 通过 `shell.NewWithAccess(workspaceAccessor{a: a}, a.store)` 注入动态沙盒状态与 `*store.Store`，并用 `shellTool.Elevated()` 注册共享同一 access/log sink 的 `shell_elevated`；独立单测用的 `shell.New(root)` 不持久化（保持旧输出形状，无 `shell_log_id` 行）。`shell_elevated` 的结果与普通 shell 相同（同样带 `encoding` 行），只在 `timed_out` 后多 `elevated: true`。
 - 正常结果文本（未超时/未截断捕获时）：
 
   ```text
   exit_code: 0
   duration_ms: 12
   timed_out: false
+  encoding: utf-8
   shell_log_id: 7
   shell_log_view: use read_shell_log(id=7, stream="stdout"|"stderr"|"both", offset=0, limit=16384) to page the stored streams (captured bytes: stdout=6, stderr=0)
   stdout:
@@ -160,12 +161,45 @@ line4
   (empty)
   ```
 
-  结果保留 `exit_code` / `duration_ms` / `timed_out` / `stdout:` / `stderr:` 字段。超时是正常结果（`timed_out: true`、`exit_code: -1`）；输出超过捕获上限是正常结果（`timed_out: false`、`exit_code: -1`、`note: ...`）；非零退出也是正常结果。只有启动失败、参数错误、普通 shell 的 `sandbox denied`、elevated 审批拒绝/取消/不可用才返回 Go error。
-- 预览截断标记：`[stdout preview truncated: showing first 65536 of 123456 captured bytes; use read_shell_log(id=7, stream="stdout", offset=65536) to read more]`；捕获上限标记：`[stdout truncated at 4194304 bytes: per-stream capture limit reached]`。
+  结果保留 `exit_code` / `duration_ms` / `timed_out` / `encoding` / `stdout:` / `stderr:` 字段；`encoding` 行是本次 stdout/stderr 解码使用的规范编码名（缺省 `encoding: utf-8`）。超时是正常结果（`timed_out: true`、`exit_code: -1`）；输出超过捕获上限是正常结果（`timed_out: false`、`exit_code: -1`、`note: ...`）；非零退出也是正常结果。只有启动失败、参数错误、普通 shell 的 `sandbox denied`、elevated 审批拒绝/取消/不可用才返回 Go error。
+- 预览截断标记：`[stdout preview truncated: showing first 65536 of 123456 captured bytes; use read_shell_log(id=7, stream="stdout", offset=65536) to read more]`；捕获上限标记：`[stdout truncated at 4194304 bytes: per-stream capture limit reached]`。预览提示里的字节数是解码后的 UTF-8 字节数，捕获上限仍按原始字节计。
 - 保存失败（磁盘/DB 错误）不会吞掉命令输出：结果改带 `shell_log_id: unavailable` 与 `shell_log_error: ...`，命令输出仍正常返回；此时不会有可查询的日志。
 - 日志的 `created_at` 是 UTC RFC3339Nano；`duration_ms` 是命令实际耗时。`task_id` 列可空保留；阶段 12B 的任务池是纯内存的，不写 `shell_logs.task_id`（后台 shell 仍通过返回的 `shell_log_id` + `read_shell_log` 查看输出）。
 - 普通 `shell` 的静态外部路径扫描在 workspace 模式命中时直接 `sandbox denied`（不审批、不启动进程），错误提示改用 `shell_elevated`；`shell_elevated` 在 workspace 模式下每次审批后完全无沙箱、不运行扫描。`none` 模式下两者都直接执行。扫描是启发式，不是沙箱；详见 [workspace-approval.md](workspace-approval.md)。
-- SQLite 中可直接查完整日志：`SELECT id, command, cwd, exit_code, timed_out, truncated, length(stdout), length(stderr), CAST(stdout AS TEXT) FROM shell_logs ORDER BY id DESC;`；`stdout`/`stderr` 为 BLOB 原始字节；完整 schema 见 [database.md](database.md)。
+- SQLite 中可直接查完整日志：`SELECT id, command, cwd, exit_code, timed_out, truncated, length(stdout), length(stderr), CAST(stdout AS TEXT) FROM shell_logs ORDER BY id DESC;`；`stdout`/`stderr` 为按 `encoding` 解码后的 UTF-8 文本字节（BLOB）；完整 schema 见 [database.md](database.md)（该文旧句「原始字节」现应理解为解码后的 UTF-8 字节）。
+
+### Windows PowerShell 后端、encoding 与 timeout_seconds
+
+- **Windows 执行后端**（Windows PowerShell 5.1，系统自带 `powershell.exe`；不是 PowerShell 7 `pwsh`）：实际 argv 为 `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <base64 UTF-16LE wrapper>`。wrapper 是 ASCII PowerShell 脚本，经 `-EncodedCommand`（UTF-16LE base64）传入；用户命令先按 UTF-8 base64 嵌入 wrapper，再在 PowerShell 内解码成脚本文本执行——因此引号、换行、中文/任意 Unicode 不经过 Windows 命令行转义，也不会被 `-EncodedCommand` 的引号规则截断。总命令行受 CreateProcessW 32767 UTF-16 字符上限约束：包装后约为命令长度的 3.5 倍，超长命令在启动/审批之前返回清晰英文错误 `command is too long for the Windows PowerShell -EncodedCommand transport...`；请把长逻辑放进 Workspace 脚本文件再调用。stdin 为 null（`cmd.Stdin=nil`），非交互；wrapper 设置 `$ProgressPreference='SilentlyContinue'`、`$ErrorActionPreference='Continue'`。
+- **退出码**：wrapper 先清空 `$global:LASTEXITCODE`；`exit N` 立即以 N 退出进程并保留已 AutoFlush 的输出；否则退出码取 `$LASTEXITCODE`（最后原生命令退出码，且不会被后续 cmdlet 覆盖）；没有原生命令时，若最后管道失败（`$?` 为 false，例如 cmdlet 报错）返回 1，否则 0。终止性错误（`throw`）与语法错误由 wrapper 捕获，向 stderr 写普通文本 `PowerShell error: ...` 并返回 1（不再输出 CLIXML 包装）；非终止 cmdlet 错误仍由 PowerShell 写 stderr，Windows PowerShell 重定向 stderr 时可能是 `#< CLIXML ...` 文本（`$ErrorActionPreference` 保持 Continue）。
+- **PowerShell 语法**：Windows 上 `command` 是 PowerShell 脚本（`Write-Output`、`Get-Content`、`Get-ChildItem`、`Set-Location`，`;` 分隔语句；`cmd.exe` 的 `&`、`%VAR%`、`exit /b` 等语法不适用；PowerShell 5.1 不支持 `&&`/`||`，请用 `;` 或 `if ($?) {...}`）。Unix 仍是 `/bin/sh -c`。执行策略用 `-ExecutionPolicy Bypass`（仅当前进程生效）；命令以字符串 ScriptBlock 执行，不读取 profile（`-NoProfile`）、不进入交互式提示（`-NonInteractive`）。
+- **进程树/超时**：`timeout_seconds` 仍是可选整数 1..300，默认 30，未改名、未改边界（也没有新增环境覆盖）。PowerShell 后端的超时/ctx 取消仍经 Windows Job Object（`KILL_ON_JOB_CLOSE` + `TerminateJobObject`）杀掉 `powershell.exe` 及嵌套子进程（测试用嵌套 `powershell.exe` 写 marker 验证 timeout 与 cancel 都杀整棵树）；超时正常返回 `timed_out: true`、`exit_code: -1` 与已捕获的部分输出（`encoding` 行的值仍是所选规范编码）。Unix 仍是新进程组 SIGKILL。
+- **encoding（仅 stdout/stderr 的文本解码）**：可选 string，缺省 `utf-8`；定义「子进程写入 stdout/stderr 的字节按哪种编码解释」。Go 在所有平台把捕获的字节解码成 UTF-8 后再写 `shell_logs` 并生成 preview（UTF-8）；`encoding` 不作用于 stdin、不改变命令字符串，也不改变退出码。`shell_logs`/`read_shell_log` 存的因此总是 UTF-8（`truncated` 仍是原始字节捕获超限）。结果总带 `encoding: <规范名>` 一行（例如 `gbk`、`utf-16le`、`iso-8859-1`），缺省为 `encoding: utf-8`。大小写、`-`/`_`/空格不敏感；非法/不支持的名字在 cwd 解析、审批或进程启动之前返回清晰英文错误（`unsupported encoding "..."; supported encodings: ...`），`shell_elevated` 也不会先弹审批。
+- **支持的编码与别名**（规范名 → 别名）：
+
+  | 规范名 | 接受的大小写/别名 |
+  |---|---|
+  | `utf-8`（默认） | `utf8`、`utf_8`、`UTF-8` |
+  | `utf-16le` | `utf16le`、`utf-16`、`utf16`、`unicode`、`ucs-2` |
+  | `utf-16be` | `utf16be`、`ucs-2be` |
+  | `utf-32le` | `utf32le`、`utf-32`、`ucs-4` |
+  | `utf-32be` | `utf32be`、`ucs-4be` |
+  | `us-ascii` | `ascii`、`cp20127` |
+  | `iso-8859-1` | `latin1`、`latin`、`iso88591`、`cp28591` |
+  | `iso-8859-2` / `iso-8859-15` | `latin2` / `latin9`、`cp28592` / `cp28605` |
+  | `windows-1250`…`windows-1258` | `cp1250`…`cp1258`（含 `windows-1252`/`cp1252`） |
+  | `koi8-r` | `koi8r`、`cp20866` |
+  | `gbk` | `gb2312`、`cp936`、`936`（GB2312 是 GBK 超集） |
+  | `gb18030` | `cp54936` |
+  | `big5` | `cp950`、`950`、`ms950` |
+  | `shift_jis` | `sjis`、`shiftjis`、`cp932`、`932`、`windows-31j` |
+  | `euc-jp` | `eucjp`、`cp51932` |
+  | `euc-kr` | `euckr`、`cp949`、`949`、`cp51949`（x/text 的 EUC-KR 即 CP949） |
+
+  也接受 `UTF-8`/`Shift_JIS` 等大小写与下划线组合；未列名字返回错误并列出全部规范名。UTF-16/UTF-32 的 SetOut 写入不带 BOM；解码时若字节流以 BOM 开头，BOM 优先决定字节序（否则 UTF-16/UTF-32 默认小端）。非法/被截断的多字节序列用 U+FFFD 替换；预览截断按 UTF-8 rune 边界回退，不会切半个字符。默认 `utf-8` 在 Go 侧是恒等变换，Unix `/bin/sh` 输出逐字节不变。
+- **Windows 包装脚本如何应用 encoding**：在执行用户脚本前，wrapper 创建对应 .NET `System.Text.Encoding`（UTF-8 用无 BOM 的 `UTF8Encoding($false)`；UTF-16BE/UTF-32 等用无 BOM 的 `UnicodeEncoding`/`UTF32Encoding`；GBK 用 `GetEncoding(936)` 等 code page），设置 `[Console]::OutputEncoding`、`$OutputEncoding`，并用 `[Console]::SetOut`/`SetError` 把 Console 输出换成同编码且 `AutoFlush=true` 的 `StreamWriter`。这样 `Write-Output`/cmdlet 输出与 `[Console]::Error.WriteLine` 在所有支持编码下都以所选编码写入被 Go 捕获的管道。
+  - **本机实测的 PowerShell/native 差异（诚实限制）**：`[Console]::OutputEncoding = ...` 通过 `SetConsoleOutputCP` 只接受部分 code page。UTF-8、GBK/936、GB18030/54936、Big5/950、Shift_JIS/932、EUC-KR/949、windows-125x、ISO-8859-x、ASCII 等可设置，`cmd.exe /c echo ...` 这类按控制台输出代码页输出的原生命令会随所选编码输出并被正确解码；UTF-16BE、UTF-32LE/BE、EUC-JP 的 code page 会被 Windows 拒绝（wrapper 静默忽略该失败并继续用 StreamWriter，所以 **PowerShell cmdlet 输出仍正确**），但原生命令自行决定输出字节——它们不会因此变成 UTF-16/UTF-32/EUC-JP。UTF-16LE 下 `cmd.exe` 的原生 echo 在本机实测仍是 GBK/OEM 字节而非 UTF-16LE。因此：**使用 UTF-16/UTF-32/EUC-JP 等编码时，原生命令需自己以该编码输出（例如工具自带 `--encoding`），否则请用 `gbk`/`utf-8` 等控制台代码页。** Unix 下只做 Go 侧解码，`/bin/sh` 与其运行的程序须自行输出所选编码；默认 UTF-8 不受影响。
+- **测试**：`internal/tools/shell/encoding_test.go` 覆盖别名/规范化、解码往返（含 BOM 优先级）、非法 encoding 不启动命令/不触发审批、`shell_logs` 存 UTF-8、preview 不切 rune；Windows 上实跑 PowerShell 输出 UTF-8/UTF-16LE/UTF-16BE/UTF-32LE/UTF-32BE/GBK/GB2312/GB18030/Big5/Shift_JIS/EUC-JP/EUC-KR/ISO-8859-1/Windows-1252/Windows-1251/ASCII 中英文与 stderr；`internal/tools/shell/powershell_test.go`（Windows）覆盖 argv/wrapper、多行/引号/Unicode 命令、退出码语义、`-EncodedCommand` 长度拒绝、`timeout_seconds` 与 ctx 取消杀嵌套 PowerShell 子树。`internal/contextinject` 的 `DefaultShell("windows")` 也同步为 PowerShell 描述。
 
 ### read_shell_log：按 id 分页读日志
 

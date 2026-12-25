@@ -43,7 +43,7 @@ func TestShellElevatedDefinitionSchemaAndNames(t *testing.T) {
 		if schema.Additional == nil || *schema.Additional {
 			t.Fatalf("%s additionalProperties must be false", spec.name)
 		}
-		for _, key := range []string{"description", "command", "cwd", "timeout_seconds"} {
+		for _, key := range []string{"description", "command", "cwd", "timeout_seconds", "encoding"} {
 			prop, ok := schema.Properties[key]
 			if !ok {
 				t.Fatalf("%s schema missing property %q", spec.name, key)
@@ -90,7 +90,7 @@ func TestShellElevatedOutsideCommandRequiresApprovalAndRuns(t *testing.T) {
 
 	var cmd string
 	if runtime.GOOS == "windows" {
-		cmd = `type "` + outside + `"`
+		cmd = `Get-Content -LiteralPath "` + outside + `"`
 	} else {
 		cmd = "cat " + outside
 	}
@@ -162,7 +162,7 @@ func TestShellElevatedOutsideCwdEnvAndTildeAllowedAfterApproval(t *testing.T) {
 	tl := New(root).Elevated()
 	catX := "cat x.txt"
 	if runtime.GOOS == "windows" {
-		catX = "type x.txt"
+		catX = "Get-Content -LiteralPath 'x.txt'"
 	}
 
 	rec := recordsApproving()
@@ -176,7 +176,7 @@ func TestShellElevatedOutsideCwdEnvAndTildeAllowedAfterApproval(t *testing.T) {
 
 	envCmd := "echo $HOME"
 	if runtime.GOOS == "windows" {
-		envCmd = "echo %USERPROFILE%"
+		envCmd = "Write-Output $env:USERPROFILE"
 	}
 	rec = recordsApproving()
 	if out, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "Print home variable with elevated shell", "command": envCmd}); err != nil || !strings.Contains(out, "exit_code: 0") {
@@ -223,9 +223,9 @@ func TestShellElevatedNoSandboxRunsWithoutApproval(t *testing.T) {
 	outside := filepath.Join(other, "outside.txt")
 	writeFile(t, outside, "ELEVATED-NO-SANDBOX-DATA")
 	tl := NewWithAccess(workspace.Static(workspace.Access{Mode: workspace.ModeNone, Root: base}), nil).Elevated()
-	cmd := `type "` + outside + `"`
-	if runtime.GOOS != "windows" {
-		cmd = "cat " + outside
+	cmd := "cat " + outside
+	if runtime.GOOS == "windows" {
+		cmd = `Get-Content -LiteralPath "` + outside + `"`
 	}
 	rec := &askRecord{decision: 1} // any approval call would deny and fail this test
 	out, err := callShell(t, tl, ctxWith(rec), map[string]any{"description": "Read outside with elevated shell in no-sandbox mode", "command": cmd, "cwd": other})
@@ -244,7 +244,7 @@ func TestElevatedShellPersistsLogsAndEnvironmentIsSanitized(t *testing.T) {
 	tl := NewWithAccess(workspace.Fixed(root), st).Elevated()
 	var cmd string
 	if runtime.GOOS == "windows" {
-		cmd = "echo out-line& echo err-line 1>&2& set"
+		cmd = "Write-Output 'out-line'; [Console]::Error.WriteLine('err-line'); Get-ChildItem Env: | ForEach-Object { $_.Name + '=' + $_.Value }"
 	} else {
 		cmd = "printf 'out-line\n'; printf 'err-line\n' >&2; env"
 	}
@@ -295,7 +295,7 @@ func TestElevatedShellTimeoutAndCaptureTruncation(t *testing.T) {
 		tl := NewWithAccess(workspace.Fixed(root), nil).Elevated()
 		cmd := "sleep 5"
 		if runtime.GOOS == "windows" {
-			cmd = "ping -n 10 127.0.0.1"
+			cmd = "Start-Sleep -Seconds 10"
 		}
 		rec := recordsApproving()
 		started := time.Now()
@@ -358,7 +358,7 @@ func TestElevatedShellContextCancellationStillPersistsPartialLog(t *testing.T) {
 	tl := NewWithAccess(workspace.Fixed(root), st).Elevated()
 	var cmd string
 	if runtime.GOOS == "windows" {
-		cmd = "echo before-cancel& echo ready> ready.flag& ping -n 10 127.0.0.1 >nul"
+		cmd = "Write-Output 'before-cancel'; Set-Content -LiteralPath 'ready.flag' -Value 'ready'; Start-Sleep -Seconds 10"
 	} else {
 		cmd = "printf 'before-cancel\n'; touch ready.flag; sleep 5"
 	}

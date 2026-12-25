@@ -30,7 +30,7 @@ func TestShellNoSandboxRunsOutsideWithoutApproval(t *testing.T) {
 	}
 	cmd := "cat \"" + outside + "\""
 	if runtime.GOOS == "windows" {
-		cmd = "type \"" + outside + "\""
+		cmd = "Get-Content -LiteralPath \"" + outside + "\""
 	}
 	tl := NewWithAccess(workspace.Static(workspace.Access{Mode: workspace.ModeNone, Root: base}), nil)
 	out, err := shellModeCall(t, tl, map[string]any{"description": "Read outside in no-sandbox mode", "command": cmd})

@@ -95,7 +95,7 @@ CREATE TABLE memories (
 CREATE INDEX idx_memories_updated_at ON memories(updated_at);
 ```
 
-- `shell_logs`：每次 `shell` 工具实际启动的命令在返回前写入一行（成功、非零退出、超时、截断与取消都保存）。`stdout`/`stderr` 是 BLOB 原始字节（可保存非 UTF-8 输出；SQL 中可用 `CAST(stdout AS TEXT)` 查看）。`timed_out` / `truncated` 是 0/1 整数；`truncated=1` 表示触发了**每流 4 MiB 的硬捕获上限**、日志本身可能不完整（返回预览被截断不算）。`task_id` 可空，留给以后的后台任务池。`created_at` 为 UTC RFC3339Nano，`duration_ms` 为命令耗时。只通过 `Store.SaveShellLog/GetShellLog/ListShellLogs` 访问，没有删除/修改 API，也不随 session 删除。详见 [tools.md](tools.md)。
+- `shell_logs`：每次 `shell` 工具实际启动的命令在返回前写入一行（成功、非零退出、超时、截断与取消都保存）。`stdout`/`stderr` 是 BLOB，内容为每次 shell 调用的输出原始字节按该调用 `encoding`（默认 `utf-8`）解码后的 UTF-8 文本字节（非法/截断序列替换为 U+FFFD；日志始终是有效 UTF-8 文本，SQL 中可用 `CAST(stdout AS TEXT)` 查看；默认 utf-8 时字节不变）。`timed_out` / `truncated` 是 0/1 整数；`truncated=1` 表示触发了**每流 4 MiB 的硬捕获上限**、日志本身可能不完整（返回预览被截断不算）。`task_id` 可空，留给以后的后台任务池。`created_at` 为 UTC RFC3339Nano，`duration_ms` 为命令耗时。只通过 `Store.SaveShellLog/GetShellLog/ListShellLogs` 访问，没有删除/修改 API，也不随 session 删除。详见 [tools.md](tools.md)。
 - `memories`：`content` 原文，`tags` 为 JSON 字符串数组（`json_valid` CHECK），时间列为 UTC RFC3339Nano。只由 `memory_write` / `memory_search` / `memory_read` / `memory_list` 经 `Store.CreateMemory/GetMemory/SearchMemories/ListMemories` 访问（参数化 SQL，无任意 SQL 接口）；详见 [memory.md](memory.md)。
 
 ### 版本校验与迁移

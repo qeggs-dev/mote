@@ -203,9 +203,9 @@ func (t *Tool) effectivePreview() int {
 // Definition exposes the shell function schema. description is required and
 // every argument description is in English.
 func (t *Tool) Definition() llm.ToolSpec {
-	description := "Run a shell command in the workspace and return its exit code, stdout and stderr. Normal workspace commands run immediately without approval. A cwd outside the workspace, or a command that explicitly references a path outside it (absolute path, .. traversal, ~ or an environment variable), is rejected with a sandbox denied error before anything runs; use shell_elevated to request user approval to run the command unsandboxed. The command runs via cmd.exe /d /s /c on Windows and /bin/sh -c elsewhere. Captured stdout/stderr (up to 4 MiB per stream) are saved to SQLite; the result includes shell_log_id and read_shell_log(id=..., stream=...) pages through the stored text without dumping huge logs. The command is killed after timeout_seconds. The external-path check is a heuristic, not an OS sandbox. In no-sandbox mode (when the workspace sandbox was declined) no boundary is enforced: any cwd and any command run without approval and relative paths resolve against the current working directory."
+	description := "Run a shell command in the workspace and return its exit code, stdout and stderr. Normal workspace commands run immediately without approval. A cwd outside the workspace, or a command that explicitly references a path outside it (absolute path, .. traversal, ~ or an environment variable), is rejected with a sandbox denied error before anything runs; use shell_elevated to request user approval to run the command unsandboxed. On Windows the command runs in Windows PowerShell 5.1 via powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <base64 UTF-16LE script>, so use PowerShell syntax (Write-Output, Get-ChildItem, Set-Location, ';' statement separators), not cmd.exe syntax; elsewhere it runs via /bin/sh -c. The optional encoding argument (default utf-8) selects how captured stdout/stderr bytes are decoded to UTF-8: on Windows the wrapper sets the console and PowerShell output encoding before running the command, and Go decodes the captured bytes on every platform. stdin is not encoded or decoded. Logs and result previews are always UTF-8. Captured stdout/stderr (up to 4 MiB per stream) are saved to SQLite; the result includes shell_log_id and read_shell_log(id=..., stream=...) pages through the stored text without dumping huge logs. The command is killed after timeout_seconds (default 30, max 300). The external-path check is a heuristic, not an OS sandbox. In no-sandbox mode (when the workspace sandbox was declined) no boundary is enforced: any cwd and any command run without approval and relative paths resolve against the current working directory."
 	if t.elevated {
-		description = "Elevated (unsandboxed) shell. In workspace mode each call first asks the user for approval; once approved, the command runs WITHOUT the workspace sandbox, the cwd boundary or the static external-path scan, so it may access any path and use any cwd just like shell in no-sandbox mode. It has the same command/cwd/timeout arguments and the same stdout/stderr capture, SQLite shell_logs logging, shell_log_id/read_shell_log paging, preview truncation, timeout, process-tree termination, context cancellation and sanitized child environment as shell. A rejected or unavailable approval does not start a process. In no-sandbox mode it runs directly without approval."
+		description = "Elevated (unsandboxed) shell. In workspace mode each call first asks the user for approval; once approved, the command runs WITHOUT the workspace sandbox, the cwd boundary or the static external-path scan, so it may access any path and use any cwd just like shell in no-sandbox mode. It has the same description/command/cwd/timeout_seconds/encoding arguments and the same stdout/stderr capture, encoding handling, SQLite shell_logs logging, shell_log_id/read_shell_log paging, preview truncation, timeout, process-tree termination, context cancellation and sanitized child environment as shell. A rejected or unavailable approval does not start a process. In no-sandbox mode it runs directly without approval."
 	}
 	return llm.ToolSpec{
 		Name:        t.toolName(),
@@ -219,6 +219,7 @@ type shellArgs struct {
 	Command        string `json:"command"`
 	Cwd            string `json:"cwd"`
 	TimeoutSeconds *int   `json:"timeout_seconds"`
+	Encoding       string `json:"encoding"`
 }
 
 // Execute validates args, asks for approval when the operation reaches outside
@@ -250,6 +251,13 @@ func (t *Tool) Execute(ctx context.Context, args json.RawMessage) (string, error
 	}
 	if strings.IndexByte(command, 0) >= 0 {
 		return "", errors.New("command contains a NUL byte")
+	}
+	enc, err := lookupOutputEncoding(in.Encoding)
+	if err != nil {
+		return "", err
+	}
+	if err := validateShellCommand(command, enc); err != nil {
+		return "", err
 	}
 
 	root, enforced, err := t.accessRoot()
@@ -306,7 +314,7 @@ func (t *Tool) Execute(ctx context.Context, args json.RawMessage) (string, error
 			return "", fmt.Errorf("sandbox denied: command appears to access paths outside workspace %q (%s); ordinary shell commands cannot run with obvious external access. Use shell_elevated to request user approval to run this command unsandboxed, or rewrite it to stay inside the workspace.", root, summarizeFindings(findings))
 		}
 	}
-	return t.run(ctx, cwd, command, timeout)
+	return t.run(ctx, cwd, command, timeout, enc)
 }
 
 // summarizeFindings caps the displayed reason so a token-heavy command does
@@ -390,7 +398,10 @@ func (b *limitedBuffer) Truncated() bool {
 // configured log sink before returning, including non-zero exits, timeouts,
 // capture truncation and caller cancellation. A caller cancellation still
 // returns ctx.Err().
-func (t *Tool) run(ctx context.Context, cwd, command string, timeout time.Duration) (string, error) {
+func (t *Tool) run(ctx context.Context, cwd, command string, timeout time.Duration, enc *outputEncoding) (string, error) {
+	if enc == nil {
+		enc = defaultOutputEncoding()
+	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -405,7 +416,7 @@ func (t *Tool) run(ctx context.Context, cwd, command string, timeout time.Durati
 	stdout.onOverflow = overflow
 	stderr.onOverflow = overflow
 
-	cmd := newShellCommand(command)
+	cmd := newShellCommand(command, enc)
 	cmd.Dir = cwd
 	cmd.Env = childenv.Sanitized(os.Environ(), nil)
 	cmd.Stdout = stdout
@@ -458,8 +469,11 @@ func (t *Tool) run(ctx context.Context, cwd, command string, timeout time.Durati
 		}
 	}
 
-	stdoutData := stdout.Bytes()
-	stderrData := stderr.Bytes()
+	// Decode captured bytes to UTF-8 before persisting or previewing them.
+	// The capture limit applies to the raw child-process bytes; invalid or
+	// cut-off multi-byte sequences are replaced rather than failing the call.
+	stdoutData := decodeCaptured(stdout.Bytes(), enc)
+	stderrData := decodeCaptured(stderr.Bytes(), enc)
 	captureTruncated := stdout.Truncated() || stderr.Truncated()
 
 	// Persist even when the caller cancelled: WithoutCancel detaches the save
@@ -490,6 +504,7 @@ func (t *Tool) run(ctx context.Context, cwd, command string, timeout time.Durati
 	default:
 		b.WriteString("timed_out: false\n")
 	}
+	fmt.Fprintf(&b, "encoding: %s\n", enc.Name)
 	if t.elevated {
 		b.WriteString("elevated: true\n")
 	}
@@ -521,10 +536,14 @@ func writeStreamPreview(b *strings.Builder, name string, data []byte, preview in
 	} else {
 		shown := data
 		if preview > 0 && len(shown) > preview {
-			shown = shown[:preview]
+			shown = utf8Prefix(shown, preview)
 		}
 		b.Write(shown)
-		if len(shown) > 0 && shown[len(shown)-1] != '\n' {
+		if len(shown) == 0 {
+			// Preview budget smaller than the first UTF-8 rune: keep the
+			// truncation note on its own line.
+			b.WriteByte('\n')
+		} else if shown[len(shown)-1] != '\n' {
 			b.WriteByte('\n')
 		}
 		if len(shown) < len(data) {
@@ -556,7 +575,7 @@ const shellSchema = `{
     },
     "command": {
       "type": "string",
-      "description": "Required. Command line to run (cmd.exe /d /s /c on Windows, /bin/sh -c elsewhere). It runs with the workspace root as cwd unless cwd is given. Commands that explicitly reference paths outside the workspace are rejected with a sandbox denied error; use shell_elevated to request approval to run unsandboxed. In no-sandbox mode no boundary is enforced."
+      "description": "Required. Command line to run. Windows: a Windows PowerShell 5.1 script executed via powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <base64 UTF-16LE>; use PowerShell syntax (for example Write-Output, Get-ChildItem, Set-Location, semicolon statement separators), not cmd.exe syntax. Elsewhere: /bin/sh -c. It runs with the workspace root as cwd unless cwd is given. Commands that explicitly reference paths outside the workspace are rejected with a sandbox denied error; use shell_elevated to request approval to run unsandboxed. In no-sandbox mode no boundary is enforced."
     },
     "cwd": {
       "type": "string",
@@ -565,6 +584,10 @@ const shellSchema = `{
     "timeout_seconds": {
       "type": "integer",
       "description": "Optional timeout in seconds, 1 to 300. Defaults to 30. On timeout the process tree is killed and partial output is returned."
+    },
+    "encoding": {
+      "type": "string",
+      "description": "Optional text encoding for the command's stdout and stderr bytes. Defaults to utf-8. Supported names and aliases include utf-8/utf8, utf-16le/utf16le/unicode, utf-16be, utf-32le, utf-32be, ascii/us-ascii, latin1/iso-8859-1, windows-1252, gbk/gb2312/cp936, gb18030, big5, shift_jis/sjis, euc-jp and euc-kr, plus common ISO-8859 and Windows code pages. On Windows PowerShell sets its console and output encoding before running the command; Go decodes the captured bytes on every platform. stdout/stderr stored in shell_logs and returned previews are always UTF-8. stdin is not encoded or decoded. Unsupported names fail before the command starts."
     }
   },
   "required": ["description", "command"],
@@ -580,7 +603,7 @@ const shellElevatedSchema = `{
     },
     "command": {
       "type": "string",
-      "description": "Required. Command line to run unsandboxed after user approval in workspace mode (cmd.exe /d /s /c on Windows, /bin/sh -c elsewhere). After approval it runs without the workspace boundary or static external-path scan, so it may access any path and use any cwd. In no-sandbox mode it runs directly without approval."
+      "description": "Required. Command line to run unsandboxed after user approval in workspace mode. Windows: a Windows PowerShell 5.1 script executed via powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <base64 UTF-16LE> (PowerShell syntax, not cmd.exe syntax); elsewhere: /bin/sh -c. After approval it runs without the workspace boundary or static external-path scan, so it may access any path and use any cwd. In no-sandbox mode it runs directly without approval."
     },
     "cwd": {
       "type": "string",
@@ -589,6 +612,10 @@ const shellElevatedSchema = `{
     "timeout_seconds": {
       "type": "integer",
       "description": "Optional timeout in seconds, 1 to 300. Defaults to 30. On timeout the process tree is killed and partial output is returned."
+    },
+    "encoding": {
+      "type": "string",
+      "description": "Optional text encoding for the command's stdout and stderr bytes. Defaults to utf-8. Supported names and aliases include utf-8/utf8, utf-16le/utf16le/unicode, utf-16be, utf-32le, utf-32be, ascii/us-ascii, latin1/iso-8859-1, windows-1252, gbk/gb2312/cp936, gb18030, big5, shift_jis/sjis, euc-jp and euc-kr, plus common ISO-8859 and Windows code pages. On Windows PowerShell sets its console and output encoding before running the command; Go decodes the captured bytes on every platform. stdout/stderr stored in shell_logs and returned previews are always UTF-8. stdin is not encoded or decoded. Unsupported names fail before the command starts."
     }
   },
   "required": ["description", "command"],

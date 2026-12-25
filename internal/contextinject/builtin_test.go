@@ -15,7 +15,7 @@ import (
 var builtinTestNow = time.Date(2026, 12, 24, 21, 53, 9, 0, time.FixedZone("Asia/Shanghai", 8*60*60))
 
 func workspaceEnv(root string) Env {
-	return Env{OS: "windows", Arch: "amd64", Workspace: root, Cwd: root, Shell: "cmd.exe /d /s /c", SandboxMode: "workspace"}
+	return Env{OS: "windows", Arch: "amd64", Workspace: root, Cwd: root, Shell: DefaultShell("windows"), SandboxMode: "workspace"}
 }
 
 func runBuiltins(t *testing.T, env Env, opts BuiltinOptions, now time.Time) Result {
@@ -52,7 +52,7 @@ func TestBuiltinRuntimeContextModes(t *testing.T) {
 	for _, want := range []string{
 		"OS / architecture: windows/amd64",
 		"Working directory: " + root,
-		"Shell used by the shell tool: cmd.exe /d /s /c",
+		"Shell used by the shell tool: " + DefaultShell("windows"),
 		"Workspace sandbox: workspace (enforced) at " + root,
 		"Ordinary file, search and shell tools run freely inside this root without approval",
 		"targets outside it are denied by the sandbox",
@@ -477,7 +477,7 @@ func TestBuiltinSkillCatalog(t *testing.T) {
 	extras := t.TempDir()
 	writeTestFile(t, filepath.Join(extras, "one", "SKILL.md"), "---\nname: one\ndescription: First extra skill\n---\nEXTRA_BODY\n")
 	writeTestFile(t, filepath.Join(extras, "two", "SKILL.md"), "---\nname: two\ndescription: Second extra skill\n---\nEXTRA_BODY\n")
-	extraEnv := Env{OS: "windows", Arch: "amd64", Cwd: extras, Shell: "cmd.exe /d /s /c", SandboxMode: "none", Tools: []string{}}
+	extraEnv := Env{OS: "windows", Arch: "amd64", Cwd: extras, Shell: DefaultShell("windows"), SandboxMode: "none", Tools: []string{}}
 	extraRes := runBuiltins(t, extraEnv, BuiltinOptions{SkillRoots: []string{extras}, MaxSkills: 1}, builtinTestNow)
 	extraBlocks := blocksOfKind(extraRes.Blocks, KindSkillCatalog)
 	if len(extraBlocks) != 1 || !strings.Contains(extraBlocks[0].Text, "- one: First extra skill") || strings.Contains(extraBlocks[0].Text, "- two:") || !strings.Contains(extraBlocks[0].Text, "1 more skills not listed") {
