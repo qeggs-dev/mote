@@ -1,6 +1,6 @@
 # 工具：文件、搜索、shell 日志、记忆与子代理
 
-Workspace 沙盒有三种状态：`workspace`（显式有效 `--workspace DIR` 或用户同意建立，规范化为绝对且解析 symlink 的目录）、`pending`（未设置/无效且未持久同意，第一次文件/shell/搜索工具调用前先询问）、`none`（用户拒绝后进入 **no-sandbox 模式**：无边界、无路径审批）。父 Agent 的 registry 注册 **25 个工具**：13 个普通沙盒工具 + 7 个 elevated 提权工具 + 5 个任务控制工具（下表）——
+Workspace 沙盒有三种状态：`workspace`（显式有效 `--workspace DIR` 或用户同意建立，规范化为绝对且解析 symlink 的目录）、`pending`（未设置/无效且未持久同意，第一次文件/shell/搜索工具调用前先询问）、`none`（用户拒绝后进入 **no-sandbox 模式**：无边界、无路径审批）。父 Agent 的 registry 注册 **26 个工具**：14 个普通工具（含 `title`）+ 7 个 elevated 提权工具 + 5 个任务控制工具（下表）——
 
 | 工具 | 必需参数 | 可选参数 | 行为 |
 |---|---|---|---|
@@ -17,11 +17,28 @@ Workspace 沙盒有三种状态：`workspace`（显式有效 `--workspace DIR` �
 | `memory_read` | `description`、`id` | — | 返回一条记忆的完整内容、tags 与时间 |
 | `memory_list` | `description` | `limit`（默认 20，最大 50） | 按最新在前列出 id、tags、时间与摘要 |
 | `subagent` | `description`、`prompt` | `name` | 委派独立子 session 同步执行；见 [subagent.md](subagent.md) |
+| `title` | `description`、`title` | — | 修改当前会话标题（仅当前 Host 绑定的 session；见下文） |
 | `async_run` | `description`、`tool`、`arguments` | — | 把任一正常工具作为后台任务提交，立刻返回 `task_id`；不能以任务控制工具为 target；见 [tasks.md](tasks.md) |
 | `wait_task` | `description`、`task_id` | `timeout_seconds`（1..600，默认 30） | 阻塞等待后台任务完成并返回目标结果/错误；超时返回仍 running；见 [tasks.md](tasks.md) |
 | `task_status` | `description`、`task_id` | — | 非阻塞任务状态与有界摘要 |
 | `task_list` | `description` | `session_id`、`limit`（默认 20，最大 100） | 列出 Host 内存中保留的任务（最新在前） |
 | `cancel_task` | `description`、`task_id` | — | 取消 queued/running 任务；终态为 no-op |
+
+### title：修改当前会话标题
+
+`title` 是父 Agent registry 的 26 个工具之一（普通工具，不需要沙盒审批；不新增 schema 或 `session_log` 事件类型）。schema `additionalProperties:false`，`required` 为 `description`、`title`：
+
+| 参数 | 必填 | 规则 |
+|---|---|---|
+| `description` | 是 | 沿用统一规则：trim 后非空、单行无控制字符、最多 500 字符 |
+| `title` | 是 | 字符串；先拒绝任何 Unicode 控制字符（含首尾换行/制表），再 `TrimSpace` 后非空、按 rune 计最多 120 字符 |
+
+- 先对原始输入逐个 rune 检查：换行 `\n`、回车 `\r`、制表符 `\t`、NUL 等任何 Unicode 控制字符都**严格拒绝**（包括标题首尾的换行/制表，不做折叠或规范化）。通过后再 `TrimSpace` 去掉首尾普通空白（含 Unicode 空白），要求非空；`title` 恰好 120 个 rune 可以接受，121 个拒绝。
+- 明确英文校验错误（均作为普通工具 error，由 Agent 变成带 `Purpose:` 的 `is_error` tool 结果，数据库不变）：缺省/`null` → `title is required and must be a non-empty string`；JSON 非字符串 → `title must be a string`；trim 后为空 → `title must not be empty`；控制字符 → `title must be a single line without control characters`；超长 → `title must be at most 120 characters`；顶层参数不是对象 → `invalid arguments: ...`。`description` 校验先于标题。
+- **只能改当前会话**：Host 在 `buildAgent` 里用 `title.New(a.store, sessionID)` 把本回合的 session id 闭包绑定到工具，schema 没有 `session_id` 参数；模型即使传入同名额外字段也会被忽略，不能指定其他 session。子代理只注册四个普通文件工具，不暴露 `title`；其 `tool-guidance` 也不出现标题引导。
+- 也支持 `async_run(tool:"title", arguments:{"description":"…","title":"…"})` 与 `wait_task`：任务使用的是发起回合 registry 中绑定该 session 的同一个工具；后台提交用 `context.WithoutCancel` 保留上下文值，并且闭包不依赖 HTTP 请求或回合是否仍存活，因此排队到原回合结束之后执行的标题任务仍只改**发起它的**会话。
+- Store 层 `UpdateSessionTitle(ctx, id, title)`（`RenameSession` 保留为同一校验的兼容别名）重复执行相同的 trim / 非空 / 单行 / 120 rune 校验：空或非法返回 `BAD_REQUEST`，session 不存在返回 `NOT_FOUND`；成功同时更新 `sessions.title` 与 `sessions.updated_at`（UTC RFC3339Nano，沿用 `nowStamp`，与 `CreateSession` / `AppendLog` 一致）。
+- 成功结果文本为 `Session title updated to: <规范化后的标题>`（Agent 在上方加 `Purpose:` 行）。`GET /api/v1/sessions` 与 Host `GET /api/ui/sessions` 直接读取 Store，新标题与更新后的排序立即生效；WebUI 在发送完成（流式 `done` 与非流式响应）后自动刷新侧栏，无需 reload，CLI `/sessions` 下次读取也会显示新标题。
 
 ### elevated 提权路线（无沙箱、审批后功能相同）
 
@@ -37,15 +54,15 @@ Workspace 沙盒有三种状态：`workspace`（显式有效 `--workspace DIR` �
 | `grep_elevated` | `grep` | 批准后以任意外部起点搜内容，跳过/限制规则相同 |
 | `shell_elevated` | `shell` | 批准后无边界、任意 cwd、任意命令运行，不跑外部扫描；输出/日志/超时/取消与 `shell` 相同，结果多一行 `elevated: true` |
 
-**子代理**的 registry 仍然只有四个普通文件工具（`list_dir`、`read_file`、`write_file`、`edit_file`，自动带有新的分片参数），**不提供任何 elevated 工具**，也不含 `shell`、`glob`/`grep`、`read_shell_log`、`memory_*` 与 `subagent`；因此子代理被 Workspace 沙盒限制（越界只会得到 sandbox denied，无法提权）。父 Agent 的完整工具集在 `internal/host/api.go` 的 `buildAgent` 组装；搜索在 `internal/tools/search`，记忆在 `internal/tools/memory`，`read_shell_log` 在 `internal/tools/shell/logtool.go`。
+**子代理**的 registry 仍然只有四个普通文件工具（`list_dir`、`read_file`、`write_file`、`edit_file`，自动带有新的分片参数），**不提供任何 elevated 工具**，也不含 `shell`、`glob`/`grep`、`read_shell_log`、`memory_*`、`subagent` 与 `title`；因此子代理被 Workspace 沙盒限制（越界只会得到 sandbox denied，无法提权），也不能修改任何会话标题。父 Agent 的完整工具集在 `internal/host/api.go` 的 `buildAgent` 组装；搜索在 `internal/tools/search`，记忆在 `internal/tools/memory`，`read_shell_log` 在 `internal/tools/shell/logtool.go`，`title` 在 `internal/tools/title`。
 
 所有工具的名字、英文描述与 JSON Schema 都由 `Definition()` 暴露给模型；所有 schema 都是 `additionalProperties:false`。参数 JSON 的字段名与上表一致（`old_text`、`new_text`、`replace_all`、`case_sensitive`、`timeout_seconds` 等为 snake_case）。
 
-工具使用规则（`description` 必填、workspace 普通沙盒/直接拒绝 vs `*_elevated` 审批后无沙箱、`async_run`/`wait_task`、`read_shell_log`、`subagent` 等）现在由每次请求的上下文注入 `tool-guidance` 提供，并只描述本次真正提供的工具（子代理仅四个普通文件工具时不会看到 async_run/memory 或 elevated 提示，只看到普通工具的 sandbox denied 规则）；记忆工具的使用提示在 `memory-guidance`。`defaultSystemPrompt` 只保留角色/工作方式，自定义 `system_prompt` 也原样使用。注入的契约、优先级与安全边界见 [context-injection.md](context-injection.md)。
+工具使用规则（`description` 必填、workspace 普通沙盒/直接拒绝 vs `*_elevated` 审批后无沙箱、`async_run`/`wait_task`、`read_shell_log`、`subagent`、`title` 等）现在由每次请求的上下文注入 `tool-guidance` 提供，并只描述本次真正提供的工具（父 Agent 提供 `title` 时会提示在会话主题清楚后设置简洁、有辨识度的标题；子代理仅四个普通文件工具时不会看到 `async_run`/memory、`title` 或 elevated 提示，只看到普通工具的 sandbox denied 规则）；记忆工具的使用提示在 `memory-guidance`。`defaultSystemPrompt` 只保留角色/工作方式，自定义 `system_prompt` 也原样使用。注入的契约、优先级与安全边界见 [context-injection.md](context-injection.md)。
 
 ## 必填操作描述（`description`）
 
-每个工具调用都必须带非空的 `description` 字符串，用来说明**这次调用要做什么/为什么需要它**（用户规则 R-005）。所有 25 个工具（含 7 个 elevated）的 schema 都把 `description` 列入 `required`，并在 `Execute` 的任何副作用之前用 `internal/tool.RequireDescription` 校验：`strings.TrimSpace` 后非空；不得含任何 Unicode 控制字符（换行、制表符、NUL 等）；按 rune 计最多 500 字符。失败返回英文错误（`description is required` / `description must be a single line without control characters` / `description must be at most 500 characters`）。
+每个工具调用都必须带非空的 `description` 字符串，用来说明**这次调用要做什么/为什么需要它**（用户规则 R-005）。所有 26 个工具（含 7 个 elevated 与 `title`）的 schema 都把 `description` 列入 `required`，并在 `Execute` 的任何副作用之前用 `internal/tool.RequireDescription` 校验：`strings.TrimSpace` 后非空；不得含任何 Unicode 控制字符（换行、制表符、NUL 等）；按 rune 计最多 500 字符。失败返回英文错误（`description is required` / `description must be a single line without control characters` / `description must be at most 500 characters`）。
 
 Agent 对带有效 `description` 的工具调用，在模型可见的工具结果前加一行 `Purpose: <description>`（成功和工具执行错误都带；description 无效/缺失时只有 error）。该行进入下一轮模型历史与 append-only 会话日志的 `tool/result.content`。UI 折叠摘要直接展示该描述。
 

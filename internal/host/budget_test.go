@@ -94,7 +94,7 @@ func TestInvalidContextBudgetEnvReturnsConfigurationRequired(t *testing.T) {
 // tools-free summary call, persist a Compaction boundary, and continue.
 func TestHostBuildAgentUsesCompactionBudgetFromEnv(t *testing.T) {
 	t.Setenv(envContextLimitTokens, "30000")
-	// The stage-15 toolset (25 tools with elevated schemas) raises the baseline
+	// The stage-15 toolset (26 tools with elevated schemas and title) raises the baseline
 	// prompt estimate, so this calibrated threshold sits above the initial
 	// estimate and below the first provider-reported usage.
 	t.Setenv(envCompactAfterTokens, "16000")

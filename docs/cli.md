@@ -121,6 +121,8 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
   CHAT/COMMAND 路由、状态行提示、输入占位符、flash 消息、NORMAL 冒号命令帮助、快捷键
   面板（标题/分组/说明/滚动提示）、审批卡片与 y/yes n/no 提示、streaming live
   （Streaming/Thinking/压缩/工具运行中 完成 出错）、错误前缀、sandbox 说明等。
+- 会话分页的条目/页脚/页码与索引错误（`cmd.sessions.item`/`footer`/`invalidPage`/
+  `pageOutOfRange`、`cmd.use.indexOutOfRange`）、帮助与 `?` 面板的翻页说明同样覆盖全部 12 个 locale。
 - 未翻译：模型回复与推理正文、工具名/参数/结果、用户输入、AGENTS/上下文、命令名、
   `--flag` 名、`INSERT`/`NORMAL`/`CHAT`/`COMMAND`/`APPROVAL` 等模式 token、
   `docs/cli.md` 等路径。中文文案作为 `zh-CN` 目录保留（旧中文默认值即 zh-CN 翻译）。
@@ -222,7 +224,8 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
 ## 斜杠命令与补全
 
 - 所有原有命令继续工作：/status、/version、/config [show]、/config set ...、
-  /sessions、/new [title]、/use SESSION-ID、/history、/export [file]、/help、/quit、/exit。
+  /sessions [page|next|prev]、/new [title]、/use SESSION-ID | INDEX、/history、/export [file]、
+  /help、/quit、/exit。
   /help 仍打印命令表和交互快捷键摘要；未知命令仍返回错误行。
   /export 是新增命令，与 NORMAL 的 :export 走同一条 apiclient.ExportSession 路径。
 - 在同一个输入框里：提交前 TrimSpace，然后**首字符是 /** 就调用
@@ -239,6 +242,29 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
 - 命令历史与对话共用一份内存历史（最多 500 条，连续相同只记一次）。提交过的
   斜杠命令也可以按 Up 找回。
 
+### 会话分页与 /use 索引
+
+- `/sessions` 每次固定显示 10 条，并记住当前页（每个 CLI 进程的 `repl` 各自维护，默认第 1 页）。
+  - `/sessions`：重显当前页；
+  - `/sessions N`：切到第 N 页（1-based）；`/sessions next`、`/sessions prev`（也接受 `previous`）
+    前后翻一页；参数首尾空白忽略，`next`/`prev` 不区分大小写；
+  - 非法（非数字或非 next/prev，如 `abc`、`0`、`-1`）或越界的页码/翻页在 transcript 的 error 行
+    （经典行模式写 stderr）给出本地化错误，且**保持原页不变**；
+  - 会话列表缩短时无参 `/sessions` 会把当前页夹到最后一页；`/new` 插入新会话后，下次列表/索引
+    仍按 Host 返回的最新列表重新计算当前页（不缓存旧条目）。
+- 每个条目形如 `<标记> <SID> [<当前页内编号>]  <标题>  <更新时间>`：标记 `*` 是当前会话、
+  空格是其他会话；编号在每个页内从 1 开始（最多 10）。页脚显示当前页/总页数/总会话数以及
+  `/sessions <page> | next | prev` 和 `/use <index>` 提示；全部可见文案走 12 个 locale。
+- `/use` 参数规则（先 TrimSpace）：
+  - `ses_...` 等完整会话 ID：与旧版完全相同；
+  - 纯数字 `N` 或 `#N`：选择**当前页**第 N 个会话（1-based，即列表中方括号里的编号）；
+  - `N` 越界（含 `0`、超过当前页条目数）返回本地化 usage 错误，且不切换当前会话；非纯数字
+    参数仍按会话 ID 处理（由 Host 报 not found）；`/use` 无参数仍是 usage 提示；
+  - 切页后编号以该页为准：例如 12 个会话时 `/sessions 2` 后 `/use 1` 选中 `ses_11`，
+    `/use #2` 选中 `ses_12`；`/use 11` 在第 1 页或第 2 页都越界（每页最多 10 条）。
+- NORMAL 的 `:sessions [page|next|prev]` 与 `:use SESSION-ID|#N` 走同一条 `repl.command` 路径；
+  TUI、经典逐行与 `--cli-mode=ansi` 共用同一分页状态与编号规则。
+
 ## NORMAL 的 “:” 命令
 
 在 NORMAL 按 `:` 打开底部命令输入（前缀 `:` 可见，路由标签为 COMMAND）；Enter 执行、
@@ -248,9 +274,9 @@ Ctrl+A/E/K/U/W/Y 也可编辑。命令名不区分大小写；输入里前导的
 
 | 命令 | 作用 |
 | --- | --- |
-| `:sessions` | 列出会话（当前会话带 *） |
+| `:sessions [page\|next\|prev]` | 分页列出会话（每页 10 条，当前会话带 *；无参重显当前页，见「会话分页与 /use 索引」） |
 | `:new [title]` | 新建并选中会话 |
-| `:use ID` | 切换到现有会话 |
+| `:use SESSION-ID \| #N` | 切换到现有会话：完整 SID，或当前页第 N 个（1-based；`N`/`#N` 均可） |
 | `:history` | 用 WebUI 式 transcript 重放当前会话（工具条目折叠；重复执行按 call id 复用编号与展开状态）。INSERT 里的 /history 仍保留旧的摘要行格式 |
 | `:export [file]` | 通过 apiclient.ExportSession 导出 Session Log JSON；无参数时写到当前目录的 `mote-session-<id>.json`，并在 transcript 打印保存路径；路径可带空格（首尾引号可选） |
 | `:config` / `:config set ...` | 同 /config：显示 base_url/model/api_key_set（不回显 API Key），也可设置配置 |
@@ -299,7 +325,7 @@ ToolCallID 对应的 tool 结果合成一个工具条目；assistant 文本按�
 ## Markdown 渲染（assistant 文本）
 
 交互式 transcript 中，assistant/model 的普通文本（实时回复与 :history 回放）会经纯 Go
-Markdown → ANSI SGR 渲染；用户回显、命令输出、工具参数/结果、错误与面板保持原样式。
+Markdown → ANSI SGR 渲染（包含 GFM 表格）；用户回显、命令输出、工具参数/结果、错误与面板保持原样式。
 非 TTY 与 --cli-vim=false 的逐行模式仍是纯文本，不输出任何 ANSI。
 
 | Markdown | 渲染 |
@@ -314,6 +340,7 @@ Markdown → ANSI SGR 渲染；用户回显、命令输出、工具参数/结果
 | `> ` 引用 | 青色 `│ ` 前缀（多级 >> 重复），文字 dim；内容按行内 Markdown 渲染 |
 | `[text](url)` / `![alt](url)` / `<url>` | 链接文字青色下划线，后接可读的 ` (url)`；不生成 OSC 8 超链接 |
 | `---` / `***` / `___` 分隔线 | 按当前宽度输出整行 dim 的 ─ |
+| GFM 表格（表头 + 分隔行 + 数据行） | Unicode box-drawing 制表符边框、对齐与单元格内联 Markdown，详见「GFM 表格」 |
 | 段落 / 空行 / 删除线 | 保留分行与空行并按宽度折行；`~~删除线~~` 用 SGR 9；未闭合的强调、代码或链接按字面显示 |
 
 - 安全：模型文本先逐行做显示清理（ESC 与 C0/C1/DEL 控制字符替换为空格、tab 展开为
@@ -327,7 +354,35 @@ Markdown → ANSI SGR 渲染；用户回显、命令输出、工具参数/结果
   `NO_COLOR` 非空时只去掉颜色代码（如 36/35），保留粗体、下划线等结构属性。
 - :history 回放同样渲染 Markdown，正文前用 dim 的 `[assistant]` 标签行分隔；
   INSERT 中的旧 /history 仍保持纯文本摘要格式。
-- 实现全部在 `internal/clientcli/markdown.go`，不引入任何外部依赖。
+- 实现全部在 `internal/clientcli/markdown.go` 与 `markdown_table.go`，不引入任何外部依赖。
+
+### GFM 表格
+
+- 识别：连续的「表头行 + 分隔行 + 若干数据行」。表头行至少有一个未转义的 `|`，分隔行每列
+  匹配 `:?-{3,}:?`（`-` 至少 3 个）且列数与表头一致，否则**不算表格**（按普通段落渲染原
+  Markdown）。外边框管道可省略；`\|` 不拆分列（单元格内显示 `|`，代码段内的 `\|` 也按 GFM
+  变为 `|`）；空行或其他块级结构结束表格。
+- 单元格：按已有行内 Markdown 渲染（粗体/斜体/删除线/行内代码/链接等），表头加粗青色；
+  `:---` 左对齐、`:---:` 居中、`---:` 右对齐（无冒号默认左对齐）。数据行缺列补空单元格，
+  多出的列忽略；空单元格、空列、纯空白行都能正常渲染边框。
+- 外观：`┌─┬─┐` 顶边、`│` 行/列边、`├─┼─┤` 表头分隔、`└─┴─┘` 底边；每列内容左右各留 1 个
+  空格 padding。交互输出不会残留原始的 `|` 或 `---` 分隔行。边框 dim、表头加粗青色，不引入
+  背景色；`NO_COLOR` 只去掉颜色。
+- 宽度/高度：列宽按 `displayWidth` 计算（CJK 双宽；ANSI SGR 不计宽，所有测量基于
+  `renderedLog.text` 纯文本）。先算自然列宽；若 `sum(自然列宽) + 3*列数 + 1 > width`
+  （`3*列数+1` 是每列左右 padding 与边框），从最宽的列开始逐格压缩（列内容宽度下限 2），
+  再把单元格按词边界/CJK 字符边界折行；超过整列宽度的无空格长串按字符强制折行，不截断内容。
+  每个逻辑行的 rowHeight = 该行所有单元格折行后的最大行数；在 rowHeight 个物理行里重复画出
+  左右 `│` 与列分隔 `│`，每格按对齐补空格。同一次渲染的每条表格行 displayWidth 相同且
+  `<= width`；多出来的物理行就是同一逻辑行折到下方继续画。
+- 降级：当每列压到最小内容宽度 2 仍放不下（`sum(min(自然列宽,2)) + 3*列数 + 1 > width`，
+  例如宽 24 放 5 个较宽的列）时，不输出框线表格，而是把原始 Markdown 行按宽度折成纯文本
+  （保留原始 `|`/`---`，每行仍 `<= width`，内容不丢）。自然列宽本来就能放下的窄表格不会降级。
+- 集成：表格只在交互 TUI 的 assistant/history Markdown 中渲染。`logView` 按当前宽度重新
+  渲染（窗口缩放自动重排，行数、滚动与 PageUp/PageDown 按物理行计算）；流式回复的 live 区块
+  在完成前仍是普通文本，回合结束写入 log 后渲染成表格；`--cli-mode=ansi`、非 TTY 与管道
+  保持原始 Markdown 文本，不输出 ANSI 或 box-drawing 表格。
+- `:history` 回放同样渲染表格；INSERT 中的旧 `/history` 仍为纯文本摘要。
 
 
 ## NORMAL 模态（类 Vim 键位）
@@ -442,7 +497,8 @@ CLI 启动时从 `GET /api/v1/config` 读取 `streaming`（默认 true）存入 
 - 终端尺寸每 120ms 轮询一次（只在变化时重绘）；不主动监听 SIGWINCH。窗口缩放后
   自动重新折行。
 - 不支持鼠标、剪贴板图片、行内图片、语言级代码语法高亮（Markdown 代码块只做整体着色）；
-  不提供 /terminal-setup。Markdown 未实现表格、脚注、引用式链接、HTML 渲染与图片加载。
+  不提供 /terminal-setup。CLI 交互 Markdown 已支持 GFM 表格（见「GFM 表格」），但仍未实现
+  脚注、引用式链接、HTML 渲染与图片加载；WebUI 的 Markdown 表格支持不在本 CLI 改动范围内。
 - 不使用任何外部 TUI 库；仅用标准库和 go.mod 中已有的 golang.org/x/sys
   （Windows 控制台模式、Linux termios/ioctl）。Windows 需要支持 VT 的控制台
   （Windows 10+ / Windows Terminal）；Linux 为 termios 原始模式。

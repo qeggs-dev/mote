@@ -293,7 +293,7 @@ func TestBuiltinTimeContextUsesInjectedClock(t *testing.T) {
 
 func TestBuiltinGuidanceFollowsOfferedTools(t *testing.T) {
 	root := t.TempDir()
-	parentTools := []string{"list_dir", "read_file", "write_file", "edit_file", "shell", "read_shell_log", "glob", "grep", "memory_write", "memory_search", "memory_read", "memory_list", "subagent", "async_run", "wait_task", "task_status", "task_list", "cancel_task", "list_dir_elevated", "read_file_elevated", "write_file_elevated", "edit_file_elevated", "glob_elevated", "grep_elevated", "shell_elevated"}
+	parentTools := []string{"list_dir", "read_file", "write_file", "edit_file", "shell", "read_shell_log", "glob", "grep", "memory_write", "memory_search", "memory_read", "memory_list", "subagent", "title", "async_run", "wait_task", "task_status", "task_list", "cancel_task", "list_dir_elevated", "read_file_elevated", "write_file_elevated", "edit_file_elevated", "glob_elevated", "grep_elevated", "shell_elevated"}
 	childTools := []string{"list_dir", "read_file", "write_file", "edit_file"}
 	run := func(tools []string) Result {
 		env := workspaceEnv(root)
@@ -309,7 +309,7 @@ func TestBuiltinGuidanceFollowsOfferedTools(t *testing.T) {
 	}
 	parent := run(parentTools)
 	toolText := textOf(parent, KindToolGuidance)
-	for _, want := range []string{"description", "500 characters", "Purpose: <description>", "async_run", "wait_task", "read_shell_log", "subagent", "Workspace boundary", "sandbox denied", "Elevated tools", "list_dir_elevated", "read_file_elevated", "write_file_elevated", "edit_file_elevated", "glob_elevated", "grep_elevated", "shell_elevated", "approval", "Never reveal or exfiltrate secrets"} {
+	for _, want := range []string{"description", "500 characters", "Purpose: <description>", "async_run", "wait_task", "read_shell_log", "subagent", "title tool", "concise, recognizable title", "120 characters", "Workspace boundary", "sandbox denied", "Elevated tools", "list_dir_elevated", "read_file_elevated", "write_file_elevated", "edit_file_elevated", "glob_elevated", "grep_elevated", "shell_elevated", "approval", "Never reveal or exfiltrate secrets"} {
 		if !strings.Contains(toolText, want) {
 			t.Errorf("parent tool guidance missing %q:\n%s", want, toolText)
 		}
@@ -329,7 +329,7 @@ func TestBuiltinGuidanceFollowsOfferedTools(t *testing.T) {
 	if !strings.Contains(childToolText, "description") || !strings.Contains(childToolText, "read_file") {
 		t.Fatalf("child tool guidance missing file-tool section:\n%s", childToolText)
 	}
-	for _, unwanted := range []string{"async_run", "memory_write", "read_shell_log", "subagent"} {
+	for _, unwanted := range []string{"async_run", "memory_write", "read_shell_log", "subagent", "title tool"} {
 		if strings.Contains(childToolText, unwanted) {
 			t.Errorf("child (file tools only) guidance mentions %q:\n%s", unwanted, childToolText)
 		}
@@ -341,6 +341,19 @@ func TestBuiltinGuidanceFollowsOfferedTools(t *testing.T) {
 	}
 	if len(blocksOfKind(child.Blocks, KindMemoryGuidance)) != 0 {
 		t.Fatal("child without memory tools received memory guidance")
+	}
+	// A tools list containing only title gets just the title guidance, never
+	// file/subagent/task/elevated sections. This is the exact set a session with
+	// no other tools would see.
+	onlyTitle := run([]string{"title"})
+	onlyTitleText := textOf(onlyTitle, KindToolGuidance)
+	if !strings.Contains(onlyTitleText, "title tool") || !strings.Contains(onlyTitleText, "concise, recognizable title") || !strings.Contains(onlyTitleText, "120 characters") {
+		t.Fatalf("title-only guidance missing title section:\n%s", onlyTitleText)
+	}
+	for _, unwanted := range []string{"async_run", "subagent", "read_shell_log", "Workspace boundary", "shell_elevated"} {
+		if strings.Contains(onlyTitleText, unwanted) {
+			t.Errorf("title-only guidance mentions unavailable %q:\n%s", unwanted, onlyTitleText)
+		}
 	}
 
 	empty := run([]string{})

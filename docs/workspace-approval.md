@@ -112,7 +112,7 @@ type Approver interface {
 
 ## shell / shell_elevated 工具（`internal/tools/shell`）
 
-模型可见工具名 `shell`（普通）与 `shell_elevated`（显式提权）。**父 Agent** 的 registry 现在有 25 个工具：13 个普通工具（四个文件工具 + `shell` + `read_shell_log` + `glob` + `grep` + `memory_write` + `memory_search` + `memory_read` + `memory_list` + `subagent`）+ 7 个 elevated（三个搜索/文件域外的普通文件工具对应四个 + `glob_elevated`/`grep_elevated`/`shell_elevated`）+ 5 个任务控制工具（`async_run`/`wait_task`/`task_status`/`task_list`/`cancel_task`，见 [tasks.md](tasks.md)）；子代理仍只有四个普通文件工具。新工具的越界审批与日志/记忆语义见 [tools.md](tools.md) 与 [memory.md](memory.md)。
+模型可见工具名 `shell`（普通）与 `shell_elevated`（显式提权）。**父 Agent** 的 registry 现在有 26 个工具：14 个普通工具（四个文件工具 + `shell` + `read_shell_log` + `glob` + `grep` + `memory_write` + `memory_search` + `memory_read` + `memory_list` + `subagent` + 仅绑定当前 session 的 `title`）+ 7 个 elevated（三个搜索/文件域外的普通文件工具对应四个 + `glob_elevated`/`grep_elevated`/`shell_elevated`）+ 5 个任务控制工具（`async_run`/`wait_task`/`task_status`/`task_list`/`cancel_task`，见 [tasks.md](tasks.md)）；子代理仍只有四个普通文件工具。新工具的越界审批与日志/记忆语义见 [tools.md](tools.md) 与 [memory.md](memory.md)。`title` 不是 workspace-scoped 工具，不触发沙盒 consent 或提权审批；它只改 Host 绑定的当前会话标题，子代理仍只有四个普通文件工具，不提供 `title`。
 
 ### 参数（schema：required、additionalProperties=false、英文参数说明）
 

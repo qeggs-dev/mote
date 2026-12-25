@@ -247,7 +247,7 @@ func TestHostWiresSearchChunkMemoryAndShellLogTools(t *testing.T) {
 	}
 	allNames := []string{
 		"list_dir", "read_file", "write_file", "edit_file", "glob", "grep", "shell", "read_shell_log",
-		"memory_write", "memory_search", "memory_read", "memory_list", "subagent",
+		"memory_write", "memory_search", "memory_read", "memory_list", "subagent", "title",
 		"async_run", "wait_task", "task_status", "task_list", "cancel_task",
 		"list_dir_elevated", "read_file_elevated", "write_file_elevated", "edit_file_elevated",
 		"glob_elevated", "grep_elevated", "shell_elevated",

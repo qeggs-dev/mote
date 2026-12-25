@@ -62,8 +62,9 @@ func TestApprovalMarkupAndCSS(t *testing.T) {
 }
 
 // TestApprovalRuntimeDOM re-runs the shared WebUI DOM harness and requires the
-// two approval scenarios (approve/reject flow, stale conflict + retryable
-// error + transient poll failure) to have executed against the real app.js.
+// approval scenarios (approve/reject flow, stale conflict + retryable error +
+// transient poll failure, approval while streaming) plus the post-send sidebar
+// title refresh scenario to have executed against the real app.js.
 func TestApprovalRuntimeDOM(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -81,7 +82,7 @@ func TestApprovalRuntimeDOM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("node approval harness failed: %v\n%s", err, out)
 	}
-	for _, want := range []string{"testApprovalCardApproveReject ok", "testApprovalStaleConflictAndRetryableError ok", "testStreamingWithApprovalCoexist ok", `"scenarios":15`} {
+	for _, want := range []string{"testApprovalCardApproveReject ok", "testApprovalStaleConflictAndRetryableError ok", "testStreamingWithApprovalCoexist ok", "testSendRefreshesSessionTitleInSidebar ok", `"scenarios":16`} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("approval DOM harness output missing %q:\n%s", want, out)
 		}

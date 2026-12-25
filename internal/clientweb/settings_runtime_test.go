@@ -1634,12 +1634,20 @@ async function testStreamingWithApprovalCoexist() {
   await waitRounds(2);
   assert.equal(findClass(liveNode(env), 'live-content').textContent, 'before approval after approval');
 
+  svc.sessions[0].title = 'Renamed after approved stream';
+  svc.sessions[0].updated_at = '2026-01-05T08:09:10Z';
   sc.push(sseFrame({ type: 'done', response: { content: 'approved result', steps: 1, tool_calls: 0, usage: {}, messages: [], entries: copy(finalEntries) } }));
   await waitRounds(16);
   assert.equal(env.mote.state.sending, false);
   assert.equal(env.mote.state.live, null);
   assert.equal(liveNode(env), null);
   assert.ok(els.messages.textContent.indexOf('approved result') !== -1);
+  assert.equal(env.mote.state.currentId, 'sess-1');
+  assert.equal(env.mote.state.approval, null);
+  assert.equal(els.approvalCard.hidden, true);
+  assert.equal(env.mote.state.sessions[0].title, 'Renamed after approved stream');
+  assert.ok(els.sessionList.textContent.indexOf('Renamed after approved stream') !== -1, 'post-approval streaming done must refresh the sidebar title');
+  assert.equal(els.sessionList.textContent.indexOf('First session'), -1);
   console.log('testStreamingWithApprovalCoexist ok');
 }
 
@@ -2105,6 +2113,125 @@ async function testMarkdownStreamingAndDoneConvergence() {
   console.log('testMarkdownStreamingAndDoneConvergence ok');
 }
 
+async function testSendRefreshesSessionTitleInSidebar() {
+  function sidebarTitles(env) {
+    const out = [];
+    function walk(n) {
+      if (!n) { return; }
+      if (hasClass(n, 'session-title')) { out.push(n.textContent); }
+      const kids = n.children || [];
+      for (let i = 0; i < kids.length; i++) { walk(kids[i]); }
+    }
+    walk(env.els.sessionList);
+    return out;
+  }
+  function activeSessionButton(env) {
+    const items = env.els.sessionList.children;
+    for (let i = 0; i < items.length; i++) {
+      const btn = items[i].children && items[i].children[0];
+      if (btn && hasClass(btn, 'session-item') && hasClass(btn, 'active')) { return btn; }
+    }
+    return null;
+  }
+
+  // 1) Non-streaming send: the Host title tool has already changed svc.sessions;
+  // only the GET /api/ui/sessions after the send returns the new title.
+  const pendingSend = deferred();
+  const nonstream = makeService({
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages': function () {
+        nonstream.sessions[0].title = 'Renamed by non-stream title tool';
+        nonstream.sessions[0].updated_at = '2026-01-05T06:07:08Z';
+        return pendingSend.promise;
+      }
+    }
+  });
+  const env = createEnv(nonstream);
+  await waitRounds();
+  const els = env.els;
+  assert.deepEqual(sidebarTitles(env), ['First session']);
+  const listCallsBefore = countCalls(env, 'GET', '/api/ui/sessions');
+  const messageCallsBefore = countCalls(env, 'GET', '/api/ui/sessions/sess-1/messages');
+  const nonstreamEntries = copy(nonstream.entries).concat([
+    { seq: 3, type: 'user/message', time: '2026-01-05T06:07:08Z', data: { text: 'rename this chat' } },
+    { seq: 4, type: 'assistant/message', time: '2026-01-05T06:07:09Z', data: { content: 'Done' } }
+  ]);
+  els.messages.scrollHeight = 640;
+  els.input.value = 'rename this chat';
+  fire(els.composer, 'submit');
+  await waitRounds(6);
+  assert.equal(env.mote.state.sending, true);
+  assert.equal(countCalls(env, 'POST', '/api/ui/sessions/sess-1/messages'), 1);
+  assert.deepEqual(sidebarTitles(env), ['First session'], 'sidebar must not change before the send response');
+  els.input.value = 'draft typed while waiting';
+  pendingSend.resolve({ status: 200, body: { content: 'Done', steps: 1, tool_calls: 1, usage: {}, messages: [], entries: nonstreamEntries } });
+  await waitRounds(18);
+  assert.equal(env.mote.state.sending, false);
+  assert.equal(env.mote.state.currentId, 'sess-1', 'the selected session must not change after the list refresh');
+  assert.equal(env.mote.state.sessions[0].title, 'Renamed by non-stream title tool');
+  assert.deepEqual(sidebarTitles(env), ['Renamed by non-stream title tool']);
+  assert.equal(countCalls(env, 'GET', '/api/ui/sessions'), listCallsBefore + 1, 'post-send refresh must fetch the session list once');
+  assert.equal(countCalls(env, 'GET', '/api/ui/sessions/sess-1/messages'), messageCallsBefore, 'refresh must not reload or re-select the current session');
+  assert.equal(env.mote.state.entries.length, 4);
+  assert.equal(els.messages.scrollTop, 640, 'list refresh must not reset the message scroll position');
+  assert.equal(els.input.value, 'draft typed while waiting', 'list refresh must not clear the composer draft');
+  assert.ok(activeSessionButton(env), 'current session must remain active in the sidebar after refresh');
+  assert.equal(env.mote.state.approval, null);
+  assert.equal(els.approvalCard.hidden, true);
+  console.log('testSendRefreshesSessionTitleInSidebar non-stream ok');
+
+  // 2) Streaming send: the sidebar keeps the old title until done; the done
+  // response commits entries, then the list refresh shows the new title while
+  // the current selection, draft and scroll position survive.
+  const sc = makeStreamController();
+  const streaming = makeService({
+    config: { streaming: true },
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages/stream': function () { return { status: 200, streamController: sc }; }
+    }
+  });
+  const env2 = createEnv(streaming);
+  await waitRounds();
+  const els2 = env2.els;
+  assert.deepEqual(sidebarTitles(env2), ['First session']);
+  const listCallsBefore2 = countCalls(env2, 'GET', '/api/ui/sessions');
+  const messageCallsBefore2 = countCalls(env2, 'GET', '/api/ui/sessions/sess-1/messages');
+  const streamEntries = copy(streaming.entries).concat([
+    { seq: 3, type: 'user/message', time: '2026-01-05T07:08:09Z', data: { text: 'stream title topic' } },
+    { seq: 4, type: 'assistant/message', time: '2026-01-05T07:08:10Z', data: { content: 'Streamed title done' } }
+  ]);
+  els2.messages.scrollHeight = 520;
+  els2.input.value = 'stream title topic';
+  fire(els2.composer, 'submit');
+  await waitRounds(6);
+  assert.equal(env2.mote.state.sending, true);
+  assert.ok(liveNode(env2), 'streaming bubble must be visible before done');
+  els2.input.value = 'draft during stream';
+  sc.push(sseFrame({ type: 'step_started', step: 1 }));
+  sc.push(sseFrame({ type: 'text_delta', step: 1, delta: 'Working' }));
+  await waitRounds(3);
+  streaming.sessions[0].title = 'Renamed by streamed title tool';
+  streaming.sessions[0].updated_at = '2026-01-05T07:08:11Z';
+  assert.deepEqual(sidebarTitles(env2), ['First session'], 'sidebar must keep the old title while streaming is still active');
+  sc.push(sseFrame({ type: 'done', response: { content: 'Streamed title done', steps: 1, tool_calls: 1, usage: {}, messages: [], entries: streamEntries } }));
+  await waitRounds(20);
+  assert.equal(env2.mote.state.sending, false);
+  assert.equal(env2.mote.state.live, null);
+  assert.equal(liveNode(env2), null);
+  assert.equal(env2.mote.state.currentId, 'sess-1', 'streaming done refresh must keep the selected session');
+  assert.equal(env2.mote.state.sessions[0].title, 'Renamed by streamed title tool');
+  assert.deepEqual(sidebarTitles(env2), ['Renamed by streamed title tool'], 'sidebar must show the new title after streaming done without reload');
+  assert.equal(countCalls(env2, 'GET', '/api/ui/sessions'), listCallsBefore2 + 1, 'streaming done must refresh the session list once');
+  assert.equal(countCalls(env2, 'GET', '/api/ui/sessions/sess-1/messages'), messageCallsBefore2, 'streaming done refresh must not re-select the session');
+  assert.equal(env2.mote.state.entries.length, 4);
+  assert.equal(els2.messages.textContent.indexOf('Streamed title done') !== -1, true);
+  assert.equal(els2.messages.scrollTop, 520, 'list refresh after done must not reset the message scroll position');
+  assert.equal(els2.input.value, 'draft during stream', 'list refresh after done must not clear the composer draft');
+  assert.ok(activeSessionButton(env2), 'streamed session must remain active after refresh');
+  assert.equal(env2.mote.state.approval, null);
+  assert.equal(els2.approvalCard.hidden, true);
+  console.log('testSendRefreshesSessionTitleInSidebar ok');
+}
 (async function () {
   try {
     await testStartupSettingsAndTheme();
@@ -2122,7 +2249,8 @@ async function testMarkdownStreamingAndDoneConvergence() {
     await testSettingsTabsKeyboardAndStatePersistence();
     await testModelsFetchListLoadingFailureAndReuse();
     await testMarkdownStreamingAndDoneConvergence();
-    console.log(JSON.stringify({ ok: true, scenarios: 15 }));
+    await testSendRefreshesSessionTitleInSidebar();
+    console.log(JSON.stringify({ ok: true, scenarios: 16 }));
     process.exit(0);
   } catch (err) {
     console.error(err && err.stack ? err.stack : err);

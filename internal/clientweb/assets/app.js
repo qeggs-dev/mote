@@ -2636,6 +2636,11 @@
       state.entries = data && Array.isArray(data.entries) ? data.entries : [];
       state.pendingSteers = [];
       renderMessages();
+      // A title tool call during the turn may have renamed this session. Refresh
+      // the sidebar list for both the non-streaming and streaming done paths.
+      // state.sending is still true and currentId is present, so loadSessions
+      // only replaces state.sessions and rerenders the list: it does not select
+      // another session, reload messages, or touch live/approval state.
       return loadSessions();
     }).catch(function (err) {
       if (state.locked || (err && err.code === 'HOST_LOCKED')) { return; }

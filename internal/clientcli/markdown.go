@@ -109,6 +109,14 @@ func renderMarkdownWithColor(source string, width int, useColor bool) []rendered
 			i++
 			continue
 		}
+		// GFM tables: header row + delimiter row + body rows. Checked before
+		// paragraph fallback so pipe rows never leak raw | / --- markup into
+		// the interactive transcript.
+		if table, next, ok := parseMarkdownTable(lines, i); ok {
+			out = append(out, renderMarkdownTable(table, width, useColor)...)
+			i = next
+			continue
+		}
 		// Paragraph line: keep trailing spaces out of the visible text, but
 		// preserve leading indentation for nested list continuations.
 		para := strings.TrimRight(line, " \t")

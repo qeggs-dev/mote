@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/qeggs-dev/mote/internal/failure"
+	"github.com/qeggs-dev/mote/internal/store"
 	"github.com/qeggs-dev/mote/internal/wire"
 )
 
@@ -46,7 +47,7 @@ func (r *repl) command(line string) (quit bool, err error) {
 	case "/config":
 		return false, r.config(rest)
 	case "/sessions":
-		return false, r.sessions()
+		return false, r.sessions(rest)
 	case "/new":
 		return false, r.newSession(rest)
 	case "/use":
@@ -170,23 +171,117 @@ func printConfig(lang string, w io.Writer, cfg wire.ConfigResponse) {
 	fmt.Fprintf(w, translate(lang, "cmd.config.print"), cfg.BaseURL, cfg.Model, cfg.APIKeySet, cfg.Streaming, languageOrDefault(cfg.CLILanguage))
 }
 
-func (r *repl) sessions() error {
+// sessionPageSize is the fixed number of sessions shown on one /sessions page.
+const sessionPageSize = 10
+
+// currentSessionPage returns the stored 1-based page, defaulting to the first.
+func (r *repl) currentSessionPage() int {
+	if r.sessionPage < 1 {
+		return 1
+	}
+	return r.sessionPage
+}
+
+// sessionPages returns the total number of pages for n sessions (at least 1).
+func sessionPages(n int) int {
+	if n <= 0 {
+		return 1
+	}
+	return (n + sessionPageSize - 1) / sessionPageSize
+}
+
+// sessionPageSlice returns the sessions visible on page and the clamped page.
+// The page is clamped to the available pages when the list has shrunk.
+func sessionPageSlice(sessions []store.Session, page int) (pageSessions []store.Session, pageOut, pageCount int) {
+	pageCount = sessionPages(len(sessions))
+	if page < 1 {
+		page = 1
+	}
+	if page > pageCount {
+		page = pageCount
+	}
+	start := (page - 1) * sessionPageSize
+	if start > len(sessions) {
+		start = len(sessions)
+	}
+	end := start + sessionPageSize
+	if end > len(sessions) {
+		end = len(sessions)
+	}
+	return sessions[start:end], page, pageCount
+}
+
+// sessions renders one page of the session list. With no argument it redraws
+// the stored current page; N selects a 1-based page and next/prev move one
+// page. Invalid or out-of-range pages report a localized error and leave the
+// current page untouched.
+func (r *repl) sessions(rest string) error {
 	sessions, err := r.api.ListSessions(r.ctx)
 	if err != nil {
 		return err
 	}
+	page := r.currentSessionPage()
+	pageCount := sessionPages(len(sessions))
+	if arg := strings.TrimSpace(rest); arg != "" {
+		target := 0
+		switch strings.ToLower(arg) {
+		case "next":
+			target = page + 1
+		case "prev", "previous":
+			target = page - 1
+		default:
+			n, parseErr := strconv.Atoi(arg)
+			if parseErr != nil || n < 1 {
+				return failure.New(failure.Usage, "%s", r.t("cmd.sessions.invalidPage", arg))
+			}
+			target = n
+		}
+		if target < 1 || target > pageCount {
+			return failure.New(failure.Usage, "%s", r.t("cmd.sessions.pageOutOfRange", target, pageCount))
+		}
+		page = target
+	}
+	if page > pageCount {
+		page = pageCount
+	}
+	r.sessionPage = page
 	if len(sessions) == 0 {
 		fmt.Fprintln(r.out, r.t("cmd.sessions.empty"))
 		return nil
 	}
-	for _, s := range sessions {
+	pageSessions, page, pageCount := sessionPageSlice(sessions, page)
+	for i, s := range pageSessions {
 		mark := " "
 		if s.ID == r.current {
 			mark = "*"
 		}
-		fmt.Fprintf(r.out, "%s %s  %s  %s\n", mark, s.ID, s.Title, s.UpdatedAt)
+		fmt.Fprintln(r.out, r.t("cmd.sessions.item", mark, oneLine(s.ID), i+1, oneLine(s.Title), oneLine(s.UpdatedAt)))
 	}
+	fmt.Fprintln(r.out, r.t("cmd.sessions.footer", page, pageCount, len(sessions)))
 	return nil
+}
+
+// parseSessionIndex reports whether arg is a 1-based index on the current
+// session page: decimal digits, optionally prefixed with '#'. Atoi failures
+// on all-digit input (overflow) still count as an index and select nothing.
+func parseSessionIndex(arg string) (int, bool) {
+	s := arg
+	if strings.HasPrefix(s, "#") {
+		s = s[1:]
+	}
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return int(^uint(0) >> 1), true
+	}
+	return n, true
 }
 
 func (r *repl) newSession(title string) error {
@@ -203,15 +298,34 @@ func (r *repl) newSession(title string) error {
 	return nil
 }
 
-func (r *repl) useSession(id string) error {
-	if id == "" {
+// useSession selects a session by full session id, or by a 1-based index into
+// the page last shown by /sessions (plain N or #N). An out-of-range index
+// reports a localized usage error and never changes the current session.
+func (r *repl) useSession(arg string) error {
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
 		return failure.New(failure.Usage, "%s", r.t("cmd.use.usage"))
+	}
+	id := arg
+	page := r.currentSessionPage()
+	if index, ok := parseSessionIndex(arg); ok {
+		sessions, err := r.api.ListSessions(r.ctx)
+		if err != nil {
+			return err
+		}
+		pageSessions, pageOut, _ := sessionPageSlice(sessions, page)
+		if index < 1 || index > len(pageSessions) {
+			return failure.New(failure.Usage, "%s", r.t("cmd.use.indexOutOfRange", index, pageOut, len(pageSessions)))
+		}
+		id = pageSessions[index-1].ID
+		page = pageOut
 	}
 	hist, err := r.api.ListMessages(r.ctx, id)
 	if err != nil {
 		return err
 	}
 	r.current = id
+	r.sessionPage = page
 	fmt.Fprintln(r.out, r.t("cmd.use.current", id, hist.Session.Title, len(hist.Messages)))
 	return nil
 }

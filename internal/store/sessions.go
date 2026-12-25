@@ -6,11 +6,40 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/qeggs-dev/mote/internal/failure"
 )
+
+// MaxSessionTitleRunes is the maximum number of Unicode code points accepted
+// for a session title.
+const MaxSessionTitleRunes = 120
+
+// NormalizeSessionTitle rejects any Unicode control character in the raw input
+// (including a leading or trailing newline or tab), trims surrounding
+// whitespace, and validates that the result is non-empty and at most
+// MaxSessionTitleRunes runes. Control characters are rejected rather than
+// normalized. The returned error is a plain validation error; Store methods
+// wrap it as failure.BadRequest.
+func NormalizeSessionTitle(raw string) (string, error) {
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			return "", errors.New("title must be a single line without control characters")
+		}
+	}
+	title := strings.TrimSpace(raw)
+	if title == "" {
+		return "", errors.New("title must not be empty")
+	}
+	if utf8.RuneCountInString(title) > MaxSessionTitleRunes {
+		return "", fmt.Errorf("title must be at most %d characters", MaxSessionTitleRunes)
+	}
+	return title, nil
+}
 
 // nowStamp returns the UTC RFC3339Nano timestamp used for persisted rows.
 func nowStamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
@@ -84,10 +113,23 @@ func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	return se, nil
 }
 
-// RenameSession changes a session title and refreshes updated_at. A missing
-// session returns failure.NotFound.
+// RenameSession changes a session title and refreshes updated_at. It is a
+// compatibility alias for UpdateSessionTitle and applies the same title
+// validation. A missing session returns failure.NotFound.
 func (s *Store) RenameSession(ctx context.Context, id, title string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?`, title, nowStamp(time.Now()), id)
+	return s.UpdateSessionTitle(ctx, id, title)
+}
+
+// UpdateSessionTitle trims and validates title, then updates sessions.title and
+// sessions.updated_at (UTC RFC3339Nano, like CreateSession) for id. Invalid
+// titles return failure.BadRequest; a missing session returns
+// failure.NotFound.
+func (s *Store) UpdateSessionTitle(ctx context.Context, id, title string) error {
+	normalized, err := NormalizeSessionTitle(title)
+	if err != nil {
+		return failure.New(failure.BadRequest, "invalid session title: %v", err)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?`, normalized, nowStamp(time.Now()), id)
 	if err != nil {
 		return classifyOp(err)
 	}

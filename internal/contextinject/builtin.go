@@ -224,6 +224,9 @@ func toolGuidanceBlock(env Env) (Block, bool) {
 	if hasTool(env, "shell", "read_shell_log") {
 		lines = append(lines, "- Shell results include a shell_log_id. Use read_shell_log with stream, offset and limit to page stored stdout/stderr when output was large or the preview was truncated.")
 	}
+	if hasTool(env, "title") {
+		lines = append(lines, "- Once the conversation's topic is clear, use the title tool to set a concise, recognizable title for this session. Choose a short single-line label (non-empty, at most 120 characters, no control characters); it updates only the current session's title in the session list.")
+	}
 	if hasTool(env, "subagent") {
 		lines = append(lines, "- Use subagent for a self-contained task that benefits from a fresh context. It has only file tools, cannot delegate further, and returns a report.")
 	}

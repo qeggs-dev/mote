@@ -46,7 +46,7 @@
 {"description":"Run the slow test suite in the background","tool":"shell","arguments":{"description":"Run go test in the background","command":"go test ./..."}}
 ```
 
-- `tool`：已注册的正常工具名（`shell`、`shell_elevated`、`read_file`、`read_file_elevated`、`glob`、`glob_elevated`、`grep`、`memory_*`、`subagent` 等；完整父工具列表自动包含 7 个 elevated）。未知工具 → 立即错误并列出可用工具；`async_run`/`wait_task`/`task_status`/`task_list`/`cancel_task` → 立即错误（task-control 工具不能作 target，防递归/自等）。
+- `tool`：已注册的正常工具名（`shell`、`shell_elevated`、`read_file`、`read_file_elevated`、`glob`、`glob_elevated`、`grep`、`memory_*`、`subagent`、`title` 等；完整父工具列表自动包含 7 个 elevated）。未知工具 → 立即错误并列出可用工具；`async_run`/`wait_task`/`task_status`/`task_list`/`cancel_task` → 立即错误（task-control 工具不能作 target，防递归/自等）。
 - `arguments`：**目标工具自己的完整参数对象**，必须包含目标自己的必填 `description`（提交前用 `tool.RequireDescription` 校验；缺了直接报错，不产生任务）。
 - 成功立即返回（不等待）：
 
@@ -85,7 +85,7 @@
 ## 与 Agent / Host 的接线
 
 - `agent.Options.TaskPool *tasks.Pool` 非空时，`Agent.executeTool` 把每个**非控制**工具调用提交到池并 `Wait`：成功返回内容（仍加该调用自己的 `Purpose:` 前缀），工具错误仍是 `error: ...` 的 is_error 结果，ctx 取消仍向上返回。五个控制工具直接通过 `Tools` 执行。
-- `host.buildAgent(ctx, sessionID)` 每次 Send 构建：`async_run` 的目标 registry 是「20 个正常工具」（13 个普通 + 7 个 elevated）的 `sandboxGatedRegistry`（不含任务工具；`async_run` 自动允许 elevated）；完整 registry = 那 20 个 + 5 个任务工具并再包一层 consent gate；`agent.Options.TaskPool = a.pool`。
+- `host.buildAgent(ctx, sessionID)` 每次 Send 构建：`async_run` 的目标 registry 是「21 个正常工具」（14 个普通，含 `title` + 7 个 elevated）的 `sandboxGatedRegistry`（不含任务工具；`async_run` 自动允许 elevated）；完整 registry = 那 21 个 + 5 个任务工具并再包一层 consent gate；`agent.Options.TaskPool = a.pool`。`title` 工具由闭包绑定本次 `buildAgent` 的 session id，没有模型可选的 session 参数；`async_run(tool:"title", ...)` 的后台任务继承该闭包，即使排队到原回合结束后运行也只改发起会话的标题。
 - 子代理仍只有 4 个文件工具（不含任务控制工具），但子 Agent 也拿到同一个 `TaskPool`，它的文件调用同样记为 foreground 任务（通过嵌套规则不额外占槽）。
 - gate consent 由 `sandboxGatedRegistry.Execute` 在 `ensureWorkspaceConsent` 里对普通与 elevated 共 14 个工作区工具完成（见 [workspace-approval.md](workspace-approval.md)），因此 foreground、async、子代理三条路径都在执行前处理 pending 沙盒；elevated 的提权审批在进入工具实现后经同一个 ctx 里的回合 gate 发出。
 

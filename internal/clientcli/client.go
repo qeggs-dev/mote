@@ -78,6 +78,10 @@ type repl struct {
 	current   string
 	streaming bool
 	lang      string
+
+	// sessionPage is the 1-based page shown by /sessions; /use N indexes the same
+	// page. Zero means page 1.
+	sessionPage int
 }
 
 // t translates one CLI message key in the repl's selected language.
@@ -181,7 +185,7 @@ func Run(ctx context.Context, opts Options) error {
 	// Streaming defaults to on; when /api/v1/config advertises streaming=false
 	// (the per-model opt-out), or an older Host omits the field, the client
 	// keeps the original synchronous SendMessage path.
-	r := &repl{ctx: ctx, api: api, out: opts.Out, errOut: opts.Err, streaming: true, lang: lang}
+	r := &repl{ctx: ctx, api: api, out: opts.Out, errOut: opts.Err, streaming: true, lang: lang, sessionPage: 1}
 	if cfgErr == nil {
 		r.streaming = cfg.Streaming
 	}

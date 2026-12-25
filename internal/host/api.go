@@ -31,6 +31,7 @@ import (
 	"github.com/qeggs-dev/mote/internal/tools/search"
 	"github.com/qeggs-dev/mote/internal/tools/shell"
 	"github.com/qeggs-dev/mote/internal/tools/taskpool"
+	"github.com/qeggs-dev/mote/internal/tools/title"
 	"github.com/qeggs-dev/mote/internal/version"
 	"github.com/qeggs-dev/mote/internal/wire"
 	"github.com/qeggs-dev/mote/internal/workspace"
@@ -764,6 +765,11 @@ func (a *api) buildAgent(ctx context.Context, sessionID string, allowStreaming b
 	parentTools = append(parentTools, searchToolkit.Tools()...)
 	parentTools = append(parentTools, searchToolkit.ElevatedTools()...)
 	parentTools = append(parentTools, memory.New(a.store).Tools()...)
+	// title is bound to the session id passed to buildAgent. The model schema has
+	// no session argument, so a tool call (including one running later through
+	// async_run's context-preserving background task) can only relabel this
+	// session. Subagents keep their separate four-tool file registry below.
+	parentTools = append(parentTools, title.New(a.store, sessionID))
 	parentTools = append(parentTools, a.buildSubagentTool(prov, childFileRegistry, systemPrompt, budget, pipeline))
 	// baseRegistry exposes exactly the normal tools async_run may submit;
 	// baseGated runs the pending-sandbox consent gate before execution.
