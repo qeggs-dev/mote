@@ -80,19 +80,27 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 	pollResults := make(chan approvalPollResult, 2)
 	decisionResults := make(chan approvalDecisionResult, 2)
 	chosResults := make(chan chosPollResult, 2)
-	ticker := time.NewTicker(spinnerInterval)
-	defer ticker.Stop()
+	spinner := time.NewTicker(spinnerInterval)
+	defer spinner.Stop()
+	// The frame ticker is independent of the 120ms spinner tick: stream
+	// deltas only mark the UI dirty and are coalesced into the next frame at
+	// ~30fps. It runs idly as a cheap channel receive; only flushDue paints.
+	frameTick := time.NewTicker(streamFrameInterval)
+	defer frameTick.Stop()
+	sched := newFrameScheduler(u, outFile)
 	pollInFlightSeq := 0
 	chosPollInFlight := false
 
-	dirty := true
+	// First frame is always a full paint.
+	if _, werr := sched.flush(true); werr != nil {
+		return true, werr
+	}
+	flushForced := func() error {
+		sched.mark()
+		_, werr := sched.flush(true)
+		return werr
+	}
 	for {
-		if dirty {
-			if _, werr := io.WriteString(outFile, u.renderFrame()); werr != nil {
-				return true, werr
-			}
-			dirty = false
-		}
 		select {
 		case <-ctx.Done():
 			if u.cancelActive != nil {
@@ -123,38 +131,70 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 			case effectSessionsPage:
 				u.runSessionsPage(r, eff.step)
 			}
-			dirty = true
+			// Local input is latency-sensitive: flush in this same loop turn
+			// rather than waiting for the frame ticker.
+			if werr := flushForced(); werr != nil {
+				return true, werr
+			}
 		case se := <-streamResults:
 			if u.applyStreamEvent(se.seq, se.event) {
-				dirty = true
+				sched.mark()
+			}
+			// Coalesce a bounded burst of already-queued deltas: they only
+			// update state (no render/write) so one frame paints the newest
+			// merged state. The bound keeps key input responsive under load.
+		drain:
+			for n := 0; n < streamDrainBatch; n++ {
+				select {
+				case se2 := <-streamResults:
+					if u.applyStreamEvent(se2.seq, se2.event) {
+						sched.mark()
+					}
+				default:
+					break drain
+				}
 			}
 		case res := <-results:
 			if u.finishChat(res) {
 				if res.current != "" {
 					r.current = res.current
 				}
-				dirty = true
+				// done / error / cancel: force the complete final frame out now,
+				// regardless of the stream frame budget.
+				if werr := flushForced(); werr != nil {
+					return true, werr
+				}
 			}
 		case res := <-pollResults:
 			if res.seq == pollInFlightSeq {
 				pollInFlightSeq = 0
 			}
 			if u.applyApprovalPoll(res) {
-				dirty = true
+				if werr := flushForced(); werr != nil {
+					return true, werr
+				}
 			}
 		case res := <-decisionResults:
 			if u.applyApprovalDecision(res) {
-				dirty = true
+				if werr := flushForced(); werr != nil {
+					return true, werr
+				}
 			}
 		case res := <-chosResults:
 			chosPollInFlight = false
 			if u.applyChosPollResult(res) {
-				dirty = true
+				if werr := flushForced(); werr != nil {
+					return true, werr
+				}
 			}
-		case <-ticker.C:
+		case <-frameTick.C:
+			if _, werr := sched.flushDue(sched.now()); werr != nil {
+				return true, werr
+			}
+		case <-spinner.C:
 			if u.busy {
 				u.spin++
-				dirty = true
+				sched.mark()
 				// Poll for a pending approval without overlapping requests. The
 				// active sequence and current session id guard against late
 				// replies from an older turn.
@@ -171,7 +211,12 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 			if w, h, sizeErr := terminalSize(outFile); sizeErr == nil && w > 0 && h > 0 &&
 				(w != u.width || h != u.height) {
 				u.width, u.height = w, h
-				dirty = true
+				// Resize reflows every row: invalidate the diff cache and paint a
+				// complete frame immediately.
+				sched.invalidate()
+				if werr := flushForced(); werr != nil {
+					return true, werr
+				}
 			}
 		}
 	}

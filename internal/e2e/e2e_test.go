@@ -19,11 +19,17 @@ import (
 
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/store"
+	"github.com/qeggs-dev/mote/internal/workspace"
 )
 
 var moteBin string
 
 func TestMain(m *testing.M) {
+	// The e2e suite launches the production mote binary under an isolated temp
+	// workspace. Its real OS sandbox (Windows restricted token / Landlock) cannot be
+	// initialized inside nested/restricted CI sessions, so explicitly use the
+	// workspace test-only simulated boundary for these child processes.
+	_ = os.Setenv(workspace.OSBoundaryMockEnv, "1")
 	wd, err := os.Getwd()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

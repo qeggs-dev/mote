@@ -1,5 +1,7 @@
 // Package workspace defines mote's workspace boundary: path canonicalization,
-// containment checks and symlink-aware target resolution.
+// containment checks, symlink-aware target resolution, and (stages 29-37) the OS
+// boundary abstraction (Windows WRITE_RESTRICTED token, Linux Landlock) wired into the
+// files/search/shell tools.
 //
 // The workspace is the Host's working directory. Operations whose resolved
 // target is inside it are pre-authorized. Resolution follows symlinks on the
@@ -18,6 +20,14 @@ import (
 	"runtime"
 	"strings"
 )
+
+// InOSHelper reports whether the current process is a files/search helper
+// re-exec started by OSBoundary.ExecuteTool. In that process the Windows
+// WRITE_RESTRICTED token cannot list ancestor directories outside the
+// workspace, so path canonicalization must not call filepath.EvalSymlinks on
+// an absolute path (it uses FindFirstFile on every ancestor just to normalize
+// case). The helper's root comes from the Host already canonical.
+func InOSHelper() bool { return os.Getenv(osHelperEnv) != "" }
 
 // Canonical returns the absolute, symlink-resolved path of an existing
 // directory.
@@ -123,7 +133,120 @@ func Resolve(root, input string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if runtime.GOOS == "windows" && InOSHelper() {
+		return resolveHelperCandidate(absRoot, candidate)
+	}
 	return resolveExistingPrefix(candidate)
+}
+
+// resolveHelperCandidate is the Windows helper variant of
+// resolveExistingPrefix. It resolves symlinks by walking components from the
+// trusted, Host-canonicalized root using os.Lstat/os.Readlink only. It never
+// calls filepath.EvalSymlinks, whose Windows toNorm step calls FindFirstFile
+// on every ancestor (including D: and temp roots) and needs list-directory
+// permission the restricted token deliberately does not have outside the
+// workspace. A symlink whose target leaves root returns that outside target so
+// the caller's Within check denies it; chains that stay inside root restart at
+// root and preserve the usual symlink-escape semantics.
+func resolveHelperCandidate(root, candidate string) (string, error) {
+	root = filepath.Clean(root)
+	candidate = filepath.Clean(candidate)
+	if !Within(root, candidate) {
+		return candidate, nil
+	}
+	rel, ok := helperRel(root, candidate)
+	if !ok || rel == "." {
+		return root, nil
+	}
+	pending := splitHelperComponents(rel)
+	resolved := root
+	links := 0
+	for len(pending) > 0 {
+		c := pending[0]
+		pending = pending[1:]
+		if c == "" || c == "." {
+			continue
+		}
+		if c == ".." {
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		next := filepath.Join(resolved, c)
+		info, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				for _, tail := range pending {
+					next = filepath.Join(next, tail)
+				}
+				return filepath.Clean(next), nil
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+		links++
+		if links > 255 {
+			return "", fmt.Errorf("too many symbolic links resolving %q", candidate)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		// os.Readlink may return the NT extended prefix for junctions.
+		if strings.HasPrefix(target, `\\?\UNC\`) {
+			target = `\\` + target[len(`\\?\UNC\`):]
+		} else if strings.HasPrefix(target, `\\?\`) || strings.HasPrefix(target, `\??\`) {
+			target = target[4:]
+		}
+		var targetPath string
+		if filepath.IsAbs(target) {
+			targetPath = filepath.Clean(target)
+		} else {
+			targetPath = filepath.Clean(filepath.Join(resolved, target))
+		}
+		if !Within(root, targetPath) {
+			for _, tail := range pending {
+				targetPath = filepath.Join(targetPath, tail)
+			}
+			return filepath.Clean(targetPath), nil
+		}
+		relTarget, ok := helperRel(root, targetPath)
+		if !ok {
+			return candidate, nil
+		}
+		resolved = root
+		pending = append(splitHelperComponents(relTarget), pending...)
+	}
+	return filepath.Clean(resolved), nil
+}
+
+func splitHelperComponents(rel string) []string {
+	return strings.FieldsFunc(rel, func(r rune) bool { return r == '\\' || r == '/' })
+}
+
+func helperRel(root, p string) (string, bool) {
+	root = filepath.Clean(root)
+	p = filepath.Clean(p)
+	if Same(root, p) {
+		return ".", true
+	}
+	if !Within(root, p) {
+		return "", false
+	}
+	prefix := root
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	if len(p) > len(prefix) && strings.EqualFold(p[:len(prefix)], prefix) {
+		return p[len(prefix):], true
+	}
+	rel, err := filepath.Rel(root, p)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return rel, true
 }
 
 func resolveExistingPrefix(candidate string) (string, error) {

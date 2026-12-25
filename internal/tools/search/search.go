@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -52,6 +53,24 @@ const (
 	// MaxScanFiles bounds how many regular files one search visit reads.
 	MaxScanFiles = 200000
 )
+
+// init registers the in-OS-sandbox helper entrypoint for the ordinary search
+// tools. See the matching files package init: a helper re-exec applies the OS
+// boundary before running the requested tool; normal processes are unaffected.
+func init() {
+	workspace.RegisterOSHelperHandler("search", executeOSHelperSearchTool)
+	workspace.HelperMainIfRequested("search")
+}
+
+func executeOSHelperSearchTool(ctx context.Context, root, name string, args json.RawMessage) (string, error) {
+	tk := NewWithAccess(workspace.Static(workspace.Access{Mode: workspace.ModeWorkspace, Root: root}))
+	for _, tl := range tk.Tools() {
+		if tl.Definition().Name == name {
+			return tl.Execute(ctx, args)
+		}
+	}
+	return "", fmt.Errorf("unknown search tool %q in OS sandbox helper", name)
+}
 
 // skipDirs are directory names never descended into during search, unless the
 // directory is the explicitly supplied start path itself.
@@ -147,13 +166,25 @@ func searchCanonicalRoot(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid workspace root %q: %w", raw, err)
 	}
+	if runtime.GOOS == "windows" && workspace.InOSHelper() {
+		// Host already canonicalized root; avoid EvalSymlinks ancestor FindFirstFile.
+		resolved := filepath.Clean(abs)
+		info, err := os.Stat(resolved)
+		if err != nil {
+			return "", fmt.Errorf("workspace root %q is not accessible: Stat(%q): %w", raw, resolved, err)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("workspace root %q is not a directory", raw)
+		}
+		return resolved, nil
+	}
 	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		return "", fmt.Errorf("workspace root %q is not accessible: %w", raw, err)
+		return "", fmt.Errorf("workspace root %q is not accessible: EvalSymlinks(%q): %w", raw, abs, err)
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", fmt.Errorf("workspace root %q is not accessible: %w", raw, err)
+		return "", fmt.Errorf("workspace root %q is not accessible: Stat(%q): %w", raw, resolved, err)
 	}
 	if !info.IsDir() {
 		return "", fmt.Errorf("workspace root %q is not a directory", raw)

@@ -18,6 +18,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,6 +58,26 @@ const (
 	toolWriteFileElevated = "write_file_elevated"
 	toolEditFileElevated  = "edit_file_elevated"
 )
+
+// init registers the in-OS-sandbox helper entrypoint for the ordinary file
+// tools. When the Host re-execs this binary under the OS boundary (Windows
+// WRITE_RESTRICTED token, Linux Landlock), HelperMainIfRequested verifies the
+// self-boundary, executes the requested ordinary file tool and exits. In a
+// normal process this is a no-op.
+func init() {
+	workspace.RegisterOSHelperHandler("files", executeOSHelperFileTool)
+	workspace.HelperMainIfRequested("files")
+}
+
+func executeOSHelperFileTool(ctx context.Context, root, name string, args json.RawMessage) (string, error) {
+	tk := NewWithAccess(workspace.Static(workspace.Access{Mode: workspace.ModeWorkspace, Root: root}))
+	for _, tl := range tk.Tools() {
+		if tl.Definition().Name == name {
+			return tl.Execute(ctx, args)
+		}
+	}
+	return "", fmt.Errorf("unknown file tool %q in OS sandbox helper", name)
+}
 
 // Toolkit exposes file tools confined to one workspace root.
 type Toolkit struct {
@@ -150,13 +171,31 @@ func canonicalRoot(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid workspace root %q: %w", raw, err)
 	}
+	if runtime.GOOS == "windows" && workspace.InOSHelper() {
+		// The Host passed a root that is already canonical. Under the Windows
+		// WRITE_RESTRICTED token, EvalSymlinks would call FindFirstFile on every
+		// ancestor (including D:\ and temp roots) to normalize case, which
+		// needs list-directory permission those ancestors do not grant.
+		// Trusting the already-canonical root here avoids that ancestor listing;
+		// symlink safety for all targets is still enforced by workspace.Resolve's
+		// helper-scoped resolver.
+		resolved := filepath.Clean(abs)
+		info, err := os.Stat(resolved)
+		if err != nil {
+			return "", fmt.Errorf("workspace root %q is not accessible: Stat(%q): %w", raw, resolved, err)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("workspace root %q is not a directory", raw)
+		}
+		return resolved, nil
+	}
 	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		return "", fmt.Errorf("workspace root %q is not accessible: %w", raw, err)
+		return "", fmt.Errorf("workspace root %q is not accessible: EvalSymlinks(%q): %w", raw, abs, err)
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", fmt.Errorf("workspace root %q is not accessible: %w", raw, err)
+		return "", fmt.Errorf("workspace root %q is not accessible: Stat(%q): %w", raw, resolved, err)
 	}
 	if !info.IsDir() {
 		return "", fmt.Errorf("workspace root %q is not a directory", raw)

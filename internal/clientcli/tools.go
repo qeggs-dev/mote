@@ -227,6 +227,9 @@ func (u *vimUI) commandToolState(op, args string) {
 		case "toggle":
 			e.Expanded = !e.Expanded
 		}
+		// Tool rows are rendered from the entry's Expanded flag; invalidate the
+		// transcript render cache so the next frame reflects the new fold state.
+		u.log.rev++
 	}
 	if all {
 		for _, e := range u.tools {

@@ -27,6 +27,19 @@ type logView struct {
 	// lang localizes tool-entry chrome (labels, truncation notes). Empty falls
 	// back to English so a bare logView works in tests.
 	lang string
+
+	// rev is bumped on every mutation that can change rendered rows (block
+	// append/truncate, tool expand/collapse, language change). renderLines
+	// caches the rendered rows for (width, rev) so a streaming frame does not
+	// re-parse the immutable committed transcript on every live delta.
+	rev         int
+	cacheValid  bool
+	cacheRev    int
+	cacheWidth  int
+	cacheRows   []renderedLog
+	cacheHits   int
+	cacheMisses int
+	mdParses    int
 }
 
 func (l *logView) append(text string, kind logKind) {
@@ -38,6 +51,7 @@ func (l *logView) append(text string, kind logKind) {
 	for _, line := range strings.Split(text, "\n") {
 		l.blocks = append(l.blocks, logBlock{text: sanitizeDisplayLine(line), kind: kind})
 	}
+	l.rev++
 }
 
 // appendOutput appends command / assistant / tool output, picking a subtle
@@ -61,6 +75,7 @@ func (l *logView) appendOutput(text string) {
 		}
 		l.blocks = append(l.blocks, logBlock{text: sanitizeDisplayLine(line), kind: kind})
 	}
+	l.rev++
 }
 
 // appendMarkdown stores sanitised Markdown source for assistant/model text.
@@ -72,6 +87,7 @@ func (l *logView) appendMarkdown(text string) {
 		return
 	}
 	l.blocks = append(l.blocks, logBlock{markdown: source, kind: logPlain})
+	l.rev++
 }
 
 // appendUser echoes a submitted prompt or command above the answer. Every line
@@ -98,6 +114,11 @@ func (l *logView) renderLines(width int) []renderedLog {
 	if width < 1 {
 		width = 1
 	}
+	if l.cacheValid && l.cacheWidth == width && l.cacheRev == l.rev {
+		l.cacheHits++
+		return l.cacheRows
+	}
+	l.cacheMisses++
 	out := make([]renderedLog, 0, len(l.blocks))
 	for _, b := range l.blocks {
 		if b.tool != nil {
@@ -105,6 +126,7 @@ func (l *logView) renderLines(width int) []renderedLog {
 			continue
 		}
 		if b.markdown != "" {
+			l.mdParses++
 			out = append(out, renderMarkdown(b.markdown, width)...)
 			continue
 		}
@@ -112,6 +134,7 @@ func (l *logView) renderLines(width int) []renderedLog {
 			out = append(out, renderedLog{text: line, kind: b.kind})
 		}
 	}
+	l.cacheRows, l.cacheWidth, l.cacheRev, l.cacheValid = out, width, l.rev, true
 	return out
 }
 
@@ -122,6 +145,10 @@ func (l *logView) appendToolEntry(e *toolEntry) {
 		return
 	}
 	l.blocks = append(l.blocks, logBlock{tool: e, kind: logTool})
+	l.rev++
 }
 
-func (l *logView) clear() { l.blocks = nil }
+func (l *logView) clear() {
+	l.blocks = nil
+	l.rev++
+}

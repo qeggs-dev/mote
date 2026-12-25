@@ -33,14 +33,74 @@
 - 只有工作区相关工具触发同意；`memory_*` 与 `read_shell_log` 不访问工作区，pending 下可直接使用。若 pending 时绕过 consent 直接调用工作区工具，工具的 `workspace.Accessor` 返回 `workspace sandbox consent is pending` 错误（fail closed）。
 - 子代理文件工具经同一个 `sandboxGatedRegistry` / 父回合 gate：pending 时同意请求显示在父会话。子代理只有四个普通文件工具，**没有 elevated 工具**；进入 workspace 后它的越界读/写/编辑只得到 sandbox denied，无法请求提权。
 - **workspace 模式（阶段 15 两条路线）**：
-  - **普通沙盒工具**：`list_dir`/`read_file`/`write_file`/`edit_file`/`glob`/`grep`/`shell` 的目标在 Workspace 内（含绝对路径/回绕/内部 symlink）→ **直接执行、不逐次审批**；目标在 Workspace 外（files/search 的越界绝对/相对/`..`/symlink 逃逸；shell 的 cwd 越界或静态扫描发现明显外部路径）→ **不再调用 `approval.Ask` 放行**，直接返回 `sandbox denied: ... outside workspace ...` 工具错误（Agent `is_error`），错误里提示对应的 `*_elevated` 工具；**不启动 shell、不读写外部文件**。Workspace 内输出/日志/超时/取消与之前完全一致。
+  - **普通沙盒工具**：`list_dir`/`read_file`/`write_file`/`edit_file`/`glob`/`grep`/`shell` 的目标在 Workspace 内（含绝对路径/回绕/内部 symlink）→ **直接执行、不逐次审批**；目标在 Workspace 外（files/search 的越界绝对/相对/`..`/symlink 逃逸；shell 的 cwd 越界或静态扫描发现明显外部路径）→ **不再调用 `approval.Ask` 放行**，直接返回 `sandbox denied: ... outside workspace ...` 工具错误（Agent `is_error`），错误里提示对应的 `*_elevated` 工具；**不启动 shell、不读写外部文件**。Workspace 内输出/日志/超时/取消与之前完全一致。这是路径/扫描层的早诊断；**实际 OS 强制边界与能力失败 fail-closed 见下一节「阶段 29」**（路径检查不能替代 OS 隔离）。
   - **elevated 提权工具**（与普通工具同名加 `_elevated` 后缀）：`list_dir_elevated`/`read_file_elevated`/`write_file_elevated`/`edit_file_elevated`/`glob_elevated`/`grep_elevated`/`shell_elevated`。在 workspace 模式下**每次调用**都先 `approval.Ask`（包括目标刚好在 Workspace 内的情况）：`Tool` 是 elevated 工具名（如 `read_file_elevated`），`Action` 是 `elevated_read`/`elevated_write`/`elevated_edit`/`elevated_list`/`elevated_search`/`elevated_shell`，`Target` 是解析后的绝对路径（shell 是完整命令），`Description` 是模型必填描述，`Reason` 以 “Elevation requested … unsandboxed … outside the workspace” 说明请求提权，`Workspace` 是根。**批准** → 走共享实现执行无沙箱版本：不做 Workspace 边界拒绝、`shell_elevated` 不跑外部扫描、允许任意路径/cwd/命令；文件/搜索批准后重新解析并比对目标（审批期间目标改变会拒绝）。`shell_elevated` 复用同一 stdout/stderr 捕获、`encoding` 解码、`shell_logs` 保存、`shell_log_id`/`read_shell_log`、预览截断、超时、进程树终止、ctx 取消与 `MOTE_*` 环境清理，仅在结果多 `elevated: true`。**拒绝**→`*approval.DeniedError`（不执行）；**无 approver**→`*approval.UnavailableError`（fail closed）；**ctx 取消**→`ctx.Err()`（不执行）。
   - 两条路线都遵守 `write_file`/`edit_file` 的原子写/权限位/根目录限制、`read_file` 的分片、search 的跳过/limit 与 symlink 遍历规则（搜索不跟随任何 symlink）。
-- `none` 模式：普通与 elevated 的 files/search/shell 都不受 Workspace 边界约束、不需要审批、不跑 shell 静态扫描；elevated 直接执行（无需审批）；相对路径按 `workdir` 解析。仍受参数校验与自身错误约束；它不是 OS 级沙盒，进程还是同一用户权限。
+- `none` 模式：普通与 elevated 的 files/search/shell 都不受 Workspace 边界约束、不需要审批、不跑 shell 静态扫描、也不启用 OS 强制边界（用户显式拒绝沙盒后的无沙盒模式）；elevated 直接执行（无需审批）；相对路径按 `workdir` 解析。仍受参数校验与自身错误约束。
 - 持久化 key：`settings.workspace.sandbox`（JSON）。
 - 上下文注入也跟随该状态（[context-injection.md](context-injection.md)）：只在 `workspace` 时读取并注入 `AGENTS.md` / workspace skill 元数据并显示 `workspace (enforced)`；`pending` 显示 Proposed path 与「尚未批准」提醒、不读工作区文件；`none` 显示 NO SANDBOX 提醒、不读工作区文件。`tool-guidance` 解释普通沙盒直拒 vs `*_elevated` 审批后无沙箱规则，并按本次 `Tools` 列表裁剪（仅四个普通文件工具的子代理看不到 elevated 提示）。状态改变后的下一次请求即反映（每次收集读取最新状态）。
 
 测试：`internal/host/sandbox_test.go` 覆盖显式 `--workspace` → workspace；pending → 批准 → 创建目录 → workspace（之后普通内部读无审批、普通外部读直接 denied，`read_file_elevated` 才弹审批并读到外部文件）；pending → 拒绝 → none（触发调用本身即可越界，后续 shell/write_file 无审批）；无 approver fail closed，保持 pending 且不创建目录；持久化/重启（批准→workspace、拒绝→none、显式 flag 覆盖 none）；status 的 `sandbox_mode`/`workspace`；pending 下 memory 工具不被阻塞。`internal/host/sandbox_elevated_test.go` 覆盖 pending 下 elevated：批准 consent 后仍需第二次 elevated 审批；拒绝 consent → none 直接执行无第二次审批；无 approver fail closed。`internal/tools/{files,search,shell}/sandbox_mode_test.go` 覆盖 none 模式普通与 elevated 越界读写/搜索/命令免审批、pending fail closed、workspace 普通越界直接 denied。`internal/clientcli/sandbox_test.go` 与 `internal/clientweb/sandbox_ui_test.go` 覆盖 CLI 文案、WebUI 标记/i18n/状态代理。`internal/app` 覆盖无效 `--workspace` 不再立即 USAGE（Host 可 ready）；`internal/starter` 覆盖不再默认注入 cwd。
+
+## 阶段 29–37：OS 强制 Workspace 写边界（Windows WRITE_RESTRICTED + Linux Landlock，默认 fail-closed）
+
+> **机制演变（诚实记录）**：阶段 29–36 曾尝试 Windows AppContainer。Lead 在 `super_workspace_exec` 高权限下逐轮真实 smoke：修复 `CreateAppContainerToken` 首参数（阶段 31 → 成功创建/启动 AppContainer helper）后，依次暴露 AppContainer 需要逐级祖先 traverse、祖先 ACL 写入挂起（`SetNamedSecurityInfoW` 急切继承重传播）、`AccessCheck` 需 impersonation token，最终确认 **AppContainer token 对卷根 `D:\` 没有 traverse，且卷根 DACL 不可写**（阶段 36），任意位于卷根下的用户 Workspace 都不可行。按用户批准，**阶段 37 起 Windows 后端改为 DSH 式受限令牌：`WRITE_RESTRICTED` + 每 Workspace 写能力 SID + Low integrity + 既有 Job Object**；不再授予任何祖先/卷根/exe ACL，也不创建 AppContainer profile/token。Linux Landlock 保持不变（读写白名单）。**Windows 受限令牌后端已由 Lead 在 `super_workspace_exec` 高完整性真实运行 `TestRealOSBoundarySmoke` 通过（0.89s）**：workspace 内读/写/新建/删除成功，外部写/删除被 OS 拒，helper `read_file` 返回 `INSIDE-OK`；outside read 按设计允许并如实日志。此前阶段 38 修复 `SeChangeNotifyPrivilege` 重新启用、阶段 39 修复 helper 绝对路径 `EvalSymlinks` 对祖先 `FindFirstFile` 的 list 权限依赖。子代理受限环境嵌套 `CreateRestrictedToken` 返回 `ERROR_INVALID_PARAMETER/ERROR_PRIVILEGE_NOT_HELD`，其本地验证范围是构建/单测/模拟。
+
+### 两条路线与 fail-closed 能力错误
+
+- **普通 `list_dir`/`read_file`/`write_file`/`edit_file`/`glob`/`grep`/`shell`（workspace 模式）**：由 OS 原语在底层强制（Windows 为写/删除限制；Linux 为文件系统读写白名单），路径解析与静态扫描仍作更早、更友好的 `sandbox denied` 诊断。**Windows 的读隔离不在 OS 后端范围**（见下）。
+- **`*_elevated`** 经审批后明确是无沙箱路线；**`none`**（用户拒绝沙盒）无边界、无审批。两者语义保持不变。
+- **默认 fail-closed**：workspace 模式下 OS 边界初始化失败时，普通工具返回：
+  ```text
+  sandbox unavailable: OS-level workspace isolation could not be enabled for read_file (<mechanism>: <reason>). Ordinary workspace tools fail closed and will NOT fall back to path checks or a static scan. To proceed explicitly, reject/disable the workspace sandbox to use no-sandbox mode, or call read_file_elevated to request user approval for an unsandboxed operation.
+  ```
+  `internal/workspace.OSBoundaryError` 包装 `workspace.ErrOSBoundaryUnavailable`；`workspace.SandboxUnavailableError(tool, err)` 生成上述可操作文案。**不静默退回路径检查**；模型可据此说明或调用对应 `*_elevated` 申请提权，用户也可显式选 no-sandbox。
+
+### Windows：WRITE_RESTRICTED 受限令牌（阶段 37 新后端）
+
+实现全部重写于 `internal/workspace/osboundary_windows.go`，由 `internal/host/os_sandbox.go` 与 `internal/tools/shell/shell.go` 接入；`kernelbase!CreateAppContainerToken`、AppContainer profile、`icacls`、祖先/inherited/exe ACL 均不再使用。
+
+1. **每 Workspace 写能力 SID**：按规范 Workspace 路径小写归一后的 SHA-256 前 16 字节拆成四个子权限，构成 `S-1-5-21-<a>-<b>-<c>-<d>`；它是确定性的 capability 身份，不是账号或 AppContainer SID。只放进受限 SID 列表与本 Workspace 的 DACL。
+2. **CreateRestrictedToken**：`OpenProcessToken(CurrentProcess, TOKEN_ALL_ACCESS)` 打开源令牌；`GetTokenInformation(TokenGroups)` 查找 `SE_GROUP_LOGON_ID` 的 logon SID（复制）；以 `flags = DISABLE_MAX_PRIVILEGE(0x1) | WRITE_RESTRICTED(0x8)`、不删除 SID/特权、restricting SIDs = `[logonSID, Everyone(S-1-1-0), workspaceWriteSID]` 调用 `advapi32!CreateRestrictedToken`，得到 primary token。logon SID + Everyone 用于 DLL 初始化/CNG/每-logon 对象（与 DSH/POC 一致）；Authenticated Users/INTERACTIVE/LOCAL 不在列表中。**阶段 38 修复**：`DISABLE_MAX_PRIVILEGE` 实际会把 `SeChangeNotifyPrivilege` 也禁用（常见的 workpen/Cortex 限制令牌问题）；缺失它时相对 cwd 的 shell 成功，但 helper 用绝对路径 `canonicalRoot/Resolve` 需越过祖先 traverse，会 Access denied。创建 token 后立即 `LookupPrivilegeValueW("SeChangeNotifyPrivilege")` + `AdjustTokenPrivileges(..., SE_PRIVILEGE_ENABLED)` 重新启用“绕过遍历检查”；失败或 `ERROR_NOT_ALL_ASSIGNED` 则 fail-closed（能力错误），不放宽 ACL/读写边界。`canonicalRoot` 错误区分 EvalSymlinks vs Stat 便于诊断。任何步骤失败返回能力错误并关闭已创建 token。
+3. **Workspace 写权限 ACE**：`GetNamedSecurityInfoW` → 将旧 DACL 私有副本中的 `INHERITED_ACE` 标志清除（materialize 成显式 ACE，保证 raw 写入不丢既有授权）→ `SetEntriesInAclW` 加一条 workspace SID 的 `FILE_ALL_ACCESS`（`0x001F01FF`）→ `InitializeSecurityDescriptor/SetSecurityDescriptorDacl/MakeSelfRelativeSD` → `SetFileSecurityW` 只写该对象（不触发 `SetNamedSecurityInfoW` 的急切继承重传播，不用 icacls 子进程）。`filepath.WalkDir` 遍历 Workspace 根和所有已有后代，**跳过 symlink/reparse 项**；目录 ACE 带 `OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE`，根最后写；新文件继承。**不触碰任何祖先、卷根或可执行文件 ACL**。
+4. **Low integrity**：`SetTokenInformation(TokenIntegrityLevel, TOKEN_MANDATORY_LABEL{S-1-16-4096})` 把受限令牌降到 Low；对 Workspace 根和所有已有后代用 `AddMandatoryAce` + 自相对 SACL + `SetFileSecurityW(LABEL_SECURITY_INFORMATION)` 加 Low `SYSTEM_MANDATORY_LABEL_NO_WRITE_UP` 标签（目录 `OI|CI` 可继承，文件单对象）。新子项同时继承标签与写 SID ACE。这样即使某对象对 Everyone 有写 ACE，Medium/High integrity 对象也会被 mandatory no-write-up 挡住。
+5. **默认 DACL**：`GetTokenInformation(TokenDefaultDacl)` 后在默认 DACL 追加 workspace SID 的 `FILE_ALL_ACCESS` ACE，`SetTokenInformation(TokenDefaultDacl)` 写回；让被约束子进程创建的新对象（如 PowerShell/孙进程匿名管道）能通过 restricted 写检查。失败 fail-closed。
+6. **helper/shell 启动**：`prepareHelperCommand` 只设置 `SysProcAttr.Token` = 受限 primary token（Go 用 `CreateProcessAsUser`）与 `CREATE_NO_WINDOW`；既有 PowerShell 编码封装、Job Object 杀树、stdout/stderr 捕获/预览/上限、超时/取消、`shell_logs`/`read_shell_log` 不变。普通 files/search helper re-exec 在读取参数前由 `applySelfOSBoundary` 验证 `TokenRestrictedSids` 中包含本 Workspace 能力 SID（不再验证 `TokenIsAppContainer`）。`*_elevated`/`read_shell_log`/`memory_*` 不走此包装；子代理同样只有普通文件工具走 helper。
+7. **helper 绝对路径不枚举祖先（阶段 39）**：Windows `filepath.EvalSymlinks` 的 `toNorm/normBase` 会对路径每一级祖先（含 `D:\`、Temp 根）调用 `FindFirstFile` 做大小写规范化，需要 `FILE_LIST_DIRECTORY`；受限 token 在 Workspace 外没有该权限，因此 helper 的 `canonicalRoot` 会 `Access denied`（shell 用 cwd 相对路径所以成功）。修复：Host 传入 helper 的 root 已是 canonical，Windows helper 的 files/search `canonicalRoot` 跳过 `EvalSymlinks`，仅 `Clean(abs)+os.Stat` 验证目录；`workspace.Resolve` 在 Windows helper 中走 `resolveHelperCandidate`——从已信任的 root 逐组件 `os.Lstat`/`os.Readlink` 解析（不做 FindFirstFile 祖先枚举），缺失尾部按原规则保留供新建，指向 Workspace 外的 symlink 返回 outside target 后仍被 `Within` 拒绝（保住 symlink 逃逸语义），链深上限 255，处理 junction `\\?\` 前缀。Host/正常进程继续用 `EvalSymlinks`，未给祖先/盘根增加任何权限。
+8. **残留/回收**：Workspace 写 SID ACE 与 Low mandatory label 是**常驻** ACL/SACL 改动（确定性 SID 跨会话复用，`Close` 只关 token，不撤销）；这是运维可见残留。没有祖先 ACL、exe RX 或 AppContainer profile 残留。旧 AppContainer 阶段在测试环境可能留下过 profile/祖先 ACE（如 `D:\Deepseek_Harness_Temp` 的 traverse 或被 raw 写入影响过继承，阶段 35 后代码已改为 materialize 继承授权），那属于开发机历史残留、不再是新路径行为。
+
+**Windows 已知边界（必须诚实）**：
+- `WRITE_RESTRICTED` 只交叉检查**写访问**；**读、网络、进程可见性不受限制**。普通文件/搜索工具的越界读仍由 `internal/workspace` 真实路径检查拒绝；但绕过扫描的 shell 混淆仍可读 Workspace 外文件（Windows 上不会得到 OS 读拒绝）。需要 OS 级读隔离请用 Linux Landlock、独立账户/容器/VM；不要把 Windows 后端宣称为完整读隔离。
+- DSH README 同款限制：restricting SIDs 中的 `Everyone` 的 ambient 写 ACE 仍在（例如某些 Everyone 可写且 Low label 允许的对象）；`WRITE_RESTRICTED` 对写是 intersection pass 2，不是所有写路径的完备沙箱。Low integrity mandatory label 是额外防线（默认 no-write-up 阻断 Medium/High 对象），但非低完整性对象/部分系统对象/硬链接等边界仍存在。
+- 授予 Workspace ACE/Low label 要求当前用户能写这些对象的 DACL/SACL（通常需为 Workspace 所有者）；不支持/拒绝时返回能力错误并 fail-closed，不退回仅路径检查。服务账号若没有 logon SID（TokenGroups 无 `SE_GROUP_LOGON_ID`）同样 fail-closed。
+- **控制台隔离不可用**：DSH 文档记录在受限 Low token 下 `CREATE_NO_WINDOW`/`CREATE_NEW_CONSOLE` 子进程会以 `STATUS_DLL_INIT_FAILED` 失败；本实现启动 helper/普通 shell 时**移除** `CREATE_NO_WINDOW` 并关闭 `HideWindow`，子进程共享 Host 控制台（保留原 `CREATE_NEW_PROCESS_GROUP` 与 Job Object）。这是已知外观/交互代价；不要把它说成可隐藏窗口的完整沙箱。
+- 无 AppContainer/网络 capability 语义：Windows 不提供 OS 级读隔离或网络隔离保证。
+
+### Linux：Landlock（非特权文件系统读写白名单，保持阶段 29）
+
+实现位于 `internal/workspace/osboundary_linux.go`：
+
+- 初始化用 `landlock_create_ruleset(NULL,0,LANDLOCK_CREATE_RULESET_VERSION)` 探测 ABI；旧内核/未启用 Landlock 返回 `Linux Landlock: ...` 能力错误并 fail-closed；其他平台明确 unsupported、fail-closed。
+- **普通 files/search**：Host re-exec 同二进制 helper（`MOTE_OS_SANDBOX_HELPER=files|search`），helper 在读取参数前应用 Landlock（`landlock_create_ruleset`/`landlock_add_rule`/`prctl(PR_SET_NO_NEW_PRIVS)`/`landlock_restrict_self`），再执行同一实现；ABI 1..3 handled access 掩码按版本适配（REFER ABI2、TRUNCATE ABI3）。
+- **普通 shell**：`WrapShellCommand` 换成当前二进制 helper（携带原 `/bin/sh -c ...` argv），helper 应用 Landlock 后 `syscall.Exec` 成 shell（保留 pid/进程组，超时仍杀整组）；捕获/日志/超时/取消/环境清理沿用原实现。
+- **规则**：Workspace 根=全部 handled 读写/创建/删除/执行；`/usr`、`/usr/local`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/lib32`、`/etc`、`/proc`、`/sys`、`/dev`=只读+执行；`/dev/null`、`/dev/zero`、`/dev/full`、`/dev/random`、`/dev/urandom`、`/dev/tty`=允许读写；其他位置（`/home` 其他用户、`/root`、`/tmp`、`/var`、其他挂载）读写均被内核拒。Landlock 只约束文件系统，不限制网络/进程可见性；`/proc` 只读仍暴露系统进程元数据。当前无 Linux 运行时（WSL/Docker 不可用），**Landlock 仅交叉编译与规则单测，未在本环境真实执行**。
+
+### 测试、模拟与真实 smoke
+
+- 单元：`internal/workspace/osboundary_test.go`（能力错误/可操作文案/测试模拟）、`internal/workspace/osboundary_windows_test.go`（`workspaceWriteSID` 确定性、大小写/尾斜杠稳定、不同根不同 SID）、`internal/workspace/osboundary_linux_test.go`（Landlock mask）、`internal/host/os_sandbox_test.go`（真实 OS 原语不可用环境 fail-closed：read_file/shell 返回可操作能力错误，模型可继续；真实可用主机 skip）、`internal/workspace/osboundary_smoke_test.go`（capability-gated 真实 OS 回归）。
+- **真实 smoke 断言（Windows 按新边界；阶段 43 Lead 高完整性实跑 PASS，0.89s）**：workspace 内 shell 读、写、新建、**删除**成功；workspace 外写与**删除**被 OS 拒绝（Linux 另断言 workspace 外读被 Landlock 拒绝；Windows 不再断言 OS 读拒绝，只记录“读允许 by design”）；普通 file-tool helper re-exec 读 Workspace 内文件成功，返回 `INSIDE-OK`。目录均为多层 `t.TempDir()/nested/...` 合成数据。
+- 测试环境：Go 测试二进制默认用**仅测试**的进程内模拟边界（`OS_SANDBOX_TEST_MOCK=1`，e2e 子进程在 TestMain 显式继承）；生产二进制不自动模拟；真实测试设 `OS_SANDBOX_REAL=1`。环境变量故意不用 `MOTE_` 前缀（否则 `childenv.Sanitized` 会剥离）。
+- **真实 smoke（普通权限、非嵌套受限环境；仅合成临时目录）**：
+  ```powershell
+  $env:OS_SANDBOX_REAL='1'
+  $env:GOCACHE='D:\Projects\Deepseek_Harness_Workspace\.gocache'; $env:GOMODCACHE='D:\Projects\Deepseek_Harness_Workspace\.gomodcache'; $env:GOPATH='D:\Projects\Deepseek_Harness_Workspace\.gopath'; $env:GOPROXY='off'
+  Set-Location D:\Projects\Deepseek_Harness_Workspace\mote
+  go test ./internal/workspace -run '^TestRealOSBoundarySmoke$' -count=1 -v
+  ```
+  ```bash
+  OS_SANDBOX_REAL=1 GOOS=linux GOARCH=amd64 go test ./internal/workspace -run '^TestRealOSBoundarySmoke$' -count=1 -v
+  ```
+  失败时 stderr 给出 API 名称/Win32 错误（如 `CreateRestrictedToken`、`SetFileSecurityW`、`SetTokenInformation`）或 Landlock syscall 错误，不会当作成功。
 
 ## 审批基础设施：`internal/approval`
 
@@ -169,7 +229,7 @@ type Approver interface {
 - **Unix 紧贴 flag 的绝对路径**：`-I/usr/include`、`-o/tmp/x` 检查后缀。
 - URL（`scheme://...`）跳过；`nul`（Windows）和上述 `/dev/null` 等安全设备跳过。
 
-**必须诚实说明的局限（不是 OS 级沙箱）**：这是路径级、静态启发式检测，无法抵抗故意混淆或运行时构造路径的 shell 表达式。例如：通用变量拼接/间接引用之后才形成路径（PowerShell 扫描只对 `$env:*`/home 类变量报 finding，不解析任意 `$var`）、`$()` 内嵌套引号/括号的复杂表达式、here-string/`Invoke-Expression`/`iex`、`powershell -EncodedCommand`/`cmd /c` 里再编码的命令、`base64 -d | sh`、脚本文件内部访问外部、PATH 上的程序自己读写外部文件、复杂复合语句（`for`/`foreach`/`if`/scriptblock 函数/别名/`&` 调用运算符间接调用）、带引号/转义的变形、PowerShell 反引号混淆、`--%` stop-parsing、通配符/provider 路径（`HKLM:` 等）、硬链接或审批后替换的 target、Windows 8.3 短名/重解析点等。**通过 shell 能运行的任何东西仍以 Host 用户权限运行**；扫描通过 ≠ 沙箱保证。需要强隔离时请用操作系统账户/容器/虚拟机/文件系统权限，而不是只依赖本功能。Workspace 内正常命令（`ls -la`、`go test ./...`、`echo hi > out.txt`、`cd sub && cat ../inside.txt`、URL、Windows 下 `Write-Output 'hello'`、`Get-Content -LiteralPath inside.txt`、`Set-Location sub; Get-Content ..\inside.txt`、`Write-Output 'a;b|c'`、`1..5 | ForEach-Object { Write-Output 'loop' }`、`cmd /c echo workspace-local` 等）不会触发（有单测）。阶段 15 的普通沙盒只是把命中 finding 或 cwd 越界从“审批后放行”改为**直接 sandbox denied、不启动进程**；扫描漏报（混淆/脚本内部等）的边界仍在。`shell_elevated` 则是在用户显式批准后有意完全绕过边界与扫描、允许任意命令的无沙箱路线。
+**扫描器的局限（普通 shell 在 workspace 模式另有阶段 29–37 的 OS 强制边界兜底：Windows 只兜底写/删除，Linux Landlock 读写都兜底）**：路径级静态启发式检测本身无法识别故意混淆或运行时构造路径的 shell 表达式。Windows 上被混淆的 shell 仍可能越界**读取**（WRITE_RESTRICTED 不限制读）；需要 OS 级读隔离用 Linux Landlock/容器/VM。例如：通用变量拼接/间接引用之后才形成路径（PowerShell 扫描只对 `$env:*`/home 类变量报 finding，不解析任意 `$var`）、`$()` 内嵌套引号/括号的复杂表达式、here-string/`Invoke-Expression`/`iex`、`powershell -EncodedCommand`/`cmd /c` 里再编码的命令、`base64 -d | sh`、脚本文件内部访问外部、PATH 上的程序自己读写外部文件、复杂复合语句（`for`/`foreach`/`if`/scriptblock 函数/别名/`&` 调用运算符间接调用）、带引号/转义的变形、PowerShell 反引号混淆、`--%` stop-parsing、通配符/provider 路径（`HKLM:` 等）、硬链接或审批后替换的 target、Windows 8.3 短名/重解析点等。**通过 shell 能运行的任何东西仍以 Host 用户权限运行**；扫描通过本身 ≠ 沙箱保证。阶段 29 起普通 workspace shell 在 OS 原语可用时由 AppContainer/Landlock 真正限制文件访问（扫描器只是早诊断），OS 原语不可用时按 fail-closed 拒绝而不是只靠扫描放行；`shell_elevated`/none 模式仍是有意的无沙箱路线。Workspace 内正常命令（`ls -la`、`go test ./...`、`echo hi > out.txt`、`cd sub && cat ../inside.txt`、URL、Windows 下 `Write-Output 'hello'`、`Get-Content -LiteralPath inside.txt`、`Set-Location sub; Get-Content ..\inside.txt`、`Write-Output 'a;b|c'`、`1..5 | ForEach-Object { Write-Output 'loop' }`、`cmd /c echo workspace-local` 等）不会触发（有单测）。阶段 15 的普通沙盒只是把命中 finding 或 cwd 越界从“审批后放行”改为**直接 sandbox denied、不启动进程**；扫描漏报（混淆/脚本内部等）的边界仍在。`shell_elevated` 则是在用户显式批准后有意完全绕过边界与扫描、允许任意命令的无沙箱路线。
 
 
 ## WebUI 审批卡片
@@ -209,20 +269,3 @@ type Approver interface {
   工作区: <workspace>
   输入 y/yes 批准，n/no 拒绝（不分大小写），Enter 提交:
   ```
-
-- 从同一个逐行输入流读取答案：非法输入打印「无效输入 ... 请输入 y/yes 或 n/no（不分大小写）」并重新提示；合法则 POST 决定，打印「已批准/已拒绝」后继续等原 SendMessage。**多个串行审批**会依次出现；临时 poll 错误会自动重试。若在待审批时输入流 EOF、没有更多行，则**取消该回合并报错，不会把 EOF 当批准**。审批挂起期间若轮询得到 pending:null（如外部取消）会清掉 pending；原本的普通逐行聊天（无审批）行为不变。ANSI 模式依然不输出任何 ANSI Escape。
-- **不读取**待审批以外的输入行（未遇到 pending 时，逐行循环的 scanner 并不消费这些行）；「读下一行作为 y/n」只在 pending 显示时发生。
-
-## 测试
-
-- `internal/approval`: Ask 阻塞/批准/拒绝/取消/Close、错误 id 不清 pending、只接受一次（并发 32 个 Decide 只 1 个成功）、并发 Ask 得 ErrBusy、id 唯一、description 必填、无 approver 得 ErrUnavailable。
-- `internal/workspace`: Canonical、前缀 sibling、Windows 大小写（条件测试）、symlink 解析、缺失尾部、NUL/空。
-- `internal/tools/files/approval_test.go`: 普通外部读/写/编辑/list 直接 sandbox denied（即使有会批准的 approver 也不被调用、无副作用、错误含对应 elevated 工具名）；elevated 外部读/写/编辑/list 审批显示正确 Request（Tool/action elevated_*、Reason 含 Elevation requested/unsandboxed、Target/Description/Workspace）、拒绝不改文件且错误含 description/target、无 approver fail closed、ctx 取消、审批期间 symlink 目标被换掉 → 拒绝；绝对/../回绕到内部普通工具免审批；elevated 即使在内部也仍审批；`files_chunk_test.go` 另测 `write_file append:true` 普通外部路径直接 denied、`write_file_elevated` 批准后 append；`description_test.go` 测 elevated schema（description 必填、additionalProperties=false、英文、与普通版同参）。`internal/tools/search/search_test.go` 测普通 glob/grep 外部起点直接 denied（不调用 approver）、`*_elevated` 无 approver ErrUnavailable/批准成功（Tool elevated、Action elevated_search、Reason）与拒绝、elevated 内部也审批、include 不越界；`sandbox_mode_test.go` 测 none 模式普通与 elevated 搜索免审批；`internal/tools/shell/log_test.go` 测普通取消/超时/截断后日志仍保存。
-- `internal/tools/shell`: schema 必填/英文说明/additionalProperties（普通与 elevated 同参）、表单校验；Workspace 内 `echo`/读文件/cwd/非零退出免审批；普通外部路径/cwd 外/../越界/env/tilde 直接 sandbox denied（不调用 approver、不启动进程、无 marker 副作用、错误含 shell_elevated）；`elevated_test.go` 测 elevated 无 approver fail closed、拒绝不执行、批准后外部命令/cwd/env/tilde 成功且 Request 字段正确、内部 elevated 仍审批、none 模式 elevated 免审批、stdout/stderr + `elevated: true` + shell_logs 保存 + read_shell_log、MOTE_* 清理、超时（1s）杀进程树、大输出截断、预览截断保留完整捕获、ctx 取消仍保存部分日志；`log_test.go` 普通路径回归；`encoding_test.go` 测编码别名/规范化、解码往返（含 BOM 优先级与截断）、非法 encoding 不启动/不审批、`shell_logs` 始终 UTF-8、preview 不切 rune，并在 Windows 实跑 PowerShell 输出 UTF-8/UTF-16LE/UTF-16BE/UTF-32LE/UTF-32BE/GBK/GB2312/GB18030/Big5/Shift_JIS/EUC-JP/EUC-KR/ISO-8859-1/Windows-1252/Windows-1251/ASCII（含 stderr）；`powershell_test.go`（Windows）测 argv/wrapper、多行/引号/Unicode 命令、退出码语义（`exit N`、最后原生命令、`$LASTEXITCODE`、cmdlet 失败、throw、语法错误）、`-EncodedCommand` 长度拒绝、timeout 与 ctx 取消杀嵌套 PowerShell 进程树；`scan_test.go` PowerShell lexer/扫描用例（`Get-Content`/`Set-Location`/`Write-Output`/`1..5 | ForEach-Object`/URL/重定向、单引号与反引号字面 `$` 不误报；`$env:`/`$HOME`/`~`/盘符/`..`/越界与双引号 `$()` 子表达式命中）；symlink 逃逸、`Set-Location`/`cd` 追踪。
-- `internal/host/approval_test.go`: 无 pending 的 GET/409/非法 body/405；挂起 SendMessage → 普通 read_file 外部先被 sandbox denied → 模型调用 `read_file_elevated` → GET 看到 pending（Tool/Action/Description/Target/Workspace/Reason）→ 错误 id 409 且 pending 保留 → approve 后完成并读到外部文件内容；elevated 拒绝 → tool/result `is_error=true` 且 error 含 description/target，模型继续下一步；取消刚 SendMessage → pending 清空、同一 id 过后 409；shell 内普通命令免审批、外部普通命令 denied、`shell_elevated` 才审批并输出 `elevated: true`；子代理只拿四个普通文件工具、越界读直接 denied、不弹审批、无 elevated 权限；status.workspace 规范路径。`internal/host/sandbox_test.go` / `sandbox_elevated_test.go` 另测 pending→批准→workspace 的三段顺序（同意、普通 denied、elevated 审批）、pending elevated 同意批准后第二次提权审批、拒绝同意→none 直接执行、无 approver fail closed。`internal/host/taskpool_test.go` 用 `async_run(tool:"shell_elevated")` 测后台 elevated 审批 gate。`internal/contextinject/builtin_test.go` 测 tool-guidance 两条路线与按 Tools 裁剪（子代理无 elevated 文字）。
-- `internal/apiclient/approval_test.go`: Get/Decide 请求形状、approve=false 仍显式发送、409→CONFLICT、context 取消、ApprovalContext 的 5 秒默认 deadline 与保留更早 deadline。
-- WebUI：`approval_proxy_test.go`（代理 GET/POST、CSRF 缺失/跨源 403 不触达 Host、缺字段 400、409/502 映射、无 cookie 401、status.workspace）；`approval_runtime_test.go` + settings Node DOM harness 新增两段真实 app.js 测试：poll → 卡片显示各字段/输入禁用 → 批准按钮（提交中禁用、二次点击不重复 POST）→ 原 SendMessage 仍挂起 → 同回合第二个审批拒绝 → 外部取消清理 → 完成恢复；以及 409 过期提示、500 可重试并保留卡片、poll 瞬断后恢复。新增 12 语言 key 的 i18n 静态检查与 HTML/CSS 断言。
-- CLI：`clientcli/approval_test.go` 覆盖 y/yes/n/no 大小写、非法输入不清卡片、审批模式输入不污染正常 buffer、审批渲染多字段/小终端、Ctrl+C/Esc 取消、poll 生命周期/过期 seq/网络错误、决定成功/409/可重试失败/重复 Enter、finishChat 清卡片恢复普通输入；`approval_line_test.go` 用 httptest 假 Host（SendMessage 被 approval 阻塞）跑真实 line-mode：提示、非法输入、批准/拒绝、多个串行审批、poll 失败重试、EOF 取消不产生决定、无审批普通聊天回归、无 ESC 输出、workspace 启动摘要。
-- `internal/app` / `internal/starter`: 无效 `--workspace` 不再返回 usage（Host 以 pending 启动并可 ready）；`withDefaults` 只在显式给出时把 workspace 绝对化；`hostCommandArgs` 只在显式给出时传 `--workspace`；任务池 env 白名单。
-- 阶段 12B/15 的沙盒同意、普通直拒与 elevated 提权测试见上文「阶段 12B/15」一节的清单；任务池测试见 [tasks.md](tasks.md)。
-- 完整验收：`gofmt -w`、`go vet ./...`、`go test ./... -count=1`、`GOOS=linux GOARCH=amd64 go build ./...`、`git diff --check`。

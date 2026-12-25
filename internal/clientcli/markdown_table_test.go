@@ -768,8 +768,9 @@ func TestMarkdownTableLogViewResizeScrollAndStreaming(t *testing.T) {
 		t.Errorf("resized frame does not show the table:\n%s", frame)
 	}
 
-	// Streaming: partial table text arrives as plain live lines; the finished
-	// turn renders the GFM table once in the committed transcript.
+	// Streaming: the partial table is live-rendered through the same Markdown
+	// pipeline (so the box appears as soon as the delimiter row is complete);
+	// the finished turn renders the GFM table once in the committed transcript.
 	su := newVimUI(40, 16, &logView{})
 	su.setLanguage("en")
 	su.busy = true
@@ -779,12 +780,21 @@ func TestMarkdownTableLogViewResizeScrollAndStreaming(t *testing.T) {
 	if !su.applyStreamEvent(1, wire.StreamEvent{Type: wire.StreamEventTextDelta, Delta: partial}) {
 		t.Fatal("streaming text delta was rejected for the active sequence")
 	}
-	liveText := strings.Join(markdownRowsText(su.renderLiveLines(innerWidth(40))), "\n")
-	if strings.ContainsAny(liveText, "┌┬┐├┼┤└┴┘│") {
-		t.Errorf("live streaming lines should stay plain text, got:\n%s", liveText)
+	liveRows := su.renderLiveLines(innerWidth(40))
+	if len(liveRows) < 2 {
+		t.Fatalf("live streaming block missing Markdown rows: %+v", liveRows)
 	}
-	if !strings.Contains(liveText, "| Name | Value |") {
-		t.Errorf("live streaming block lost the in-flight table text:\n%s", liveText)
+	liveText := strings.Join(markdownRowsText(liveRows), "\n")
+	if !strings.ContainsAny(liveText, "┌┬┐├┼┤└┴┘│") {
+		t.Errorf("live streaming block should render the in-flight GFM table, got:\n%s", liveText)
+	}
+	if got, want := liveRows[1:], renderMarkdown(partial, innerWidth(40)); !markdownRowsEqual(got, want) {
+		t.Errorf("live table rows differ from one-shot Markdown:\ngot  %q\nwant %q", markdownRowsDump(got), markdownRowsDump(want))
+	}
+	for _, want := range []string{"Name", "Value", "alpha", "thr"} {
+		if !strings.Contains(liveText, want) {
+			t.Errorf("live streaming block lost in-flight table text %q:\n%s", want, liveText)
+		}
 	}
 	full := strings.Join([]string{
 		"| Name | Value |",

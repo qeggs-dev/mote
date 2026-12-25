@@ -68,6 +68,8 @@ Agent 对带有效 `description` 的工具调用，在模型可见的工具结�
 
 ## Workspace 边界与审批（阶段 15 两条路线）
 
+> **阶段 29–37 提示**：普通 workspace 工具写/删除越界由 OS 原语强制（Windows 为 WRITE_RESTRICTED 受限令牌 + Low integrity：只强制写/删除；Linux 为 Landlock：读写白名单），本节的路径/扫描规则仅作更早诊断；OS 原语不可用时默认 fail-closed 并返回 `sandbox unavailable`（详见 [workspace-approval.md](workspace-approval.md) 阶段 29–37）。
+>
 > **阶段 12B 基础**：`--workspace` 缺省/无效进入 `pending`；首次工作区工具调用通过 approval 协议询问是否建立沙盒（`Tool:"workspace"`, `Action:"sandbox"`）：批准→`workspace`（可创建候选目录），拒绝→`none`（no-sandbox）。`pending` 时工具自身 fail closed。**阶段 15 更新**：workspace 模式下普通工具越界不再审批放行，而是直接拒绝；需要访问外部时显式调用 `*_elevated` 工具，先审批再以无沙箱模式执行。详见 [workspace-approval.md](workspace-approval.md)。
 
 - 文件、搜索与 shell 工具都接受相对路径和绝对路径；用 `internal/workspace.Resolve` 解析（最长已存在前缀 `EvalSymlinks`，缺失尾部拼回）。**普通工具的目标在 Workspace 内**（包括绝对路径、`../root/inside` 回绕、指向内部的 symlink）→ 直接执行、不询问。
@@ -77,7 +79,7 @@ Agent 对带有效 `description` 的工具调用，在模型可见的工具结�
 - `write_file` / `edit_file`（及其 elevated 版）不允许把 Workspace 根目录本身作为目标。写入使用同目录临时文件 + rename，并保留既有权限位；新文件 0644；`write_file_elevated` 与普通版共享原子追加和 `writeMu` 串行化。
 - **`pending` 下的 elevated**：先走现有沙盒 consent（批准→进入 workspace，然后同一调用**仍需第二次** elevated 审批；拒绝→进入 none，同一调用直接无沙箱执行、无需第二次审批）；无 approver/ctx 取消在 consent 阶段即失败关闭。
 - **`none` 模式**：普通与 elevated 工具都无边界、无路径审批、无 shell 静态扫描；elevated 直接执行不调用 `approval.Ask`。
-- **这是路径级与审批层面的边界，不是操作系统级沙箱**：Host 以启动用户权限运行。普通 `shell` 的外部路径检测是静态启发式，不能抵抗故意混淆的 shell 表达式或程序内部的访问；被批准的 `shell_elevated` 有意绕过一切边界与扫描（见 [workspace-approval.md](workspace-approval.md)）。
+- **OS 强制边界（阶段 29–37，默认 fail-closed）**：路径解析与 shell 静态扫描只作为早诊断，不是安全边界。workspace 模式下普通文件/搜索工具经 `internal/host/os_sandbox.go` 的 `osSandboxTool` 走 OS 沙箱 helper。**Windows（阶段 37 新后端）**：`WRITE_RESTRICTED` 受限令牌 + 每 Workspace 写能力 SID + Low integrity token 与 Workspace Low no-write-up 标签；helper 与 shell 以受限 token 启动，只强制写/删除，**不强制读**——Workspace 外读仍靠路径检查，混淆 shell 的越界读在 Windows 上不受 OS 阻止；不修改祖先/卷根 ACL。**Linux**：Landlock 文件系统读写白名单，helper 自限后执行同一 files/search 实现，普通 shell 经 helper `syscall.Exec`（读写都被 OS 限制）。若 OS 原语不可用（嵌套受限环境/旧内核/无 logon SID/ACL 权限不足），普通工具返回 `sandbox unavailable: OS-level workspace isolation ... Ordinary workspace tools fail closed and will NOT fall back to path checks ... call <tool>_elevated ... no-sandbox`，**不静默退回路径检查**；用户显式选择 no-sandbox 或 elevated 审批后才可无边界。被批准的 `shell_elevated` 有意绕过一切边界与扫描。详见 [workspace-approval.md](workspace-approval.md) 阶段 29–37。
 
 ## read_file：无分片与行分片
 

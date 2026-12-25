@@ -104,6 +104,12 @@ type liveState struct {
 	step       int
 	compacting bool
 	tools      []*liveToolView
+
+	// md caches the incremental Markdown rendering of content for the live
+	// block only (committed transcript blocks are cached by logView). It is
+	// reset with the whole liveState on a new turn / finish / interrupt and
+	// invalidated when a new step or tool starts.
+	md *markdownStreamCache
 }
 
 func (u *vimUI) ensureLiveTool(ev wire.StreamEvent) *liveToolView {
@@ -148,16 +154,22 @@ func (u *vimUI) applyStreamEvent(seq int, ev wire.StreamEvent) bool {
 	}
 	switch ev.Type {
 	case wire.StreamEventStepStarted:
+		if u.live.step != ev.Step {
+			// A new step must not inherit the previous step's cached rows.
+			u.live.md = nil
+		}
 		u.live.step = ev.Step
 		u.live.compacting = false
 	case wire.StreamEventCompaction:
 		u.live.compacting = true
+		u.live.md = nil
 	case wire.StreamEventTextDelta:
 		u.live.content += ev.Delta
 	case wire.StreamEventReasoningDelta:
 		u.live.reasoning += ev.Delta
 	case wire.StreamEventToolCallStarted:
 		u.live.compacting = false
+		u.live.md = nil
 		u.ensureLiveTool(ev)
 	case wire.StreamEventToolCallDelta:
 		t := u.ensureLiveTool(ev)
@@ -216,9 +228,14 @@ func (u *vimUI) renderLiveLines(width int) []renderedLog {
 		}
 	}
 	if l.content != "" {
-		for _, ln := range strings.Split(strings.TrimRight(l.content, "\n"), "\n") {
-			add(ln, logPlain)
+		// Live assistant text goes through the same Markdown -> HTML -> ANSI
+		// pipeline as committed transcript entries. The incremental cache only
+		// re-renders the still-volatile tail of the document (see
+		// markdownStreamCache) so a long answer is not re-parsed per delta.
+		if l.md == nil {
+			l.md = &markdownStreamCache{}
 		}
+		out = append(out, l.md.render(l.content, width, markdownColorEnabled())...)
 	}
 	for _, t := range l.tools {
 		state := u.t("live.toolRunning")

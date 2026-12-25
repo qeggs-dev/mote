@@ -69,6 +69,7 @@ func (u *vimUI) runSessionsPage(r *repl, direction int) bool {
 		return true
 	}
 	u.log.blocks = u.log.blocks[:p.blockStart]
+	u.log.rev++
 	u.log.appendOutput(buf.String())
 	u.sessionPager = nil
 	if info.total > 0 && info.pageCount > 1 {

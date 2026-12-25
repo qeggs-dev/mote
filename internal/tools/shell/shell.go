@@ -314,7 +314,19 @@ func (t *Tool) Execute(ctx context.Context, args json.RawMessage) (string, error
 			return "", fmt.Errorf("sandbox denied: command appears to access paths outside workspace %q (%s); ordinary shell commands cannot run with obvious external access. Use shell_elevated to request user approval to run this command unsandboxed, or rewrite it to stay inside the workspace.", root, summarizeFindings(findings))
 		}
 	}
-	return t.run(ctx, cwd, command, timeout, enc)
+	// Ordinary workspace-mode shell is enforced by the OS (Windows
+	// WRITE_RESTRICTED token for writes/deletes; Linux Landlock for read/write). If the OS boundary cannot be enabled this
+	// is fail-closed: never silently fall back to the static scan that just
+	// ran above for precise diagnostics.
+	var boundary *workspace.OSBoundary
+	if enforced && !t.elevated {
+		b, berr := workspace.GetOSBoundary(root)
+		if berr != nil {
+			return "", workspace.SandboxUnavailableError(ToolName, berr)
+		}
+		boundary = b
+	}
+	return t.run(ctx, cwd, command, timeout, enc, boundary)
 }
 
 // summarizeFindings caps the displayed reason so a token-heavy command does
@@ -398,7 +410,7 @@ func (b *limitedBuffer) Truncated() bool {
 // configured log sink before returning, including non-zero exits, timeouts,
 // capture truncation and caller cancellation. A caller cancellation still
 // returns ctx.Err().
-func (t *Tool) run(ctx context.Context, cwd, command string, timeout time.Duration, enc *outputEncoding) (string, error) {
+func (t *Tool) run(ctx context.Context, cwd, command string, timeout time.Duration, enc *outputEncoding, boundary *workspace.OSBoundary) (string, error) {
 	if enc == nil {
 		enc = defaultOutputEncoding()
 	}
@@ -423,6 +435,13 @@ func (t *Tool) run(ctx context.Context, cwd, command string, timeout time.Durati
 	cmd.Stderr = stderr
 	cmd.Stdin = nil
 	cmd.WaitDelay = 2 * time.Second
+	if boundary != nil {
+		wrapped, werr := boundary.WrapShellCommand(cmd)
+		if werr != nil {
+			return "", fmt.Errorf("cannot start OS-sandboxed shell: %w", werr)
+		}
+		cmd = wrapped
+	}
 
 	started := time.Now()
 	pt, err := startProcessTree(cmd)

@@ -274,6 +274,11 @@ func neutralizeLegacyTableDelimiters(source string) string {
 // It is separated so tests can assert the intermediate is genuine HTML.
 func markdownToHTML(source string) (string, error) {
 	source = truncateMarkdownSource(source, mdHTMLMaxSourceBytes)
+	// Live streams can pause inside raw HTML. Escape raw-HTML openers that are
+	// still unterminated at the end of the source so an in-flight <script>,
+	// <style>, comment or formatting element cannot swallow or duplicate the
+	// text that follows; balanced input is returned unchanged.
+	source = tolerantMarkdownHTMLSource(source)
 	source = neutralizeLegacyTableDelimiters(source)
 	var out strings.Builder
 	if err := markdownGoldmark().Convert([]byte(source), &out); err != nil {

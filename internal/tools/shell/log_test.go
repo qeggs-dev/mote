@@ -233,7 +233,10 @@ func TestShellLogPersistsTimeoutPartialOutput(t *testing.T) {
 	} else {
 		cmd = "printf 'before-timeout\n'; sleep 5"
 	}
-	out, err := callShell(t, tl, context.Background(), map[string]any{"description": "Time out after partial output", "command": cmd, "timeout_seconds": 1})
+	// Give the PowerShell wrapper enough startup time to emit the first line
+	// even under a loaded parallel test run; Start-Sleep still keeps the
+	// command alive until the timeout fires.
+	out, err := callShell(t, tl, context.Background(), map[string]any{"description": "Time out after partial output", "command": cmd, "timeout_seconds": 4})
 	if err != nil {
 		t.Fatalf("timeout returned error: %v", err)
 	}

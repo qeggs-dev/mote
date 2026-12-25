@@ -182,6 +182,7 @@ func (u *vimUI) setLanguage(lang string) {
 	u.lang = lang
 	if u.log != nil {
 		u.log.lang = lang
+		u.log.rev++ // tool-row chrome is localized and must re-render
 	}
 }
 

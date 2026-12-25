@@ -307,10 +307,10 @@ func (u *vimUI) approvalDetailLines(width int) []string {
 	return out
 }
 
-// renderFrame paints every row from the top-left and positions the cursor at
-// the end. It never emits a trailing newline on the last row, so it cannot
-// scroll the screen by accident.
-func (u *vimUI) renderFrame() string {
+// frameContent renders the current UI state into exactly h terminal rows and
+// the cursor state in effect at the end of the frame. It is the shared source
+// of truth for the full renderFrame and for the incremental frameWriter.
+func (u *vimUI) frameContent() ([]string, frameCursor) {
 	w := u.width
 	if w < 1 {
 		w = 1
@@ -559,22 +559,21 @@ func (u *vimUI) renderFrame() string {
 		colOnScreen = displayWidth(u.t("approval.promptPrefix")+" ") + cursorX(&u.approvalBuf, lay.rows, lay.cursorRow)
 	}
 
-	var b strings.Builder
-	b.WriteString("\x1b[?25l\x1b[H")
-	for i, line := range lines {
-		b.WriteString(line)
-		b.WriteString(ansiReset)
-		b.WriteString("\x1b[K")
-		if i < len(lines)-1 {
-			b.WriteString("\r\n")
-		}
+	cur := frameCursor{
+		row:    rowOnScreen,
+		col:    colOnScreen,
+		hidden: (u.busy && u.approval == nil) || u.showHelp || u.sessionChooser != nil || u.visual,
 	}
-	if (u.busy && u.approval == nil) || u.showHelp || u.sessionChooser != nil || u.visual {
-		b.WriteString("\x1b[?25l")
-	} else {
-		fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", rowOnScreen+1, colOnScreen+1)
-	}
-	return b.String()
+	return lines, cur
+}
+
+// renderFrame paints every row from the top-left and positions the cursor at
+// the end. It never emits a trailing newline on the last row, so it cannot
+// scroll the screen by accident. Tests and full redraws use it directly; the
+// interactive loop uses frameWriter for row-level incremental output.
+func (u *vimUI) renderFrame() string {
+	lines, cur := u.frameContent()
+	return assembleFullFrame(lines, cur)
 }
 
 func (u *vimUI) statusLine(w int) string {
