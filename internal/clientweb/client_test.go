@@ -63,6 +63,7 @@ func TestHandlerRequiresBrowserKeyAndHidesHostToken(t *testing.T) {
 		"Host 版本", "协议版本", "Host PID", "WebUI 版本", "配置",
 		"新建会话", "会话", "发送", "消息输入框", "LLM 配置",
 		"Base URL", "模型", "API Key", "保存配置", "会话列表", "消息区",
+		"quote-action", "Alt+Q", "quote.label", "quote.add",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body missing %q", want)
@@ -269,6 +270,8 @@ func TestStaticAssetsReachableAndSafe(t *testing.T) {
 		"config-protocol", "config-reasoning", "config-system-prompt", "config-theme",
 		"config-current-password", "config-new-password", "lock-host", "password-save",
 		"password-remove", "export-log", "pending-steer", "send.steer",
+		"formatQuoteText", "buildQuoteInsertion", "selectionchange", "pointerdown",
+		"md-user-quote", "quote.add", "quote.inserted",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Errorf("app.js missing %q", want)

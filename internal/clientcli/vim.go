@@ -136,6 +136,17 @@ type vimUI struct {
 	// transcript while a turn is running. It is cleared on finish/interrupt so
 	// the final markdown/tool rendering is never duplicated.
 	live liveState
+
+	// Transcript selection and pending quote (see selection.go). sel is the
+	// visible inclusive cell range; visual is NORMAL's keyboard selection
+	// mode; mouseDown marks an in-progress left-button drag; pendingQuote is
+	// the confirmed Markdown blockquote sent before the next normal message.
+	sel          transcriptSelection
+	hasSel       bool
+	visual       bool
+	mouseDown    bool
+	selGoalX     int
+	pendingQuote string
 }
 
 func newVimUI(width, height int, log *logView) *vimUI {
@@ -160,6 +171,7 @@ func newVimUI(width, height int, log *logView) *vimUI {
 		nextToolID:       1,
 		now:              time.Now,
 		approvalResolved: map[string]bool{},
+		selGoalX:         -1,
 	}
 }
 
@@ -197,6 +209,13 @@ func (u *vimUI) handleKey(ev keyEvent) cliEffect {
 	}
 	if u.busy && u.approval != nil {
 		return u.handleApprovalKey(ev)
+	}
+	if isSelectionMouse(ev) {
+		u.handleMouseKey(ev)
+		return cliEffect{}
+	}
+	if u.visual {
+		return u.handleVisualKey(ev)
 	}
 	if u.busy {
 		u.handleBusyKey(ev)
@@ -355,6 +374,11 @@ func (u *vimUI) handleInsertKey(ev keyEvent) cliEffect {
 		u.buf.insertRune('\n')
 		u.goalX = -1
 	case keyBackspace:
+		if len(u.buf.text) == 0 && u.pendingQuote != "" {
+			u.clearPendingQuote()
+			u.flash = u.t("flash.quoteCleared")
+			return cliEffect{}
+		}
 		u.buf.backspace()
 		u.goalX = -1
 	case keyDelete:
@@ -398,6 +422,11 @@ func (u *vimUI) handleInsertKey(ev keyEvent) cliEffect {
 			u.killWordForward()
 		}
 	case keyEsc:
+		if u.pendingQuote != "" || u.hasSel {
+			u.clearPendingQuote()
+			u.flash = u.t("flash.quoteCleared")
+			return cliEffect{}
+		}
 		u.leaveInsertForNormal()
 	case keyCtrl:
 		switch ev.r {
@@ -547,15 +576,26 @@ func (u *vimUI) stashOrRestore() {
 // submit routes a submitted prompt: a leading "/" is a slash command, anything
 // else is conversation text sent to the Agent. In INSERT mode Enter submits;
 // newlines are inserted by Ctrl+J, Shift+Enter, or a trailing backslash+Enter.
+//
+// A confirmed transcript quote is prepended to ordinary chat text as an
+// ordinary Markdown blockquote (quote + "\n\n" + typed text, or the quote
+// alone). Slash commands never take the quote: it stays pending for the next
+// chat message. The combined text is what is echoed, pushed to history and
+// handed to the Host; the quote never travels through the approval path.
 func (u *vimUI) submit() cliEffect {
-	text := strings.TrimSpace(u.buf.String())
-	if text == "" {
+	typed := strings.TrimSpace(u.buf.String())
+	if typed == "" && u.pendingQuote == "" {
 		u.flash = u.t("flash.emptySubmit")
 		return cliEffect{}
 	}
-	if text == "/" {
+	if typed == "/" {
 		u.flash = u.t("flash.slashOnly")
 		return cliEffect{}
+	}
+	command := strings.HasPrefix(typed, "/")
+	text := typed
+	if !command && u.pendingQuote != "" {
+		text = combineQuotedMessage(u.pendingQuote, typed)
 	}
 	u.sessionPager = nil
 	u.pushHistory(text)
@@ -572,9 +612,12 @@ func (u *vimUI) submit() cliEffect {
 	u.lastCtrlD = time.Time{}
 	u.scroll = 0
 	u.flash = ""
-	if strings.HasPrefix(text, "/") {
+	if command {
+		// Commands are never quoted; keep the pending quote and its highlight
+		// for the next ordinary message.
 		return cliEffect{kind: effectCommand, text: text}
 	}
+	u.clearPendingQuote()
 	u.pendingText = text
 	return cliEffect{kind: effectChat, text: text}
 }

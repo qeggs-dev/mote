@@ -53,6 +53,7 @@
   }
 
   var els = {};
+  var quoteCandidate = '';
 
   function byId(id) { return document.getElementById(id); }
 
@@ -153,7 +154,12 @@
       statContext: byId('stat-context'),
       statTokensItem: byId('stat-tokens-item'),
       statTotalItem: byId('stat-total-item'),
-      statContextItem: byId('stat-context-item')
+      statContextItem: byId('stat-context-item'),
+      quoteAction: byId('quote-action'),
+      quoteBtn: byId('quote-action-btn'),
+      quoteLabel: byId('quote-action-label'),
+      quoteAssist: byId('quote-assist'),
+      quoteStatus: byId('quote-status')
     };
   }
 
@@ -670,6 +676,7 @@
 
   function openConfig() {
     if (!els.configPanel || state.locked) { return; }
+    hideQuoteAction();
     hideAlert(els.configMessage);
     hideAlert(els.securityMessage);
     hideAlert(els.lockMessage);
@@ -1005,12 +1012,419 @@
     return wrap;
   }
 
-  function appendMessageContent(wrap, text) {
+  function appendMessageContent(wrap, text, role) {
     var body = document.createElement('div');
     body.className = 'msg-content' + (text === '' ? ' empty' : '');
-    body.textContent = text === '' ? t('msg.empty') : text;
+    if (text === '') {
+      body.textContent = t('msg.empty');
+    } else if (role === 'user') {
+      appendUserQuoteContent(body, text);
+    } else {
+      body.textContent = text;
+    }
     wrap.appendChild(body);
   }
+
+  // ---- selected-text quotes ------------------------------------------------
+  // A quote is ordinary Markdown: one "> " prefix per normalized line. It is
+  // inserted into the textarea at the caret and sent as plain user text. The
+  // same explicit blockquote lines are rendered literally in user bubbles.
+  var QUOTE_BLOCK_TAGS = markdownNameSet('address article aside blockquote dd div dl dt figcaption figure footer h1 h2 h3 h4 h5 h6 header li main nav ol p pre section table tbody tfoot thead tr ul');
+  var QUOTE_CELL_TAGS = markdownNameSet('td th');
+
+  function normalizeQuoteNewlines(text) {
+    return String(text === undefined || text === null ? '' : text).replace(/\r\n?/g, '\n');
+  }
+
+  function formatQuoteText(text) {
+    var lines = normalizeQuoteNewlines(text).split('\n');
+    for (var i = 0; i < lines.length; i++) { lines[i] = '> ' + lines[i]; }
+    return lines.join('\n');
+  }
+
+  function quoteTextOf(text) {
+    return normalizeQuoteNewlines(text).replace(/^ {0,3}>[ \t]?/gm, '');
+  }
+
+  function messageQuoteRanges(text) {
+    var source = normalizeQuoteNewlines(text);
+    var re = /^ {0,3}>[^\n]*(?:\n {0,3}>[^\n]*)*/gm;
+    var ranges = [];
+    var match;
+    while ((match = re.exec(source)) !== null) {
+      if (match[0] === '') { re.lastIndex++; continue; }
+      if (quoteTextOf(match[0]).trim() !== '') {
+        ranges.push({ start: match.index, end: match.index + match[0].length });
+      }
+    }
+    return ranges;
+  }
+
+  // Mirror DSH's quote-rule separator: a blank-line run beside a quote shows
+  // as one space, and newlines beyond that blank line stay line breaks. A
+  // single newline stays literal; runs inside ordinary text are untouched.
+  function userQuoteSeparatorText(count) {
+    if (count < 2) { return ''; }
+    var rest = count - 2;
+    if (rest <= 0) { return ' '; }
+    var out = '';
+    for (var i = 0; i < rest; i++) { out += '\n'; }
+    return out;
+  }
+
+  function userQuoteGapText(gap, afterQuote, beforeQuote) {
+    if (gap === '') { return ''; }
+    if (/^\n+$/.test(gap)) {
+      if ((afterQuote || beforeQuote) && gap.length >= 2) { return userQuoteSeparatorText(gap.length); }
+      return gap;
+    }
+    var lead = '';
+    var trail = '';
+    var rest = gap;
+    if (afterQuote) {
+      var leadCount = 0;
+      while (leadCount < rest.length && rest.charAt(leadCount) === '\n') { leadCount++; }
+      if (leadCount >= 2) { lead = userQuoteSeparatorText(leadCount); rest = rest.slice(leadCount); }
+    }
+    if (beforeQuote && rest !== '') {
+      var trailCount = 0;
+      while (trailCount < rest.length && rest.charAt(rest.length - 1 - trailCount) === '\n') { trailCount++; }
+      if (trailCount >= 2) { trail = userQuoteSeparatorText(trailCount); rest = rest.slice(0, rest.length - trailCount); }
+    }
+    return lead + rest + trail;
+  }
+
+  function appendUserQuoteContent(body, text) {
+    var source = normalizeQuoteNewlines(text);
+    var ranges = messageQuoteRanges(source);
+    if (ranges.length === 0) { body.appendChild(document.createTextNode(source)); return; }
+    body.classList.add('has-user-quote');
+    var cursor = 0;
+    var previousQuote = false;
+    for (var i = 0; i < ranges.length; i++) {
+      var range = ranges[i];
+      if (range.start > cursor) {
+        var gap = userQuoteGapText(source.slice(cursor, range.start), previousQuote, true);
+        if (gap !== '') { body.appendChild(document.createTextNode(gap)); }
+      }
+      var quote = document.createElement('blockquote');
+      quote.className = 'md-user-quote';
+      quote.setAttribute('data-user-quote', 'true');
+      quote.appendChild(document.createTextNode(quoteTextOf(source.slice(range.start, range.end))));
+      body.appendChild(quote);
+      cursor = range.end;
+      previousQuote = true;
+    }
+    if (cursor < source.length) {
+      var tail = userQuoteGapText(source.slice(cursor), previousQuote, false);
+      if (tail !== '') { body.appendChild(document.createTextNode(tail)); }
+    }
+  }
+
+  // ---- quote action, selection validation and insertion -------------------
+  function quoteContentOfNode(node) {
+    var cur = node;
+    while (cur) {
+      if (cur.nodeType === 1 && cur.classList && cur.classList.contains('msg-content')) { return cur; }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  function nodeInside(node, ancestor) {
+    var cur = node;
+    while (cur) {
+      if (cur === ancestor) { return true; }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  function quoteNodeHidden(node, stopAt) {
+    var cur = node;
+    while (cur && cur !== stopAt) {
+      if (cur.nodeType === 1) {
+        if (cur.hidden) { return true; }
+        var tag = String(cur.tagName || '').toUpperCase();
+        if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION') { return true; }
+        if (cur.getAttribute) {
+          if (cur.getAttribute('hidden') !== null) { return true; }
+          if (cur.getAttribute('inert') !== null) { return true; }
+          if (cur.getAttribute('aria-hidden') === 'true') { return true; }
+        }
+        if (cur.classList && (cur.classList.contains('sr-only') || cur.classList.contains('quote-assist'))) { return true; }
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  function quoteProjectExcluded(el) {
+    if (el.hidden) { return true; }
+    if (el.classList && (el.classList.contains('sr-only') || el.classList.contains('quote-assist') || el.classList.contains('quote-status'))) { return true; }
+    if (el.getAttribute) {
+      if (el.getAttribute('hidden') !== null || el.getAttribute('inert') !== null) { return true; }
+      if (el.getAttribute('aria-hidden') === 'true') { return true; }
+    }
+    var tag = String(el.tagName || '').toUpperCase();
+    return tag === 'BUTTON' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT';
+  }
+
+  function quoteProjectBoundary(node) {
+    if (!node || node.nodeType !== 1) { return ''; }
+    var tag = String(node.tagName || '').toUpperCase();
+    if (QUOTE_CELL_TAGS[tag]) { return '\t'; }
+    if (QUOTE_BLOCK_TAGS[tag]) { return '\n'; }
+    return '';
+  }
+
+  function quoteProjectNode(node) {
+    if (!node) { return ''; }
+    if (node.nodeType === 3) { return node.textContent || ''; }
+    if (node.nodeType === 11) { return quoteProjectChildren(node); }
+    if (node.nodeType !== 1) { return ''; }
+    var tag = String(node.tagName || '').toUpperCase();
+    if (tag === 'BR') { return '\n'; }
+    if (quoteProjectExcluded(node)) { return ''; }
+    return quoteProjectChildren(node);
+  }
+
+  function quoteProjectChildren(parent) {
+    var kids = parent.childNodes || parent.children || [];
+    var text = '';
+    var previous = null;
+    for (var i = 0; i < kids.length; i++) {
+      var child = kids[i];
+      var fragment = quoteProjectNode(child);
+      if (fragment === '') { continue; }
+      if (previous !== null) {
+        var left = quoteProjectBoundary(previous);
+        var right = quoteProjectBoundary(child);
+        var sep = (left === '\n' || right === '\n') ? '\n' : ((left === '\t' || right === '\t') ? '\t' : '');
+        if (sep === '\n') {
+          if (text.charAt(text.length - 1) !== '\n' && fragment.charAt(0) !== '\n') { text += '\n'; }
+        } else if (sep === '\t') {
+          var last = text.charAt(text.length - 1);
+          if (last !== '\t' && last !== '\n' && fragment.charAt(0) !== '\t' && fragment.charAt(0) !== '\n') { text += '\t'; }
+        }
+      }
+      text += fragment;
+      previous = child;
+    }
+    return text;
+  }
+
+  function extractQuoteSelectionText(range) {
+    try {
+      if (range && typeof range.cloneContents === 'function') {
+        var projected = quoteProjectNode(range.cloneContents());
+        if (projected !== '') { return projected; }
+      }
+    } catch (err) {}
+    try { return range && typeof range.toString === 'function' ? range.toString() : ''; } catch (err2) { return ''; }
+  }
+
+  function quoteSelectionBlocked() {
+    if (state.locked || state.approval) { return true; }
+    if (!state.currentId || state.loadingMessages) { return true; }
+    if (!els.input || els.input.disabled) { return true; }
+    if (els.composer && els.composer.hidden) { return true; }
+    if (els.appShell && els.appShell.hidden) { return true; }
+    if (els.lockScreen && !els.lockScreen.hidden) { return true; }
+    if (els.configPanel && !els.configPanel.hidden) { return true; }
+    return false;
+  }
+
+  function readQuoteSelection() {
+    if (quoteSelectionBlocked()) { return null; }
+    var sel = null;
+    try {
+      if (typeof window.getSelection === 'function') { sel = window.getSelection(); }
+      else if (typeof document.getSelection === 'function') { sel = document.getSelection(); }
+    } catch (err) { sel = null; }
+    if (!sel || sel.rangeCount !== 1 || sel.isCollapsed) { return null; }
+    var range = null;
+    try { range = sel.getRangeAt(0); } catch (err2) { return null; }
+    if (!range || range.collapsed) { return null; }
+    var startNode = range.startContainer;
+    var endNode = range.endContainer;
+    if (!startNode || !endNode) { return null; }
+    if (els.input && (nodeInside(startNode, els.input) || nodeInside(endNode, els.input))) { return null; }
+    var startContent = quoteContentOfNode(startNode);
+    var endContent = quoteContentOfNode(endNode);
+    if (!startContent || startContent !== endContent) { return null; }
+    if (!els.messages || !nodeInside(startContent, els.messages)) { return null; }
+    if (startContent.hidden) { return null; }
+    if (quoteNodeHidden(startNode, startContent) || quoteNodeHidden(endNode, startContent)) { return null; }
+    var text = normalizeQuoteNewlines(extractQuoteSelectionText(range)).replace(/^\s+|\s+$/g, '');
+    if (text === '') { return null; }
+    return { text: text, range: range, source: startContent };
+  }
+
+  function syncQuoteLabels() {
+    if (els.quoteLabel) { els.quoteLabel.textContent = t('quote.add'); }
+    if (els.quoteAssist) { els.quoteAssist.textContent = t('quote.assistant'); }
+    if (els.quoteBtn) {
+      els.quoteBtn.setAttribute('aria-label', t('quote.label'));
+      els.quoteBtn.setAttribute('title', t('quote.title'));
+    }
+  }
+
+  function hideQuoteAction() {
+    quoteCandidate = '';
+    if (els.quoteAction) { els.quoteAction.hidden = true; }
+  }
+
+  function positionQuoteAction(rect) {
+    var el = els.quoteAction;
+    if (!el || !rect) { return; }
+    var vw = Number(window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0) || 1024;
+    var vh = Number(window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0) || 768;
+    var bw = Number(el.offsetWidth || 0) || 78;
+    var bh = Number(el.offsetHeight || 0) || 32;
+    var pad = 8;
+    var gap = 8;
+    var rw = typeof rect.width === 'number' ? rect.width : ((rect.right || 0) - (rect.left || 0));
+    var left = rect.left + (rw - bw) / 2;
+    if (left < pad) { left = pad; }
+    if (left + bw > vw - pad) { left = vw - bw - pad; }
+    if (left < pad) { left = pad; }
+    var top = rect.top - bh - gap;
+    if (top < pad) { top = rect.bottom + gap; }
+    if (top + bh > vh - pad) { top = vh - bh - pad; }
+    if (top < pad) { top = pad; }
+    el.style.left = Math.round(left) + 'px';
+    el.style.top = Math.round(top) + 'px';
+  }
+
+  function updateQuoteAction() {
+    var selected = readQuoteSelection();
+    if (!selected || !els.quoteAction) { hideQuoteAction(); return; }
+    var rect = null;
+    try { rect = selected.range.getBoundingClientRect ? selected.range.getBoundingClientRect() : null; } catch (err) { rect = null; }
+    if (!rect || !isFinite(rect.left) || !isFinite(rect.top) || !isFinite(rect.bottom) || !isFinite(rect.right)) { hideQuoteAction(); return; }
+    var rw = typeof rect.width === 'number' ? rect.width : (rect.right - rect.left);
+    var rh = typeof rect.height === 'number' ? rect.height : (rect.bottom - rect.top);
+    if (!(rw > 0) && !(rh > 0)) { hideQuoteAction(); return; }
+    var viewWidth = Number(window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0) || 1024;
+    var viewHeight = Number(window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0) || 768;
+    if (rect.bottom < 0 || rect.top > viewHeight || rect.right < 0 || rect.left > viewWidth) { hideQuoteAction(); return; }
+    quoteCandidate = selected.text;
+    els.quoteAction.hidden = false;
+    syncQuoteLabels();
+    positionQuoteAction(rect);
+  }
+
+  function countTrailingNewlines(text) {
+    var n = 0;
+    for (var i = text.length - 1; i >= 0 && text.charAt(i) === '\n'; i--) { n++; }
+    return n;
+  }
+
+  function countLeadingNewlines(text) {
+    var n = 0;
+    while (n < text.length && text.charAt(n) === '\n') { n++; }
+    return n;
+  }
+
+  function buildQuoteInsertion(value, selectionStart, selectionEnd, quoteText) {
+    var text = String(value === undefined || value === null ? '' : value);
+    var raw = normalizeQuoteNewlines(quoteText).replace(/^\s+|\s+$/g, '');
+    if (raw === '') { return null; }
+    var start = Number(selectionStart);
+    var end = Number(selectionEnd);
+    if (!isFinite(start)) { start = text.length; }
+    if (!isFinite(end)) { end = start; }
+    start = Math.max(0, Math.min(Math.floor(start), text.length));
+    end = Math.max(start, Math.min(Math.floor(end), text.length));
+    var prefix = text.slice(0, start);
+    var suffix = text.slice(end);
+    var formatted = formatQuoteText(raw);
+    var leading = '';
+    if (prefix.length > 0) {
+      var tailCount = countTrailingNewlines(prefix);
+      if (tailCount < 2) { leading = tailCount === 0 ? '\n\n' : '\n'; }
+    }
+    var suffixNewlines = countLeadingNewlines(suffix);
+    var trailing = '';
+    if (suffix.length > 0) {
+      if (suffixNewlines < 2) { trailing = suffixNewlines === 0 ? '\n\n' : '\n'; }
+    } else {
+      trailing = '\n\n';
+    }
+    var insertion = leading + formatted + trailing;
+    var caret = prefix.length + insertion.length + suffixNewlines;
+    return {
+      value: prefix + insertion + suffix,
+      selectionStart: caret,
+      selectionEnd: caret,
+      caret: caret,
+      inserted: insertion,
+      formattedQuote: formatted
+    };
+  }
+
+  function clearQuoteBrowserSelection() {
+    try {
+      var sel = typeof window.getSelection === 'function' ? window.getSelection() : (document.getSelection ? document.getSelection() : null);
+      if (sel && typeof sel.removeAllRanges === 'function') { sel.removeAllRanges(); }
+    } catch (err) {}
+  }
+
+  function dispatchQuoteInputEvent() {
+    var ev = null;
+    try { if (typeof window.Event === 'function') { ev = new window.Event('input', { bubbles: true }); } } catch (err) { ev = null; }
+    if (ev && typeof els.input.dispatchEvent === 'function') { els.input.dispatchEvent(ev); }
+    else { autoGrow(); }
+  }
+
+  function insertQuoteText(rawText) {
+    if (quoteSelectionBlocked() || !els.input) { return false; }
+    var start = typeof els.input.selectionStart === 'number' ? els.input.selectionStart : els.input.value.length;
+    var end = typeof els.input.selectionEnd === 'number' ? els.input.selectionEnd : start;
+    var plan = buildQuoteInsertion(els.input.value, start, end, rawText);
+    if (!plan) { return false; }
+    els.input.value = plan.value;
+    try { if (typeof els.input.setSelectionRange === 'function') { els.input.setSelectionRange(plan.selectionStart, plan.selectionEnd); } } catch (err) {}
+    clearQuoteBrowserSelection();
+    hideQuoteAction();
+    dispatchQuoteInputEvent();
+    try { if (typeof els.input.focus === 'function') { els.input.focus(); } } catch (err2) {}
+    try { if (typeof els.input.setSelectionRange === 'function') { els.input.setSelectionRange(plan.selectionStart, plan.selectionEnd); } } catch (err3) {}
+    if (els.quoteStatus) {
+      els.quoteStatus.textContent = '';
+      els.quoteStatus.textContent = t('quote.inserted');
+    }
+    return true;
+  }
+
+  function insertQuoteFromAction() {
+    if (!els.quoteAction || els.quoteAction.hidden) { return false; }
+    if (quoteSelectionBlocked()) { hideQuoteAction(); return false; }
+    var selected = readQuoteSelection();
+    var text = selected ? selected.text : quoteCandidate;
+    if (!text || !/\S/.test(text)) { hideQuoteAction(); return false; }
+    return insertQuoteText(text);
+  }
+
+  function isQuoteInteractiveTarget(target) {
+    if (!target || target === document || target === document.body || target === els.quoteBtn) { return false; }
+    var tag = String(target.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY' || tag === 'OPTION';
+  }
+
+  function tryQuoteKeyboardShortcut(ev) {
+    if (!ev || ev.isComposing) { return false; }
+    if (quoteSelectionBlocked()) { return false; }
+    if (isQuoteInteractiveTarget(ev.target || document.activeElement || null)) { return false; }
+    var selected = readQuoteSelection();
+    var text = selected ? selected.text : ((els.quoteAction && !els.quoteAction.hidden) ? quoteCandidate : '');
+    if (!text || !/\S/.test(text)) { return false; }
+    if (typeof ev.preventDefault === 'function') { ev.preventDefault(); }
+    if (typeof ev.stopPropagation === 'function') { ev.stopPropagation(); }
+    return insertQuoteText(text);
+  }
+
 
   // ---- assistant Markdown rendering ---------------------------------------
   // A small dependency-free renderer that builds DOM nodes only. Raw HTML is
@@ -2305,7 +2719,7 @@
 
   function renderTextEntry(entry, role, text) {
     var wrap = createMessageArticle(entry, role);
-    appendMessageContent(wrap, text);
+    appendMessageContent(wrap, text, role);
     return wrap;
   }
 
@@ -2683,11 +3097,12 @@
     label.className = 'msg-role';
     label.textContent = t('role.user') + ' · ' + t('steer.pending');
     wrap.appendChild(label);
-    appendMessageContent(wrap, text);
+    appendMessageContent(wrap, text, 'user');
     return wrap;
   }
 
   function renderMessages() {
+    hideQuoteAction();
     renderStats();
     if (!els.messages) { return; }
     if (!state.currentId) {
@@ -2842,6 +3257,7 @@
 
   function syncComposerForApproval() {
     var waiting = !!state.approval;
+    if (waiting) { hideQuoteAction(); }
     if (els.composer) { els.composer.hidden = waiting; }
     if (els.approvalCard) { els.approvalCard.hidden = !waiting; }
     if (els.input) { els.input.disabled = waiting || state.locked; }
@@ -3358,6 +3774,7 @@
   }
 
   function clearSensitiveUi() {
+    hideQuoteAction();
     if (els.configApiKey) { els.configApiKey.value = ''; }
     clearPasswordFields();
     if (els.input) { els.input.value = ''; }
@@ -3472,6 +3889,12 @@
   }
 
   function onGlobalKeydown(ev) {
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+      var key = ev.key || '';
+      if (key === 'q' || key === 'Q' || ev.code === 'KeyQ') {
+        if (tryQuoteKeyboardShortcut(ev)) { return; }
+      }
+    }
     if (ev.key !== 'Escape') { return; }
     if (state.locked) { return; }
     if (els.configPanel && !els.configPanel.hidden) {
@@ -3523,6 +3946,7 @@
 
   function handleLocaleChange() {
     syncLanguageSelect();
+    syncQuoteLabels();
     if (state.hostChecked) { renderHostState(); renderSandboxState(state.hostStatus); }
     if (state.config || state.configError) { renderConfigSummary(); }
     updateConfigMeta();
@@ -3566,6 +3990,21 @@
       }
     });
     document.addEventListener('keydown', onGlobalKeydown);
+    if (els.quoteBtn) {
+      var keepQuoteSelection = function (ev) { if (ev && typeof ev.preventDefault === 'function') { ev.preventDefault(); } };
+      els.quoteBtn.addEventListener('mousedown', keepQuoteSelection);
+      els.quoteBtn.addEventListener('pointerdown', keepQuoteSelection);
+      els.quoteBtn.addEventListener('click', function (ev) {
+        if (ev && typeof ev.preventDefault === 'function') { ev.preventDefault(); }
+        insertQuoteFromAction();
+      });
+    }
+    document.addEventListener('selectionchange', updateQuoteAction);
+    document.addEventListener('mouseup', updateQuoteAction);
+    document.addEventListener('keyup', updateQuoteAction);
+    document.addEventListener('scroll', updateQuoteAction, true);
+    if (typeof window.addEventListener === 'function') { window.addEventListener('resize', updateQuoteAction); }
+    if (els.messages) { els.messages.addEventListener('scroll', updateQuoteAction); }
     els.configOpen.addEventListener('click', openConfig);
     els.configClose.addEventListener('click', closeConfig);
     els.configCancel.addEventListener('click', closeConfig);
@@ -3597,6 +4036,7 @@
     bindEls();
     bindEvents();
     setupLanguage();
+    syncQuoteLabels();
     setupTheme();
     autoGrow();
     updateExportButton();

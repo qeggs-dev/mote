@@ -31,18 +31,40 @@ func TestDecodeSGRMouseWheelAndModifiers(t *testing.T) {
 		{"shift alt ctrl wheel down", "<93;12;8", 'M', keyEvent{kind: keyWheelDown}},
 		{"motion bit wheel up", "<96;12;8", 'M', keyEvent{kind: keyWheelUp}},
 		{"motion bit wheel down", "<97;12;8", 'M', keyEvent{kind: keyWheelDown}},
-		// Mouse clicks, drags, releases and other buttons must not scroll.
-		{"left click", "<0;12;8", 'M', keyEvent{}},
+		// Left-button press/drag/release are decoded for transcript selection (they
+		// still must not scroll); middle/right buttons, no-button motion, legacy
+		// release code 3 and horizontal wheel remain ignored.
+		{"left press", "<0;12;8", 'M', keyEvent{kind: keyMouseDown, col: 12, row: 8}},
+		{"left drag", "<32;12;8", 'M', keyEvent{kind: keyMouseDrag, col: 12, row: 8}},
+		{"left release", "<0;12;8", 'm', keyEvent{kind: keyMouseUp, col: 12, row: 8}},
+		{"shift left press", "<4;12;8", 'M', keyEvent{kind: keyMouseDown, col: 12, row: 8}},
+		{"alt left press", "<8;12;8", 'M', keyEvent{kind: keyMouseDown, col: 12, row: 8}},
+		{"ctrl left press", "<16;12;8", 'M', keyEvent{kind: keyMouseDown, col: 12, row: 8}},
+		{"ctrl shift drag", "<52;12;8", 'M', keyEvent{kind: keyMouseDrag, col: 12, row: 8}},
+		{"modified release", "<20;12;8", 'm', keyEvent{kind: keyMouseUp, col: 12, row: 8}},
+		{"left drag row 1 col 1", "<32;1;1", 'M', keyEvent{kind: keyMouseDrag, col: 1, row: 1}},
 		{"middle click", "<1;12;8", 'M', keyEvent{}},
 		{"right click", "<2;12;8", 'M', keyEvent{}},
-		{"button 3", "<3;12;8", 'M', keyEvent{}},
-		{"left drag", "<32;12;8", 'M', keyEvent{}},
-		{"left release", "<0;12;8", 'm', keyEvent{}},
+		{"legacy button 3 press", "<3;12;8", 'M', keyEvent{}},
+		{"right drag", "<34;12;8", 'M', keyEvent{}},
+		{"middle drag", "<33;12;8", 'M', keyEvent{}},
+		{"no-button motion", "<35;12;8", 'M', keyEvent{}},
 		{"wheel release", "<64;12;8", 'm', keyEvent{}},
 		{"wheel down release", "<65;12;8", 'm', keyEvent{}},
 		{"wheel left", "<66;12;8", 'M', keyEvent{}},
 		{"wheel right", "<67;12;8", 'M', keyEvent{}},
+		{"horizontal wheel motion", "<99;12;8", 'M', keyEvent{}},
 		{"extended button", "<128;12;8", 'M', keyEvent{}},
+		{"extended left press", "<129;12;8", 'M', keyEvent{}},
+		{"right release", "<2;12;8", 'm', keyEvent{}},
+		{"middle release", "<1;12;8", 'm', keyEvent{}},
+		{"no-button motion release", "<35;12;8", 'm', keyEvent{}},
+		{"left release missing coords", "<0;12", 'm', keyEvent{}},
+		{"left press zero col", "<0;0;8", 'M', keyEvent{}},
+		{"left press negative row", "<0;12;-1", 'M', keyEvent{}},
+		{"left press extra field", "<0;12;8;1", 'M', keyEvent{}},
+		{"left press nonnumeric", "<zero;12;8", 'M', keyEvent{}},
+		{"left press no sgr marker", "0;12;8", 'M', keyEvent{}},
 		{"missing column", "<64;12", 'M', keyEvent{}},
 		{"column zero", "<64;0;8", 'M', keyEvent{}},
 		{"row zero", "<64;12;0", 'M', keyEvent{}},
@@ -70,12 +92,14 @@ func TestKeySourceSGRMouseInterleavedWithKeyboardAndPaste(t *testing.T) {
 		"\x1b[<65;12;8M" + // wheel down
 		"\x1b[5~\x1b[6~" + // PageUp/PageDown unchanged
 		"\x1b[13;2u" + // Shift+Enter unchanged
-		"\x1b[<0;12;8M\x1b[<0;12;8m" + // clicks ignored
+		"\x1b[<0;12;8M\x1b[<0;12;8m" + // left press + release (selection events)
+		"\x1b[<2;12;8M\x1b[<34;12;8M" + // right click and right drag stay ignored
 		"\x1b[200~hi\x1b[201~" + // bracketed paste unaffected
 		"x" +
 		"\x1b[<68;1;1M\x1b[<69;1;1M" // shift-modified wheel
 	got := collectKeys(t, in)
-	wantKinds := []keyKind{keyWheelUp, keyUp, keyWheelDown, keyPageUp, keyPageDown, keyNewline, keyPaste, keyRune, keyWheelUp, keyWheelDown}
+	wantKinds := []keyKind{keyWheelUp, keyUp, keyWheelDown, keyPageUp, keyPageDown, keyNewline,
+		keyMouseDown, keyMouseUp, keyPaste, keyRune, keyWheelUp, keyWheelDown}
 	if len(got) != len(wantKinds) {
 		t.Fatalf("decoded %d events %+v, want %d", len(got), got, len(wantKinds))
 	}
@@ -84,8 +108,11 @@ func TestKeySourceSGRMouseInterleavedWithKeyboardAndPaste(t *testing.T) {
 			t.Errorf("event %d = %+v, want kind %v", i, got[i], kind)
 		}
 	}
-	if got[6].text != "hi" || got[7].r != 'x' {
-		t.Errorf("paste/runes disturbed: %+v", got[6:8])
+	if got[6].col != 12 || got[6].row != 8 || got[7].col != 12 || got[7].row != 8 {
+		t.Errorf("mouse coordinates = %+v", got[6:8])
+	}
+	if got[8].text != "hi" || got[9].r != 'x' {
+		t.Errorf("paste/runes disturbed: %+v", got[8:10])
 	}
 }
 

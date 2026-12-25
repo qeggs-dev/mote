@@ -33,8 +33,9 @@ func TestMarkdownRendererRuntime(t *testing.T) {
 }
 
 // TestMarkdownStaticContracts pins the safe-rendering contract: assistant
-// Markdown uses DOM construction, user/reasoning stay textContent, and the CSS
-// uses theme tokens with scrollable code blocks.
+// Markdown uses DOM construction, user text stays literal except explicit quote
+// lines (also built only from text nodes), reasoning stays textContent, and the
+// CSS uses theme tokens with scrollable code blocks.
 func TestMarkdownStaticContracts(t *testing.T) {
 	for _, want := range []string{
 		"function renderMarkdownInto(container, source)",
@@ -49,15 +50,19 @@ func TestMarkdownStaticContracts(t *testing.T) {
 		"renderMarkdownInto(liveDom.content, live.content);",
 		"content.className = 'msg-content live-content md';",
 		"pre.textContent = reasoning;",
-		"body.textContent = text === '' ? t('msg.empty') : text;",
+		"appendUserQuoteContent(body, text);",
+		"body.textContent = text;",
+		"quote.className = 'md-user-quote';",
+		"quote.appendChild(document.createTextNode(quoteTextOf(source.slice(range.start, range.end))));",
 		"markdownSafeUrl",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Errorf("app.js missing Markdown safety contract %q", want)
 		}
 	}
-	// The only place assistant text becomes DOM is the Markdown renderer; the
-	// user/system/pending-steer bubbles still use plain textContent.
+	// Assistant Markdown is the only path that interprets Markdown/HTML. User
+	// bubbles may build literal blockquote elements from explicit quote lines,
+	// but only through textContent/createTextNode; raw HTML/markdown stays text.
 	for _, banned := range []string{
 		"document.createElement('img')", "document.createElement('script')",
 		"document.createElement('iframe')", "document.createElement('style')",

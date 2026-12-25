@@ -40,12 +40,19 @@ const (
 	keyCtrlBackspace
 	keyAlt   // key with Rune set to b/f/d (only from CSI-u sequences)
 	keyPaste // bracketed paste; text carries the pasted content
+	// Mouse selection events decoded from SGR 1006 reports. col/row are 1-based
+	// terminal cells. The wheel keeps its own kinds so existing scrolling
+	// bindings are unaffected; only the left button produces these.
+	keyMouseDown
+	keyMouseDrag
+	keyMouseUp
 )
 
 type keyEvent struct {
-	kind keyKind
-	r    rune
-	text string
+	kind     keyKind
+	r        rune
+	text     string
+	col, row int // 1-based mouse cell for keyMouseDown/Drag/Up
 }
 
 const defaultEscTimeout = 40 * time.Millisecond
@@ -328,9 +335,14 @@ func mouseWheelKind(button int, pressed bool) keyKind {
 }
 
 // decodeSGRMouse decodes an SGR (1006) mouse report:
-// ESC [ < button ; column ; row M (press) or m (release). Only the wheel
-// buttons 64/65 (plus optional modifier/motion bits) map to key events;
-// clicks, releases, horizontal wheel and malformed reports are ignored.
+// ESC [ < button ; column ; row M (press/motion) or m (release). The wheel
+// buttons 64/65 (plus optional modifier/motion bits) map to the existing
+// wheel kinds. With button-event tracking (1002) the left button also maps:
+// press -> keyMouseDown, motion with the left button held -> keyMouseDrag,
+// release -> keyMouseUp, each carrying the 1-based column and row. Modifier
+// bits (shift 4, meta 8, ctrl 16) are accepted and ignored, like the wheel.
+// Middle/right buttons, no-button motion, horizontal wheel, extended buttons
+// and malformed reports are ignored.
 func decodeSGRMouse(params string, final byte) keyEvent {
 	if !strings.HasPrefix(params, "<") {
 		return keyEvent{}
@@ -345,7 +357,26 @@ func decodeSGRMouse(params string, final byte) keyEvent {
 	if errButton != nil || errCol != nil || errRow != nil || col < 1 || row < 1 {
 		return keyEvent{}
 	}
-	return keyEvent{kind: mouseWheelKind(button, final == 'M')}
+	if wheel := mouseWheelKind(button, final == 'M'); wheel != keyUnknown {
+		return keyEvent{kind: wheel}
+	}
+	if button&0x40 != 0 || button&0x80 != 0 {
+		return keyEvent{} // wheel (incl. horizontal) or extended button
+	}
+	if button&0x03 != 0 {
+		return keyEvent{} // middle/right button, or legacy release code
+	}
+	motion := button&0x20 != 0
+	if final == 'm' {
+		return keyEvent{kind: keyMouseUp, col: col, row: row}
+	}
+	if final != 'M' {
+		return keyEvent{}
+	}
+	if motion {
+		return keyEvent{kind: keyMouseDrag, col: col, row: row}
+	}
+	return keyEvent{kind: keyMouseDown, col: col, row: row}
 }
 
 func csiModifier(params string) int {

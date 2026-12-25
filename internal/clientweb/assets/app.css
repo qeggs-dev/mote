@@ -297,6 +297,16 @@ button { -webkit-tap-highlight-color: transparent; }
   border-inline-start: 3px solid var(--line-strong); color: var(--ink-secondary);
 }
 .md blockquote p { margin: 0.3em 0; }
+
+/* User-authored explicit blockquotes are literal excerpts: no inner Markdown,
+   just preserved text and line breaks (quotes reuse the assistant accent). */
+.msg-content blockquote.md-user-quote {
+  margin: 0.5em 0; padding: 4px 0 4px 12px;
+  border-inline-start: 3px solid var(--line-strong); color: var(--ink-secondary);
+  white-space: pre-wrap;
+}
+.msg-content blockquote.md-user-quote:first-child { margin-top: 0; }
+.msg-content blockquote.md-user-quote:last-child { margin-bottom: 0; }
 .md hr { border: 0; border-top: 1px solid var(--line-strong); margin: 1em 0; }
 
 /* GFM tables: sit inside a horizontal scroll container so wide tables can
@@ -425,6 +435,26 @@ pre {
 .chat-error.ok { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok-ink); }
 .progress { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; max-width: var(--content-width); margin: 8px auto 0; color: var(--muted); font-size: 12px; }
 .steer-hint { color: var(--muted); }
+/* Floating Quote action placed beside a native selection in message content. */
+.quote-action {
+  position: fixed; z-index: 15; display: inline-flex; align-items: center;
+  padding: 2px; border: 1px solid var(--line-strong); border-radius: 999px;
+  background: var(--card); box-shadow: var(--shadow);
+}
+.quote-action[hidden] { display: none; }
+.quote-action-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 5px 11px 5px 9px; border: 0; border-radius: 999px;
+  background: transparent; color: var(--ink);
+  font: inherit; font-size: 12px; font-weight: 600; line-height: 1.4; cursor: pointer;
+}
+.quote-action-btn:hover { background: var(--hover); color: var(--accent); }
+.quote-action-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.quote-mark { color: var(--accent); font-family: Georgia, serif; font-size: 15px; line-height: 1; }
+.quote-assist, .quote-status {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 .msg.pending-steer .msg-content { opacity: 0.72; border-style: dashed; }
 .stats-bar {
   display: flex; flex-wrap: wrap; align-items: center; gap: 5px 20px;

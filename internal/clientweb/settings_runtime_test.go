@@ -155,6 +155,7 @@ class ClassList {
 class FakeNode {
   constructor(tag) {
     this.tagName = String(tag).toUpperCase();
+    this.nodeType = String(tag) === '#text' ? 3 : (String(tag) === '#fragment' ? 11 : 1);
     this.children = [];
     this.attrs = {};
     this.className = '';
@@ -171,7 +172,24 @@ class FakeNode {
     this.listeners = Object.create(null);
     this.clicked = 0;
     this.classList = new ClassList(this);
+    this.selectionStart = null;
+    this.selectionEnd = null;
+    this.offsetWidth = 0;
+    this.offsetHeight = 0;
+    this._rect = null;
   }
+  get childNodes() { return this.children; }
+  contains(node) {
+    for (let cur = node; cur; cur = cur.parentNode) { if (cur === this) { return true; } }
+    return false;
+  }
+  getBoundingClientRect() {
+    if (this._rect) { return this._rect; }
+    if (this.parentNode && this.parentNode.getBoundingClientRect) { return this.parentNode.getBoundingClientRect(); }
+    return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  }
+  setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+  dispatchEvent(ev) { this.dispatch(ev.type, ev); return !(ev && ev.defaultPrevented); }
   set textContent(value) {
     this._text = value === undefined || value === null ? '' : String(value);
     this.children = [];
@@ -225,6 +243,107 @@ class FakeNode {
   focus() { FakeNode.lastFocused = this; }
   blur() {}
   select() {}
+}
+
+class FakeRange {
+  constructor() {
+    this.startContainer = null;
+    this.startOffset = 0;
+    this.endContainer = null;
+    this.endOffset = 0;
+    this._rect = null;
+  }
+  get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
+  setStart(node, offset) { this.startContainer = node; this.startOffset = offset; }
+  setEnd(node, offset) { this.endContainer = node; this.endOffset = offset; }
+  getBoundingClientRect() {
+    if (this._rect) { return this._rect; }
+    if (this.startContainer && this.startContainer.getBoundingClientRect) {
+      const r = this.startContainer.getBoundingClientRect();
+      if (r && (r.width || r.height)) { return r; }
+    }
+    return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  cloneRange() {
+    const r = new FakeRange();
+    r.startContainer = this.startContainer; r.startOffset = this.startOffset;
+    r.endContainer = this.endContainer; r.endOffset = this.endOffset;
+    r._rect = this._rect;
+    return r;
+  }
+  cloneContents() {
+    const frag = new FakeNode('#fragment');
+    if (this.startContainer === this.endContainer) {
+      const c = this.startContainer;
+      if (c.nodeType === 3) {
+        const textNode = new FakeNode('#text');
+        textNode._text = c.textContent.slice(this.startOffset, this.endOffset);
+        frag.appendChild(textNode);
+      } else {
+        const kids = c.children || [];
+        for (let i = this.startOffset; i < this.endOffset && i < kids.length; i++) { frag.appendChild(deepCloneFake(kids[i])); }
+      }
+      return frag;
+    }
+    const textNode = new FakeNode('#text');
+    textNode._text = this.toString();
+    frag.appendChild(textNode);
+    return frag;
+  }
+  toString() {
+    if (this.startContainer === this.endContainer) {
+      if (this.startContainer.nodeType === 3) { return this.startContainer.textContent.slice(this.startOffset, this.endOffset); }
+      const kids = this.startContainer.children || [];
+      let out = '';
+      for (let i = this.startOffset; i < this.endOffset && i < kids.length; i++) { out += kids[i].textContent; }
+      return out;
+    }
+    const lca = fakeCommonAncestor(this.startContainer, this.endContainer);
+    return lca ? lca.textContent : '';
+  }
+}
+
+function fakeCommonAncestor(a, b) {
+  for (let cur = a; cur; cur = cur.parentNode) {
+    for (let other = b; other; other = other.parentNode) { if (cur === other) { return cur; } }
+  }
+  return null;
+}
+
+function deepCloneFake(node) {
+  if (!node) { return node; }
+  const copy = new FakeNode(node.tagName);
+  copy.nodeType = node.nodeType;
+  copy.className = node.className;
+  copy.attrs = Object.assign({}, node.attrs);
+  copy._text = node._text;
+  copy.hidden = node.hidden;
+  const kids = node.children || [];
+  for (let i = 0; i < kids.length; i++) { copy.appendChild(deepCloneFake(kids[i])); }
+  return copy;
+}
+
+class FakeSelection {
+  constructor() { this.ranges = []; }
+  get rangeCount() { return this.ranges.length; }
+  get isCollapsed() { return this.ranges.length === 0 || this.ranges[0].collapsed; }
+  getRangeAt(index) { return this.ranges[index]; }
+  addRange(range) { this.ranges = [range]; }
+  removeAllRanges() { this.ranges = []; }
+  toString() { return this.ranges.length ? this.ranges[0].toString() : ''; }
+}
+
+class FakeEvent {
+  constructor(type, options) {
+    this.type = type;
+    this.bubbles = !!(options && options.bubbles);
+    this.cancelable = !!(options && options.cancelable);
+    this.defaultPrevented = false;
+    this.target = null;
+  }
+  preventDefault() { this.defaultPrevented = true; }
+  stopPropagation() {}
 }
 
 function fire(node, type) {
@@ -387,6 +506,8 @@ function createEnv(svc, options) {
   const events = { blobs: [], anchors: [], revoked: [], objectURLs: [] };
   const logs = [];
   const docListeners = Object.create(null);
+  const winListeners = Object.create(null);
+  const selection = new FakeSelection();
   const nodes = Object.create(null);
   const sandboxLog = function () { logs.push(Array.from(arguments)); };
 
@@ -447,6 +568,7 @@ function createEnv(svc, options) {
     createTextNode: function (text) { const n = new FakeNode('#text'); n._text = String(text); return n; },
     createDocumentFragment: function () { return new FakeNode('#fragment'); },
     addEventListener: function (type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+    getSelection: function () { return selection; },
     querySelectorAll: function () { return []; },
     querySelector: function () { return null; }
   };
@@ -492,6 +614,12 @@ function createEnv(svc, options) {
     Blob: FakeBlob,
     URL: fakeURL,
     fetch: fetchMock,
+    Event: FakeEvent,
+    innerWidth: 1024,
+    innerHeight: 768,
+    getSelection: function () { return selection; },
+    addEventListener: function (type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+    removeEventListener: function () {},
     console: { log: sandboxLog, warn: sandboxLog, error: sandboxLog },
     Intl: Intl,
     Date: Date,
@@ -512,7 +640,9 @@ function createEnv(svc, options) {
     'safeExportFileName', 'updateExportButton', 'handlePasswordSave', 'handlePasswordRemove',
     'lockHostNow', 'showLockScreen', 'handleUnlock', 'refreshStatus', 'loadConfig',
     'loadSessions', 'selectSession', 'computeSessionStats', 'renderStats',
-    'applyPendingApproval', 'pollApproval', 'decideApproval', 'renderApproval', 'syncComposerForApproval', 'stopApprovalPolling'
+    'applyPendingApproval', 'pollApproval', 'decideApproval', 'renderApproval', 'syncComposerForApproval', 'stopApprovalPolling',
+    'formatQuoteText', 'normalizeQuoteNewlines', 'buildQuoteInsertion', 'messageQuoteRanges', 'quoteTextOf', 'userQuoteGapText',
+    'readQuoteSelection', 'updateQuoteAction', 'hideQuoteAction', 'insertQuoteFromAction'
   ];
   let source = appSource;
   const closing = source.lastIndexOf('})();');
@@ -538,8 +668,14 @@ function createEnv(svc, options) {
     logs: logs,
     svc: svc,
     i18n: sandbox.MoteI18n,
+    selection: selection,
     fireDocument: function (type, ev) {
       const list = docListeners[type] || [];
+      for (let i = 0; i < list.length; i++) { list[i](ev); }
+      return ev;
+    },
+    fireWindow: function (type, ev) {
+      const list = winListeners[type] || [];
       for (let i = 0; i < list.length; i++) { list[i](ev); }
       return ev;
     }
@@ -2281,6 +2417,488 @@ async function testSendRefreshesSessionTitleInSidebar() {
   assert.equal(els2.approvalCard.hidden, true);
   console.log('testSendRefreshesSessionTitleInSidebar ok');
 }
+
+function collectClass(node, cls, out) {
+  out = out || [];
+  if (!node) { return out; }
+  if (node.classList && node.classList.contains(cls)) { out.push(node); }
+  const kids = node.children || [];
+  for (let i = 0; i < kids.length; i++) { collectClass(kids[i], cls, out); }
+  return out;
+}
+
+function collectTag(node, tag, out) {
+  out = out || [];
+  if (!node) { return out; }
+  if (node.tagName === tag) { out.push(node); }
+  const kids = node.children || [];
+  for (let i = 0; i < kids.length; i++) { collectTag(kids[i], tag, out); }
+  return out;
+}
+
+function findTextNode(node, needle) {
+  if (!node) { return null; }
+  if (node.nodeType === 3) { return node.textContent.indexOf(needle) !== -1 ? node : null; }
+  const kids = node.children || [];
+  for (let i = 0; i < kids.length; i++) {
+    const found = findTextNode(kids[i], needle);
+    if (found) { return found; }
+  }
+  return null;
+}
+
+function firstTextNode(node) {
+  if (!node) { return null; }
+  if (node.nodeType === 3) { return node.textContent !== '' ? node : null; }
+  const kids = node.children || [];
+  for (let i = 0; i < kids.length; i++) {
+    const found = firstTextNode(kids[i]);
+    if (found) { return found; }
+  }
+  return null;
+}
+
+function quoteRect(left, top, width, height) {
+  return { left: left, top: top, right: left + width, bottom: top + height, width: width, height: height };
+}
+
+function selectOffsets(env, textNode, start, end, rect) {
+  const range = new FakeRange();
+  range.setStart(textNode, start);
+  range.setEnd(textNode, end);
+  range._rect = rect || quoteRect(140, 220, 240, 20);
+  env.selection.addRange(range);
+  env.fireDocument('selectionchange', { type: 'selectionchange' });
+  return range;
+}
+
+function selectNeedle(env, root, needle, rect) {
+  const textNode = findTextNode(root, needle);
+  if (!textNode) { throw new Error('quote test text not found: ' + needle); }
+  const start = textNode.textContent.indexOf(needle);
+  return selectOffsets(env, textNode, start, start + needle.length, rect);
+}
+
+function clearEnvSelection(env) {
+  env.selection.removeAllRanges();
+  env.fireDocument('selectionchange', { type: 'selectionchange' });
+}
+
+function findAncestorClass(node, cls) {
+  for (let cur = node; cur; cur = cur.parentNode) {
+    if (cur.classList && cur.classList.contains(cls)) { return cur; }
+  }
+  return null;
+}
+
+function altQuoteEvent(target) {
+  return {
+    type: 'keydown', key: 'q', code: 'KeyQ', altKey: true, ctrlKey: false, metaKey: false, shiftKey: false,
+    isComposing: false, target: target || null, defaultPrevented: false, stopped: false,
+    preventDefault: function () { this.defaultPrevented = true; },
+    stopPropagation: function () { this.stopped = true; }
+  };
+}
+
+function fireAltQ(env, target) {
+  const ev = altQuoteEvent(target);
+  env.fireDocument('keydown', ev);
+  return ev;
+}
+
+
+async function testQuoteFormattingPure() {
+  const env = createEnv(makeService());
+  await waitRounds();
+  const m = env.mote;
+  assert.equal(m.normalizeQuoteNewlines('a\r\nb\rc'), 'a\nb\nc');
+  assert.equal(m.formatQuoteText('第一行\r\n\r\n第二行\r第三行'), '> 第一行\n> \n> 第二行\n> 第三行');
+  assert.equal(m.formatQuoteText(''), '> ');
+  assert.equal(m.formatQuoteText('a\n\nb'), '> a\n> \n> b');
+  assert.equal(m.formatQuoteText('  indented\n\ttab'), '>   indented\n> \ttab');
+  let plan = m.buildQuoteInsertion('', 0, 0, 'line1\r\n\r\nline2');
+  assert.equal(plan.formattedQuote, '> line1\n> \n> line2');
+  assert.equal(plan.value, '> line1\n> \n> line2\n\n');
+  assert.equal(plan.selectionStart, plan.value.length);
+  assert.equal(plan.selectionEnd, plan.value.length);
+  plan = m.buildQuoteInsertion('hello', 5, 5, 'quote');
+  assert.equal(plan.value, 'hello\n\n> quote\n\n');
+  assert.equal(plan.selectionStart, plan.value.length);
+  plan = m.buildQuoteInsertion('before after', 7, 7, 'quote');
+  assert.equal(plan.value, 'before \n\n> quote\n\nafter');
+  assert.equal(plan.value.slice(0, plan.selectionStart), 'before \n\n> quote\n\n');
+  assert.equal(plan.value.slice(plan.selectionEnd), 'after');
+  plan = m.buildQuoteInsertion('left middle right', 5, 11, 'chosen');
+  assert.equal(plan.value, 'left \n\n> chosen\n\n right');
+  assert.equal(plan.selectionStart, 17);
+  plan = m.buildQuoteInsertion('hello', 0, 5, 'q');
+  assert.equal(plan.value, '> q\n\n');
+  assert.equal(plan.selectionStart, plan.value.length);
+  plan = m.buildQuoteInsertion('a\n', 2, 2, 'q');
+  assert.equal(plan.value, 'a\n\n> q\n\n');
+  plan = m.buildQuoteInsertion('a\n\n', 3, 3, 'q');
+  assert.equal(plan.value, 'a\n\n> q\n\n');
+  plan = m.buildQuoteInsertion('x\n\ny', 1, 1, 'q');
+  assert.equal(plan.value, 'x\n\n> q\n\ny');
+  assert.equal(plan.value.slice(plan.selectionStart), 'y');
+  assert.equal(m.buildQuoteInsertion('', 0, 0, ' \n\t '), null);
+  assert.equal(m.buildQuoteInsertion('draft', 5, 5, ''), null);
+  let ranges = m.messageQuoteRanges('intro\n> one\n> two\n\nafter');
+  assert.equal(ranges.length, 1);
+  assert.equal('intro\n> one\n> two\n\nafter'.slice(ranges[0].start, ranges[0].end), '> one\n> two');
+  assert.equal(m.quoteTextOf('  > one\n>\n>  two'), 'one\n\n two');
+  assert.equal(m.messageQuoteRanges('    > code\nx > inline\n>').length, 0);
+  assert.equal(m.messageQuoteRanges('>').length, 0);
+  ranges = m.messageQuoteRanges('> alpha\nmid\n\n   > beta\n> gamma');
+  assert.equal(ranges.length, 2);
+  assert.equal(m.quoteTextOf('> alpha'), 'alpha');
+  assert.equal(m.quoteTextOf('   > beta\n> gamma'), 'beta\ngamma');
+  assert.equal(m.userQuoteGapText('\n\n', false, true), ' ');
+  assert.equal(m.userQuoteGapText('\n\n', true, true), ' ');
+  assert.equal(m.userQuoteGapText('\n\n\n', false, true), '\n');
+  assert.equal(m.userQuoteGapText('\n', false, true), '\n');
+  assert.equal(m.userQuoteGapText('\n\n', false, false), '\n\n');
+  assert.equal(m.userQuoteGapText('\n\nAB\n\n', true, true), ' AB ');
+  console.log('testQuoteFormattingPure ok');
+}
+
+async function testQuoteUserRenderAndClickSend() {
+  const entries = [
+    { seq: 1, type: 'user/message', time: '2026-01-02T03:04:05Z', data: { text: 'Please keep this draft intact.' } },
+    { seq: 2, type: 'assistant/message', time: '2026-01-02T03:04:06Z', data: { content: 'Answer intro\n\nSelectable answer text here.\n\n> existing assistant quote' } },
+    { seq: 3, type: 'user/message', time: '2026-01-02T03:04:07Z', data: { text: 'Before\n\n> quoted <script>alert(1)</script> & <img src=x onerror=alert(1)>\n> second line\n\nAfter text' } }
+  ];
+  let svc;
+  svc = makeService({
+    entries: copy(entries),
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages': function (call) {
+        const sent = call.body && call.body.text;
+        const next = copy(svc.entries).concat([{ seq: 4, type: 'user/message', time: '2026-01-02T03:04:08Z', data: { text: sent } }]);
+        svc.entries = next;
+        return { status: 200, body: { content: 'Done', steps: 1, tool_calls: 0, usage: {}, messages: [], entries: copy(next) } };
+      }
+    }
+  });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  const t = env.mote.t;
+  assert.equal(els.quoteAction.hidden, true);
+  assert.ok(pageHtml.indexOf('id="quote-action"') !== -1, 'page must contain the floating quote action');
+  assert.ok(pageHtml.indexOf('aria-keyshortcuts="Alt+Q"') !== -1, 'quote button must advertise Alt+Q');
+  const contents = collectClass(els.messages, 'msg-content');
+  const md = contents.filter(function (c) { return hasClass(c, 'md'); })[0];
+  assert.ok(md, 'assistant Markdown content missing');
+  assert.equal(collectTag(md, 'BLOCKQUOTE').length, 1, 'assistant Markdown blockquote uses the existing renderer');
+  const initialQuotes = collectClass(els.messages, 'md-user-quote');
+  assert.equal(initialQuotes.length, 1, 'explicit user blockquote renders as md-user-quote');
+  const userQuote = initialQuotes[0];
+  assert.equal(userQuote.tagName, 'BLOCKQUOTE');
+  assert.equal(userQuote.textContent, 'quoted <script>alert(1)</script> & <img src=x onerror=alert(1)>\nsecond line');
+  const quotedBody = findAncestorClass(userQuote, 'msg-content');
+  assert.ok(hasClass(quotedBody, 'has-user-quote'));
+  assert.equal(findTag(quotedBody, 'SCRIPT'), null, 'user quote must never create a script element');
+  assert.equal(findTag(quotedBody, 'IMG'), null, 'user quote must never create an img element');
+  assert.equal(findTag(quotedBody, 'B'), null, 'user quote must not parse arbitrary Markdown/HTML');
+  assert.ok(quotedBody.textContent.indexOf('<script>alert(1)</script>') !== -1, 'script source stays literal');
+  assert.ok(quotedBody.textContent.indexOf('<img src=x onerror=alert(1)>') !== -1, 'img source stays literal');
+  assert.equal(quotedBody.textContent.indexOf('Before '), 0, 'blank line before a quote displays as a space');
+  assert.ok(quotedBody.textContent.indexOf(' After text') !== -1, 'blank line after a quote displays as a space');
+  const plainUserBodies = contents.filter(function (c) { return !hasClass(c, 'md') && c !== quotedBody; });
+  assert.equal(plainUserBodies.length, 1);
+  assert.equal(plainUserBodies[0].textContent, 'Please keep this draft intact.', 'ordinary user text stays plain');
+  assert.equal(collectTag(plainUserBodies[0], 'BLOCKQUOTE').length, 0);
+
+  // Native selection inside an existing user quote block extracts multi-line text.
+  const quoteTextNode = firstTextNode(userQuote);
+  assert.ok(quoteTextNode);
+  selectOffsets(env, quoteTextNode, 0, quoteTextNode.textContent.length, quoteRect(140, 220, 240, 20));
+  assert.equal(els.quoteAction.hidden, false, 'selection inside a user blockquote is quotable');
+  els.quoteBtn.click();
+  assert.equal(els.input.value, '> ' + quoteTextNode.textContent.replace('\n', '\n> ') + '\n\n', 'multi-line DOM selection is quoted line by line');
+  els.input.value = '';
+  els.input.setSelectionRange(0, 0);
+  assert.equal(els.quoteAction.hidden, true);
+
+  els.quoteAction.offsetWidth = 80;
+  els.quoteAction.offsetHeight = 30;
+  els.input.scrollHeight = 64;
+  selectNeedle(env, md, 'Selectable answer text here.', quoteRect(140, 220, 240, 20));
+  assert.equal(els.quoteAction.hidden, false, 'non-empty message selection must show Quote');
+  assert.equal(els.quoteLabel.textContent, t('quote.add'));
+  assert.equal(els.quoteBtn.getAttribute('aria-label'), t('quote.label'));
+  assert.equal(els.quoteBtn.getAttribute('title'), t('quote.title'));
+  assert.equal(els.quoteAssist.textContent, t('quote.assistant'));
+  assert.equal(els.quoteAction.style.left, '220px', 'quote action is centered over the selection');
+  assert.equal(els.quoteAction.style.top, '182px', 'quote action sits above the selection rect');
+  assert.equal(els.quoteAction.getAttribute('style'), null, 'geometry uses CSSOM, not an inline style string');
+  let ev = { type: 'mousedown', defaultPrevented: false, preventDefault: function () { this.defaultPrevented = true; } };
+  els.quoteBtn.dispatch('mousedown', ev);
+  assert.equal(ev.defaultPrevented, true, 'mousedown must prevent the selection from clearing');
+  ev = { type: 'pointerdown', defaultPrevented: false, preventDefault: function () { this.defaultPrevented = true; } };
+  els.quoteBtn.dispatch('pointerdown', ev);
+  assert.equal(ev.defaultPrevented, true, 'pointerdown must prevent the selection from clearing');
+  els.quoteBtn.click();
+  const expectedQuote = 'Selectable answer text here.';
+  assert.equal(els.input.value, '> ' + expectedQuote + '\n\n');
+  assert.equal(els.input.selectionStart, els.input.value.length);
+  assert.equal(els.input.selectionEnd, els.input.value.length);
+  assert.equal(env.selection.rangeCount, 0, 'inserting clears the browser selection');
+  assert.equal(els.quoteAction.hidden, true, 'quote action hides after insertion');
+  assert.equal(FakeNode.lastFocused, els.input, 'insertion focuses the composer');
+  assert.equal(els.input.style.height, '64px', 'input event re-runs composer autoGrow');
+  assert.equal(els.quoteStatus.textContent, t('quote.inserted'));
+  els.input.value = els.input.value + 'my reply';
+  els.input.setSelectionRange(els.input.value.length, els.input.value.length);
+  fire(els.composer, 'submit');
+  await waitRounds(20);
+  const send = lastCall(env, 'POST', '/api/ui/sessions/sess-1/messages');
+  assert.ok(send, 'send did not reach the API');
+  assert.equal(send.body.text, '> ' + expectedQuote + '\n\nmy reply', 'request body carries the Markdown quote and blank separator');
+  assert.equal(svc.entries[svc.entries.length - 1].data.text, '> ' + expectedQuote + '\n\nmy reply');
+  assert.equal(env.mote.state.entries.length, 4);
+  const quotedBodies = collectClass(els.messages, 'msg-content').filter(function (c) { return !hasClass(c, 'md') && hasClass(c, 'has-user-quote'); });
+  assert.equal(quotedBodies.length, 2, 'both the initial quote and the newly sent quote render');
+  const sentBody = quotedBodies[1];
+  const sentQuote = collectTag(sentBody, 'BLOCKQUOTE')[0];
+  assert.ok(sentQuote);
+  assert.equal(sentQuote.textContent, expectedQuote);
+  assert.ok(sentBody.textContent.indexOf('my reply') !== -1);
+  assert.equal(collectTag(sentBody, 'SCRIPT').length, 0);
+  console.log('testQuoteUserRenderAndClickSend ok');
+}
+
+async function testQuoteActionHiddenStatesAndViewportCleanup() {
+  const entries = [
+    { seq: 1, type: 'user/message', time: '2026-01-02T03:04:05Z', data: { text: 'Hello plain user message' } },
+    { seq: 2, type: 'assistant/message', time: '2026-01-02T03:04:06Z', data: { content: 'Alpha line one\n\nSelectable answer text here.' } }
+  ];
+  const env = createEnv(makeService({ entries: entries }));
+  await waitRounds();
+  const els = env.els;
+  els.quoteAction.offsetWidth = 80;
+  els.quoteAction.offsetHeight = 30;
+  const md = collectClass(els.messages, 'msg-content').filter(function (c) { return hasClass(c, 'md'); })[0];
+  const textNode = findTextNode(md, 'Selectable answer text here.');
+  assert.ok(textNode);
+  assert.equal(els.quoteAction.hidden, true);
+
+  let range = new FakeRange();
+  range.setStart(textNode, 4); range.setEnd(textNode, 4); range._rect = quoteRect(140, 220, 240, 20);
+  env.selection.addRange(range);
+  env.fireDocument('selectionchange', { type: 'selectionchange' });
+  assert.equal(els.quoteAction.hidden, true, 'collapsed selection must hide the quote action');
+
+  const spaceIndex = textNode.textContent.indexOf(' ');
+  range = new FakeRange();
+  range.setStart(textNode, spaceIndex); range.setEnd(textNode, spaceIndex + 1); range._rect = quoteRect(140, 220, 240, 20);
+  env.selection.addRange(range);
+  env.fireDocument('selectionchange', { type: 'selectionchange' });
+  assert.equal(els.quoteAction.hidden, true, 'whitespace-only selection must hide the quote action');
+
+  range = new FakeRange();
+  range.setStart(els.input, 0); range.setEnd(els.input, 1); range._rect = quoteRect(140, 220, 240, 20);
+  env.selection.addRange(range);
+  env.fireDocument('selectionchange', { type: 'selectionchange' });
+  assert.equal(els.quoteAction.hidden, true, 'selection inside the message textarea must not show Quote');
+
+  const roleNode = collectClass(els.messages, 'msg-role')[0];
+  assert.ok(roleNode);
+  range = new FakeRange();
+  range.setStart(roleNode, 0); range.setEnd(roleNode, 1); range._rect = quoteRect(140, 220, 240, 20);
+  env.selection.addRange(range);
+  env.fireDocument('selectionchange', { type: 'selectionchange' });
+  assert.equal(els.quoteAction.hidden, true, 'selection in message chrome must not show Quote');
+
+  selectNeedle(env, md, 'Selectable answer', quoteRect(140, 220, 240, 20));
+  assert.equal(els.quoteAction.hidden, false);
+  fire(els.configOpen, 'click');
+  assert.equal(els.quoteAction.hidden, true, 'opening settings dismisses the floating quote action');
+  await waitRounds();
+  assert.equal(els.configPanel.hidden, false);
+  selectNeedle(env, md, 'Selectable answer', quoteRect(140, 220, 240, 20));
+  assert.equal(els.quoteAction.hidden, true, 'selection must not show Quote while settings are open');
+  fire(els.configClose, 'click');
+  assert.equal(els.configPanel.hidden, true);
+  clearEnvSelection(env);
+  assert.equal(els.quoteAction.hidden, true);
+
+  selectNeedle(env, md, 'Selectable answer', quoteRect(140, 220, 240, 20));
+  assert.equal(els.quoteAction.hidden, false);
+  env.mote.state.approval = { id: 'ap-1', description: 'Approve?', tool: 'shell', action: 'run', target: 'x', reason: '', workspace: '/tmp' };
+  env.mote.renderApproval();
+  assert.equal(els.quoteAction.hidden, true, 'approval must hide the quote action');
+  assert.equal(els.input.disabled, true);
+  env.mote.updateQuoteAction();
+  assert.equal(els.quoteAction.hidden, true, 'approval blocks quote updates even with an old selection');
+  env.mote.state.approval = null;
+  env.mote.renderApproval();
+  assert.equal(els.input.disabled, false);
+  env.mote.updateQuoteAction();
+  assert.equal(els.quoteAction.hidden, false, 'valid selection shows again after approval clears');
+
+  const valid = selectNeedle(env, md, 'Selectable answer', quoteRect(140, 220, 240, 20));
+  assert.equal(els.quoteAction.style.top, '182px');
+  valid._rect = quoteRect(140, 120, 240, 20);
+  env.fireDocument('scroll', { type: 'scroll' });
+  assert.equal(els.quoteAction.hidden, false, 'scroll repositions a still-valid selection');
+  assert.equal(els.quoteAction.style.top, '82px');
+  valid._rect = quoteRect(140, 900, 240, 20);
+  env.fireDocument('scroll', { type: 'scroll' });
+  assert.equal(els.quoteAction.hidden, true, 'selection scrolled completely out of view hides the action');
+  valid._rect = quoteRect(140, 120, 240, 20);
+  env.fireDocument('scroll', { type: 'scroll' });
+  assert.equal(els.quoteAction.hidden, false, 'selection scrolling back into view shows the action again');
+  env.sandbox.innerWidth = 150;
+  env.fireWindow('resize', { type: 'resize' });
+  assert.equal(els.quoteAction.style.left, '62px', 'resize clamps the floating action into the viewport');
+  env.sandbox.innerWidth = 1024;
+  env.fireWindow('resize', { type: 'resize' });
+  env.selection.removeAllRanges();
+  env.fireDocument('scroll', { type: 'scroll' });
+  assert.equal(els.quoteAction.hidden, true, 'scroll after the selection is cleared hides the action');
+
+  selectNeedle(env, md, 'Selectable answer', quoteRect(140, 220, 240, 20));
+  assert.equal(els.quoteAction.hidden, false);
+  env.selection.removeAllRanges();
+  env.fireWindow('resize', { type: 'resize' });
+  assert.equal(els.quoteAction.hidden, true, 'resize after the selection is cleared hides the action');
+
+  selectNeedle(env, md, 'Selectable answer', quoteRect(140, 220, 240, 20));
+  env.selection.removeAllRanges();
+  env.fireDocument('selectionchange', { type: 'selectionchange' });
+  assert.equal(els.quoteAction.hidden, true, 'selectionchange after clearing hides the action');
+
+  selectNeedle(env, md, 'Selectable answer', quoteRect(140, 220, 240, 20));
+  assert.equal(els.quoteAction.hidden, false);
+  env.mote.renderMessages();
+  assert.equal(els.quoteAction.hidden, true, 're-rendering messages removes a stale quote action');
+  const md2 = collectClass(els.messages, 'msg-content').filter(function (c) { return hasClass(c, 'md'); })[0];
+  selectNeedle(env, md2, 'Selectable answer', quoteRect(140, 220, 240, 20));
+  assert.equal(els.quoteAction.hidden, false);
+  env.mote.showLockScreen();
+  assert.equal(env.mote.state.locked, true);
+  assert.equal(els.quoteAction.hidden, true, 'locking the Host hides the quote action');
+  env.mote.updateQuoteAction();
+  assert.equal(els.quoteAction.hidden, true, 'locked state never shows the quote action');
+  console.log('testQuoteActionHiddenStatesAndViewportCleanup ok');
+}
+
+async function testQuoteKeyboardShortcutAndCachedButton() {
+  const entries = [
+    { seq: 1, type: 'user/message', time: '2026-01-02T03:04:05Z', data: { text: 'Hello there' } },
+    { seq: 2, type: 'assistant/message', time: '2026-01-02T03:04:06Z', data: { content: 'Alpha line one\n\nSelectable answer text here.' } }
+  ];
+  const env = createEnv(makeService({ entries: entries }));
+  await waitRounds();
+  const els = env.els;
+  const t = env.mote.t;
+  els.quoteAction.offsetWidth = 80;
+  els.quoteAction.offsetHeight = 30;
+  const md = collectClass(els.messages, 'msg-content').filter(function (c) { return hasClass(c, 'md'); })[0];
+  const needle = 'Selectable answer text here.';
+  selectNeedle(env, md, needle, quoteRect(140, 220, 240, 20));
+  assert.equal(els.quoteAction.hidden, false);
+  assert.equal(pageHtml.indexOf('aria-label="引用选中文本"') !== -1 || pageHtml.indexOf('data-i18n-aria-label="quote.label"') !== -1, true);
+  els.input.value = 'draft text';
+  els.input.setSelectionRange(5, 5);
+  let ev = fireAltQ(env, els.input);
+  assert.equal(ev.defaultPrevented, false, 'Alt+Q must not hijack typing in the textarea');
+  assert.equal(els.input.value, 'draft text');
+  assert.equal(els.quoteAction.hidden, false);
+  ev = fireAltQ(env, null);
+  assert.equal(ev.defaultPrevented, true, 'Alt+Q must consume a valid message selection');
+  assert.equal(ev.stopped, true);
+  assert.equal(els.input.value, 'draft\n\n> ' + needle + '\n\n text');
+  const caretExpected = ('draft\n\n> ' + needle + '\n\n').length;
+  assert.equal(els.input.selectionStart, caretExpected);
+  assert.equal(els.input.selectionEnd, caretExpected);
+  assert.equal(env.selection.rangeCount, 0, 'keyboard insertion clears the native selection');
+  assert.equal(els.quoteAction.hidden, true);
+  assert.equal(FakeNode.lastFocused, els.input);
+  assert.equal(els.quoteStatus.textContent, t('quote.inserted'));
+
+  // A keyboard-focused quote button still inserts when focusing it collapses the selection.
+  els.input.value = '';
+  els.input.setSelectionRange(0, 0);
+  selectNeedle(env, md, 'Selectable answer', quoteRect(140, 220, 240, 20));
+  assert.equal(els.quoteAction.hidden, false);
+  assert.equal(els.quoteBtn.tagName, 'BUTTON');
+  assert.equal(els.quoteBtn.disabled, false);
+  env.selection.removeAllRanges();
+  els.quoteBtn.click();
+  assert.equal(els.input.value, '> Selectable answer\n\n');
+  assert.equal(els.input.selectionStart, els.input.value.length);
+  assert.equal(els.quoteAction.hidden, true);
+
+  els.input.value = 'untouched';
+  els.input.setSelectionRange(9, 9);
+  ev = fireAltQ(env, null);
+  assert.equal(ev.defaultPrevented, false, 'Alt+Q without a quote selection is a no-op');
+  assert.equal(els.input.value, 'untouched');
+  console.log('testQuoteKeyboardShortcutAndCachedButton ok');
+}
+
+async function testQuoteInsertionDuringSendingSteer() {
+  const mainDeferred = deferred();
+  const svc = makeService({
+    entries: [
+      { seq: 1, type: 'user/message', time: '2026-01-02T03:04:05Z', data: { text: 'Hello there' } },
+      { seq: 2, type: 'assistant/message', time: '2026-01-02T03:04:06Z', data: { content: 'Alpha line one\n\nSelectable answer text here.' } }
+    ],
+    routes: {
+      'POST /api/ui/sessions/sess-1/messages': function () { return mainDeferred.promise; },
+      'POST /api/ui/sessions/sess-1/steer': function () { return { status: 202, body: { accepted: true } }; }
+    }
+  });
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  els.quoteAction.offsetWidth = 80;
+  els.quoteAction.offsetHeight = 30;
+  els.input.value = 'working';
+  fire(els.composer, 'submit');
+  await waitRounds(4);
+  assert.equal(env.mote.state.sending, true);
+  assert.equal(els.input.disabled, false, 'steer input stays enabled while sending');
+  assert.equal(els.sendBtn.disabled, false);
+  const md = collectClass(els.messages, 'msg-content').filter(function (c) { return hasClass(c, 'md'); })[0];
+  selectNeedle(env, md, 'Selectable answer', quoteRect(140, 220, 240, 20));
+  assert.equal(els.quoteAction.hidden, false, 'selection can be quoted while sending for steer');
+  let ev = fireAltQ(env, null);
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(els.input.value, '> Selectable answer\n\n');
+  els.input.value += 'steer follow-up';
+  fire(els.composer, 'submit');
+  await waitRounds(16);
+  const steer = lastCall(env, 'POST', '/api/ui/sessions/sess-1/steer');
+  assert.ok(steer, 'steer request was not sent');
+  assert.equal(steer.body.text, '> Selectable answer\n\nsteer follow-up');
+  assert.equal(env.mote.state.pendingSteers.length, 1);
+  assert.equal(env.mote.state.pendingSteers[0], '> Selectable answer\n\nsteer follow-up');
+  const pending = els.messages.children[els.messages.children.length - 1];
+  assert.equal(pending.getAttribute('data-pending-steer'), 'true');
+  const pendingQuote = findTagByClass(pending, 'BLOCKQUOTE', 'md-user-quote');
+  assert.ok(pendingQuote, 'pending steer bubble uses safe user quote rendering');
+  assert.equal(pendingQuote.textContent, 'Selectable answer');
+  assert.ok(pending.textContent.indexOf('steer follow-up') !== -1);
+  assert.equal(els.quoteAction.hidden, true);
+  const sent = '> Selectable answer\n\nsteer follow-up';
+  const finalEntries = copy(svc.entries).concat([
+    { seq: 3, type: 'user/message', time: '2026-01-02T03:04:07Z', data: { text: sent } },
+    { seq: 4, type: 'assistant/message', time: '2026-01-02T03:04:08Z', data: { content: 'Done' } }
+  ]);
+  mainDeferred.resolve({ status: 200, body: { content: 'Done', steps: 1, tool_calls: 0, usage: {}, messages: [], entries: copy(finalEntries) } });
+  await waitRounds(24);
+  assert.equal(env.mote.state.sending, false);
+  assert.equal(env.mote.state.pendingSteers.length, 0);
+  const quotes = collectClass(els.messages, 'md-user-quote');
+  assert.equal(quotes.length, 1);
+  assert.equal(quotes[0].textContent, 'Selectable answer');
+  console.log('testQuoteInsertionDuringSendingSteer ok');
+}
+
 (async function () {
   try {
     await testStartupSettingsAndTheme();
@@ -2299,7 +2917,12 @@ async function testSendRefreshesSessionTitleInSidebar() {
     await testModelsFetchListLoadingFailureAndReuse();
     await testMarkdownStreamingAndDoneConvergence();
     await testSendRefreshesSessionTitleInSidebar();
-    console.log(JSON.stringify({ ok: true, scenarios: 16 }));
+    await testQuoteFormattingPure();
+    await testQuoteUserRenderAndClickSend();
+    await testQuoteActionHiddenStatesAndViewportCleanup();
+    await testQuoteKeyboardShortcutAndCachedButton();
+    await testQuoteInsertionDuringSendingSteer();
+    console.log(JSON.stringify({ ok: true, scenarios: 21 }));
     process.exit(0);
   } catch (err) {
     console.error(err && err.stack ? err.stack : err);

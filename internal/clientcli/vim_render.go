@@ -95,6 +95,9 @@ type frameLayout struct {
 	approvalDetail []string
 	approvalPrompt []string
 	approvalNote   []string
+	// quoteLines are the pending-quote preview rows shown above the prompt
+	// (empty when no quote is pending or a modal replaces the composer).
+	quoteLines []string
 }
 
 func (u *vimUI) layout() frameLayout {
@@ -199,7 +202,30 @@ func (u *vimUI) layout() frameLayout {
 	if maxInput < 1 {
 		maxInput = 1
 	}
-	iv := len(rows) + before
+	// The pending quote preview lives in the input area with the prompt. It
+	// gets at most a quarter-screen worth of rows (and always leaves one row
+	// for the prompt); help, the chooser and approval cards hide it so their
+	// layout is untouched, while the quote itself stays pending.
+	var quoteLines []string
+	if !approvalMode && !u.showHelp && u.sessionChooser == nil && u.pendingQuote != "" {
+		all := u.quotePreviewRows(cw)
+		budget := maxInput - 1
+		if budget > 4 {
+			budget = 4
+		}
+		if budget > 0 && len(all) > 0 {
+			if len(all) > budget {
+				shown := append([]string(nil), all[:budget]...)
+				if budget > 1 {
+					shown[budget-1] = truncateDisplay(shown[budget-1], cw-1) + "…"
+				}
+				quoteLines = shown
+			} else {
+				quoteLines = all
+			}
+		}
+	}
+	iv := len(rows) + before + len(quoteLines)
 	if iv > maxInput {
 		iv = maxInput
 	}
@@ -211,15 +237,21 @@ func (u *vimUI) layout() frameLayout {
 		logRows = 0
 	}
 	first := 0
-	if !approvalMode && iv < len(rows) {
-		if cur >= iv {
-			first = cur - iv + 1
+	if !approvalMode {
+		promptVisible := iv - len(quoteLines)
+		if promptVisible < 0 {
+			promptVisible = 0
 		}
-		if max := len(rows) - iv; first > max {
-			first = max
-		}
-		if first < 0 {
-			first = 0
+		if promptVisible < len(rows) {
+			if cur >= promptVisible {
+				first = cur - promptVisible + 1
+			}
+			if max := len(rows) - promptVisible; first > max {
+				first = max
+			}
+			if first < 0 {
+				first = 0
+			}
 		}
 	}
 	topRule := logRows + sug
@@ -232,6 +264,7 @@ func (u *vimUI) layout() frameLayout {
 		topRuleRow: topRule, inputStartRow: inputStart, bottomRuleRow: bottomRule,
 		statusRow: status, logRows: logRows,
 		approvalDetail: detail, approvalPrompt: prompt, approvalNote: note,
+		quoteLines: quoteLines,
 	}
 }
 
@@ -337,6 +370,15 @@ func (u *vimUI) renderFrame() string {
 		if u.scroll < 0 {
 			u.scroll = 0
 		}
+		selLo, selHi := -1, -2
+		if u.hasSel {
+			if u.selectionMatches(logLines) {
+				lo, hi := selectionEndpoints(u.sel)
+				selLo, selHi = lo.line, hi.line
+			} else {
+				u.dropStaleSelection()
+			}
+		}
 		start := total - lay.logRows - u.scroll
 		if start < 0 {
 			start = 0
@@ -346,7 +388,11 @@ func (u *vimUI) renderFrame() string {
 			end = total
 		}
 		for i := start; i < end; i++ {
-			lines = append(lines, styleLogLine(logLines[i]))
+			styled := styleLogLine(logLines[i])
+			if i >= selLo && i <= selHi {
+				styled = u.selectionStyledLine(styled, logLines[i].text, i)
+			}
+			lines = append(lines, styled)
 		}
 		for len(lines) < lay.logRows {
 			lines = append(lines, "")
@@ -443,7 +489,15 @@ func (u *vimUI) renderFrame() string {
 		default:
 			placeholder = u.t("placeholder.insert")
 		}
-		for i := 0; i < lay.inputVisible; i++ {
+		for qi, ql := range lay.quoteLines {
+			style := ansi(ansiYellow, ql)
+			if qi > 0 {
+				style = ansi(ansiDim, ql)
+			}
+			lines = append(lines, style)
+		}
+		promptVisible := lay.inputVisible - len(lay.quoteLines)
+		for i := 0; i < promptVisible; i++ {
 			ri := lay.inputFirst + i
 			if ri >= len(lay.rows) {
 				lines = append(lines, "")
@@ -498,7 +552,7 @@ func (u *vimUI) renderFrame() string {
 	if curRowView >= lay.inputVisible {
 		curRowView = lay.inputVisible - 1
 	}
-	rowOnScreen := lay.inputStartRow + curRowView
+	rowOnScreen := lay.inputStartRow + len(lay.quoteLines) + curRowView
 	colOnScreen := 2 + cursorX(buf, lay.rows, lay.cursorRow)
 	if u.approval != nil {
 		rowOnScreen += len(lay.approvalDetail) + len(lay.approvalPrompt) + len(lay.approvalNote)
@@ -515,7 +569,7 @@ func (u *vimUI) renderFrame() string {
 			b.WriteString("\r\n")
 		}
 	}
-	if (u.busy && u.approval == nil) || u.showHelp || u.sessionChooser != nil {
+	if (u.busy && u.approval == nil) || u.showHelp || u.sessionChooser != nil || u.visual {
 		b.WriteString("\x1b[?25l")
 	} else {
 		fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", rowOnScreen+1, colOnScreen+1)
@@ -537,6 +591,10 @@ func (u *vimUI) statusLine(w int) string {
 	badgeColor := "[1;36m"
 	if u.mode == modeNormal {
 		badgeColor = "[1;35m"
+	}
+	if u.visual {
+		badge = "● " + u.t("badge.visual")
+		badgeColor = "[1;33m"
 	}
 	route := "CHAT"
 	routeColor := ansiCyan
@@ -562,6 +620,14 @@ func (u *vimUI) statusLine(w int) string {
 	var candidates []string
 	hintColor := ansiDim
 	switch {
+	case u.visual:
+		candidates = []string{
+			u.t("hint.select1"),
+			u.t("hint.select2"),
+			u.t("hint.select3"),
+			u.t("hint.selectTiny"),
+		}
+		hintColor = ansiYellow
 	case u.showHelp:
 		candidates = []string{u.helpHint, u.t("help.scrollMore"), u.t("help.scrollShort"), u.t("help.scrollTiny")}
 	case u.busy:
@@ -569,6 +635,13 @@ func (u *vimUI) statusLine(w int) string {
 		hintColor = ansiCyan
 	case u.flash != "":
 		candidates = []string{u.flash}
+		hintColor = ansiYellow
+	case u.pendingQuote != "":
+		candidates = []string{
+			u.t("hint.quote1"),
+			u.t("hint.quote2"),
+			u.t("hint.quote3"),
+		}
 		hintColor = ansiYellow
 	case u.scroll > 0:
 		candidates = []string{

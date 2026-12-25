@@ -33,6 +33,11 @@ func (u *vimUI) handleNormalKey(ev keyEvent) cliEffect {
 	switch ev.kind {
 	case keyEnter:
 		return u.submit()
+	case keyEsc:
+		if u.pendingQuote != "" || u.hasSel {
+			u.clearPendingQuote()
+			u.flash = u.t("flash.quoteCleared")
+		}
 	case keyNewline:
 		// Ctrl+J / Shift+Enter from NORMAL opens a new line at the cursor and
 		// continues editing in INSERT.
@@ -226,6 +231,8 @@ func (u *vimUI) handleNormalRune(r rune) cliEffect {
 		u.flash = u.t("normal.slashHint")
 	case ':':
 		u.openColon()
+	case 'v':
+		u.beginVisualSelection()
 	default:
 		u.flash = u.t("normal.unboundKey", r)
 	}
