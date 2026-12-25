@@ -11,7 +11,7 @@ type slashCommand struct {
 // slashCommandNames lists the commands in completion order. The summary for
 // each name comes from the selected CLI language catalog (see slashCommandsFor).
 var slashCommandNames = []string{
-	"/status", "/version", "/config", "/sessions", "/new", "/use",
+	"/status", "/version", "/config", "/sessions", "/chos", "/new", "/use",
 	"/history", "/export", "/help", "/quit", "/exit",
 }
 
@@ -21,6 +21,7 @@ var slashSummaryKey = map[string]string{
 	"/version":  "slash.version",
 	"/config":   "slash.config",
 	"/sessions": "slash.sessions",
+	"/chos":     "slash.chos",
 	"/new":      "slash.new",
 	"/use":      "slash.use",
 	"/history":  "slash.history",

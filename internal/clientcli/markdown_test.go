@@ -12,7 +12,9 @@ import (
 	"github.com/qeggs-dev/mote/internal/wire"
 )
 
-var markdownSGRRE = regexp.MustCompile("\x1b\\[[0-9;]*m")
+// SGR parameters may carry colon subparameters such as 4:2 (double underline)
+// and 4:3 (curly underline) in addition to classic numeric parameters.
+var markdownSGRRE = regexp.MustCompile("\x1b\\[[0-9;:]*m")
 
 func markdownRowsText(rows []renderedLog) []string {
 	out := make([]string, len(rows))

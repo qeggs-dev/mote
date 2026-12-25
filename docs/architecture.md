@@ -91,7 +91,13 @@ Host 以 Workspace 为 root 构造 `internal/tools/files.Toolkit`，提供四个
 
 WebUI 在输入区下方用 `entries` 聚合显示当前会话的轮/步、平均 tok/s、输入与缓存命中率、总计与最近上下文 token 的统计栏（`#stats-bar`，本地化、亮暗主题一致）。
 
-`internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面用 `entries` 渲染日志：思维链默认折叠为单行预览（换行折叠为空格，显示下一行开头；超宽省略），展开显示保留换行的多行原文；同一工具调用的参数与结果放进同一个默认折叠的卡片组（更单调、直角），展开可看原文。assistant 正文（历史与流式 live）通过 `app.js` 内的纯 JS 安全 Markdown→DOM 渲染器显示（无第三方依赖，只用 createElement/createTextNode，拒绝 raw HTML 与危险 URL），用户/reasoning/tool 文本仍为 `textContent`。设置弹窗用 4 个 ARIA 标签页（模型与连接 / 生成与上下文 / 外观 / 安全与锁定；←/→/Home/End 键盘切换）压缩长度，包含逐模型上下文与流式开关、全局 `cli_language`、Host 密码/锁定；模型与连接标签通过 `POST /api/ui/config/models` 代理 Host `POST /api/v1/config/models` 获取可选模型（三协议、key 安全复用/脱敏，见 [protocol.md](protocol.md#模型列表发现)）。另有会话列表/新建/切换、`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。发送回合进行中轮询 approval：有待审批时输入区被**审批卡片**替换（description、工具、action、target、reason、workspace 与「审批通过」「审批拒绝」按钮），通过同源 proxy 发决定，随后恢复输入区。状态条显示 Host `workspace`。详见 [webui.md](webui.md) 与 [workspace-approval.md](workspace-approval.md)。
+`internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面用 `entries` 渲染日志：思维链默认折叠为单行预览（换行折叠为空格，显示下一行开头；超宽省略），展开显示保留换行的多行原文；同一工具调用的参数与结果放进同一个默认折叠的卡片组（更单调、直角），展开可看原文。assistant 正文（历史与流式 live）通过 `app.js` 内的安全 Markdown→DOM 渲染器显示：GFM 表格、allowlist 重建的内联/块级 HTML（含安全 CSS 颜色/形状）、离线 KaTeX 0.19.1 的 MathML 公式；只用 createElement/createTextNode，拒绝 script/事件/危险 URL，不依赖 CDN。用户/reasoning/tool 文本仍为 `textContent`。设置弹窗用 4 个 ARIA 标签页（模型与连接 / 生成与上下文 / 外观 / 安全与锁定；←/→/Home/End 键盘切换）压缩长度，包含逐模型上下文与流式开关、全局 `cli_language`、Host 密码/锁定；模型与连接标签通过 `POST /api/ui/config/models` 代理 Host `POST /api/v1/config/models` 获取可选模型（三协议、key 安全复用/脱敏，见 [protocol.md](protocol.md#模型列表发现)）。另有会话列表/新建/切换、`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。发送回合进行中轮询 approval：有待审批时输入区被**审批卡片**替换（description、工具、action、target、reason、workspace 与「审批通过」「审批拒绝」按钮），通过同源 proxy 发决定，随后恢复输入区。状态条显示 Host `workspace`。
+
+详见 [webui.md](webui.md) 与 [workspace-approval.md](workspace-approval.md)。
+
+### CLI Client
+
+CLI 的交互式 Markdown 走 goldmark GFM → HTML 字符串 → x/net/html 解析/安全 allowlist 清理 → ANSI SGR（含完整实用 SGR 字符格式与颜色/形状），并支持 TUI 鼠标滚轮（聊天、帮助命令表、斜杠候选、`/sessions` 翻页）与 `/chos` 交互式会话选择器；详见 [cli.md](cli.md)。
 
 ### 配置与存储
 

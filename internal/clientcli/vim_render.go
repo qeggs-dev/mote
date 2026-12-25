@@ -123,8 +123,8 @@ func (u *vimUI) layout() frameLayout {
 	}
 
 	sug := 0
-	if !approvalMode && !u.showHelp && !u.colon {
-		matches := len(slashMatchesFor(u.lang, u.buf.String()))
+	if !approvalMode && !u.showHelp && !u.colon && u.sessionChooser == nil {
+		matches := len(u.suggestionMatches())
 		maxSug := h/2 - 1
 		if maxSug > len(slashCommands) {
 			maxSug = len(slashCommands)
@@ -291,7 +291,9 @@ func (u *vimUI) renderFrame() string {
 	buf := u.activeBuffer()
 	lines := make([]string, 0, h)
 
-	if u.showHelp {
+	if u.sessionChooser != nil {
+		lines = append(lines, u.renderChosLines(lay, inner)...)
+	} else if u.showHelp {
 		all := buildHelpLinesLang(u.lang, inner)
 		maxScroll := len(all) - lay.logRows
 		if maxScroll < 0 {
@@ -352,24 +354,35 @@ func (u *vimUI) renderFrame() string {
 	}
 
 	if lay.sugVisible > 0 {
-		matches := slashMatchesFor(u.lang, buf.String())
-		shown := lay.sugVisible
-		if shown > len(matches) {
-			shown = len(matches)
+		matches := u.suggestionMatches()
+		capacity := lay.sugVisible
+		offset := u.suggestionOffset(len(matches), capacity)
+		shown := len(matches) - offset
+		if shown > capacity {
+			shown = capacity
+		}
+		moreBelow := offset+shown < len(matches)
+		if moreBelow {
+			if shown > 1 {
+				// The last reserved row carries the "more" hint, as before.
+				shown--
+			} else {
+				shown = 0
+			}
 		}
 		for i := 0; i < shown; i++ {
-			if i == shown-1 && len(matches) > shown {
-				msg := u.t("suggest.more", len(matches)-(shown-1))
-				lines = append(lines, ansi(ansiDim, truncateDisplay(msg, inner)))
-				continue
-			}
-			c := matches[i]
+			c := matches[offset+i]
 			avail := inner - 2 - 10 - 1
 			if avail < 0 {
 				avail = 0
 			}
 			summary := truncateDisplay(c.summary, avail)
 			lines = append(lines, "  "+ansi(ansiBold+ansiCyan, padRightDisplay(c.name, 10))+" "+ansi(ansiDim, summary))
+		}
+		if moreBelow {
+			remaining := len(matches) - (offset + shown)
+			msg := u.t("suggest.more", remaining)
+			lines = append(lines, ansi(ansiDim, truncateDisplay(msg, inner)))
 		}
 	}
 
@@ -418,6 +431,9 @@ func (u *vimUI) renderFrame() string {
 		empty := len(buf.text) == 0
 		placeholder := ""
 		switch {
+		case u.sessionChooser != nil:
+			// The picker owns input; do not show the normal typing hint under it.
+			placeholder = ""
 		case u.busy:
 			placeholder = u.t("placeholder.busy")
 		case u.colon:
@@ -499,7 +515,7 @@ func (u *vimUI) renderFrame() string {
 			b.WriteString("\r\n")
 		}
 	}
-	if (u.busy && u.approval == nil) || u.showHelp {
+	if (u.busy && u.approval == nil) || u.showHelp || u.sessionChooser != nil {
 		b.WriteString("\x1b[?25l")
 	} else {
 		fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", rowOnScreen+1, colOnScreen+1)
@@ -510,6 +526,9 @@ func (u *vimUI) renderFrame() string {
 func (u *vimUI) statusLine(w int) string {
 	if w < 1 {
 		return ""
+	}
+	if u.sessionChooser != nil {
+		return u.chosStatusLine(w)
 	}
 	if u.approval != nil {
 		return u.approvalStatusLine(w)

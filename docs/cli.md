@@ -40,9 +40,13 @@ printf '/status\n/quit\n' | ./mote
 - 只有 tui 模式才检查 stdin 与 stdout 是否都为终端句柄；ansi 模式不依赖 TTY 检测，
   即使两者都是终端也走逐行模式。终端初始化（raw 模式 / Windows VT 模式）失败时
   打印 warning 并自动回退逐行模式，不会把终端留在半截状态。
-- 全屏界面使用备用屏幕（alternate screen）。退出（/quit、/exit、EOF、上下文取消、
-  错误或 panic 路径）时由 defer 恢复：关闭 bracketed paste、恢复光标显示、离开
-  备用屏幕、恢复 Windows 控制台模式或 Linux termios。主屏内容保留。
+- 全屏界面使用备用屏幕（alternate screen）。进入时依次启用 bracketed paste 与
+  xterm 鼠标滚轮上报（DECSET 1000 + SGR 1006：`ESC[?1000h ESC[?1006h`）；退出
+  （/quit、/exit、EOF、上下文取消、错误或 panic 路径）时由 defer 按相反顺序恢复：
+  先关闭 SGR 鼠标上报（`ESC[?1006l`）再关闭普通跟踪（`ESC[?1000l`），然后关闭
+  bracketed paste、恢复光标显示、离开备用屏幕、恢复 Windows 控制台模式或 Linux
+  termios。主屏内容保留。鼠标模式只在交互 TUI 的备用屏幕期间开启；经典逐行、
+  非 TTY 管道与 `--cli-mode=ansi` 完全不输出这些序列。
 - 全屏会话的聊天记录只显示在备用屏幕中，退出后不会写入主屏滚动区；需要保留内容
   请使用 :export [file] 或 WebUI / Session Log 导出。
 
@@ -116,13 +120,15 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
 
 - 本地化：启动摘要（connected 行、提示行、config 摘要、sandbox 模式/pending/warning
   说明、配置读取 warning）、`/help` 整页与斜杠命令说明、`/status` `/version`
-  `/config` `/sessions` `/new` `/use` `/history` `/export` 的输出标签与错误、
+  `/config` `/sessions` `/chos` `/new` `/use` `/history` `/export` 的输出标签与错误、
   `/config` 的校验提示、`/export` 保存结果、TUI 的 INSERT/NORMAL 状态徽标与
   CHAT/COMMAND 路由、状态行提示、输入占位符、flash 消息、NORMAL 冒号命令帮助、快捷键
   面板（标题/分组/说明/滚动提示）、审批卡片与 y/yes n/no 提示、streaming live
   （Streaming/Thinking/压缩/工具运行中 完成 出错）、错误前缀、sandbox 说明等。
 - 会话分页的条目/页脚/页码与索引错误（`cmd.sessions.item`/`footer`/`invalidPage`/
   `pageOutOfRange`、`cmd.use.indexOutOfRange`）、帮助与 `?` 面板的翻页说明同样覆盖全部 12 个 locale。
+  `/chos` 的斜杠说明、命令表行、经典模式提示、空列表/加载失败错误、选择器标题/范围/提示
+  （`slash.chos`、`cmd.help`、`cmd.chos.*`、`picker.*`、`help.note.chos`）也覆盖全部 12 个 locale。
 - 未翻译：模型回复与推理正文、工具名/参数/结果、用户输入、AGENTS/上下文、命令名、
   `--flag` 名、`INSERT`/`NORMAL`/`CHAT`/`COMMAND`/`APPROVAL` 等模式 token、
   `docs/cli.md` 等路径。中文文案作为 `zh-CN` 目录保留（旧中文默认值即 zh-CN 翻译）。
@@ -156,7 +162,8 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
   （红色 error: ...）、中断提示。
   工具条目默认单行 `→ [1] read_file · 操作 description`（只有编号、工具名和
   description，不含参数/结果/字数预览），详见“工具条目折叠与展开”。
-  transcript 会自动换行并可 PageUp/PageDown 滚动；滚回时状态行显示 "↥ 回溯 N 行"。
+  transcript 会自动换行并可 PageUp/PageDown 或鼠标滚轮上下滚动（滚轮每格 3 行）；
+  滚回时状态行显示 "↥ 回溯 N 行"。
 - 输入框上方与下方各有一条 ─ 分隔线；首行前缀 ❯（NORMAL 的 : 命令输入前缀为 `: `），
   续行两空格；输入框随内容增长，最多 8 行，再长就随光标滚动（首行显示 ↥ 表示上有隐藏行）。
 - **模式标签**在底部状态行最左侧，始终可见：
@@ -172,9 +179,9 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
 - 输入 / 开头的命令名时，输入框上方出现候选列表（名称 + 说明），支持 Tab 补全。
 - 模型回复期间：状态行变成 braille spinner + "Thinking… 1.2s · Esc / Ctrl+C 中断"，
   提示文字变为"等待回复中…"，光标隐藏；此时除 Esc、Ctrl+C、PageUp/PageDown、
-  Ctrl+L 外的按键被忽略。回复到达后显示结果，回到 INSERT 输入状态。
+  鼠标滚轮、Ctrl+L 外的按键被忽略。回复到达后显示结果，回到 INSERT 输入状态。
   若回合在等审批，输入区改为审批卡片（见「Workspace 与审批输入」）。
-- 空输入时按 ? 打开快捷键面板（覆盖 transcript 区）。面板分节显示：输入 · INSERT / NORMAL 模态 / NORMAL 命令 / 审批；按键列对齐、描述按可见宽度折行并悬挂缩进，窄终端自动退化为单列。超过可视高度的内容可用 ↑/↓、j/k、PgUp/PgDn、Home/End 或 g/G 滚动，状态行显示「帮助 起–止/总行数」；Esc、Enter、q 或其他非滚动键关闭。
+- 空输入时按 ? 打开快捷键面板（覆盖 transcript 区）。面板分节显示：输入 · INSERT / NORMAL 模态 / NORMAL 命令 / 审批；按键列对齐、描述按可见宽度折行并悬挂缩进，窄终端自动退化为单列。超过可视高度的内容可用 ↑/↓、j/k、PgUp/PgDn、鼠标滚轮、Home/End 或 g/G 滚动，状态行显示「帮助 起–止/总行数」；滚轮每格 3 行且不会触发关闭，Esc、Enter、q 或其他非滚动键关闭。
 - 错误显示在 transcript 的 error 行（红色）。聊天请求失败且输入框仍为空时，
   失败的那条输入会放回输入框便于重试；主动中断不会回填。
 
@@ -200,13 +207,39 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
 | Ctrl+← / Ctrl+→ | 按词左/右移动（终端发送带修饰键的 CSI 序列时；也可用 Alt+B/F） |
 | Alt+B / Alt+F / Alt+D | 按词后退/前进/删到词尾（仅终端发送 CSI-u 时；否则用 Ctrl+W / Ctrl+←→） |
 | Ctrl+Backspace | 删除前一个词（终端发送 CSI-u 时；普通终端用 Ctrl+W） |
-| PageUp / PageDown | 向上 / 向下滚动 transcript，不移动输入光标 |
+| PageUp / PageDown | 向上 / 向下滚动 transcript，不移动输入光标（语义不变） |
+| 鼠标滚轮（上/下） | 向上 / 向下滚动 transcript（每格 3 行），不移动输入光标；候选/帮助/会话列表/选择器中的行为见下文，方向键语义不变 |
 | Esc | 运行中：中断当前回复；空闲时：从 INSERT 进入 NORMAL 模态 |
 | Ctrl+C | 运行中：中断回复。空闲：有输入则清空（Up 可找回草稿）；空输入提示；2 秒内连续第二次退出。其他按键会重置计时 |
 | Ctrl+D | 有输入：删除光标后的字符（同 Delete）；空输入：800ms 内按两次退出 |
 | Ctrl+L | 请求重绘（界面本身在每次状态变化时都会重绘） |
 | ? | 输入为空时开关快捷键面板；有文字时在 INSERT 中就是普通 ? 字符 |
 | 粘贴 | 启用 bracketed paste（ESC[?2004h）；粘贴的换行不会触发提交，CRLF 归一为 LF，控制字符被丢弃 |
+
+### 鼠标滚轮与终端支持
+
+- 仅交互 TUI 启用 xterm 鼠标上报：进入备用屏幕时发送 DECSET 1000 + 1006
+  （`ESC[?1000h ESC[?1006h`），退出时按相反顺序关闭（`ESC[?1006l ESC[?1000l`），
+  再恢复 bracketed paste、光标与主屏。经典逐行、非 TTY/管道与 `--cli-mode=ansi`
+  不发送这些序列（普通 ANSI/管道输出保持无 ESC）。
+- 滚轮事件通过 SGR 1006 解码：`ESC[<64;列;行M` 为向上、`65` 为向下；Shift/Alt/Ctrl
+  修饰位（4/8/16）与 motion 位（32）会被掩码，带修饰滚轮仍按滚轮方向滚动。
+  同时最小兼容旧式 X10 协议（`ESC[M` 后三字节，仅滚轮）；鼠标点击/拖动、release、
+  横向滚轮与其他按键均被忽略，不会误当输入或关闭面板。
+- 滚轮步长：聊天 transcript 与帮助面板每格 3 行（上滚看历史，下滚回底部；到边界夹紧）；
+  冒号命令模式、流式 busy 状态与普通 INSERT/NORMAL 一样滚动 transcript；审批卡片
+  期间滚轮与 PageUp/PageDown 一样被安全忽略。斜杠候选菜单每格 3 项（输入变化时
+  重置偏移，滚到边界不会穿透滚动 transcript）；帮助面板滚轮不会触发“任意键关闭”。
+- `/sessions` 的 TUI 列表与 `/chos` 选择器也支持滚轮（见对应小节：前者原地翻页，
+  后者移动高亮并自动滚动窗口）。
+- **不改变方向键与 PageUp/PageDown 语义**：↑/↓ 仍只用于输入框移动/历史（方向键
+  选择仅新增在 `/chos` 选择器内部）；PageUp/PageDown 仍按原整页步长滚动 transcript
+  （帮助面板与 `/chos` 中的对应行为分别沿用/新增，不影响聊天键位）；`/sessions`
+  的滚轮翻页也不会改变 PageUp/PageDown。Tab 补全与候选菜单的键盘逻辑保持不变。
+- 终端支持：需要终端支持 xterm 鼠标跟踪与 SGR 1006（现代 Windows Terminal、Linux
+  xterm 兼容终端、多数 SSH 终端等）。若终端不上报滚轮，则收不到滚轮事件，可继续用
+  PageUp/PageDown；old-style X10 终端仅滚轮做最小兼容。鼠标点击/拖动不绑定动作；
+  需要选择文本时可使用终端自身的 Shift+拖动或等价的选择修饰键（取决于终端）。
 
 ### 换行与 Shift+Enter 的终端差异
 
@@ -224,14 +257,16 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
 ## 斜杠命令与补全
 
 - 所有原有命令继续工作：/status、/version、/config [show]、/config set ...、
-  /sessions [page|next|prev]、/new [title]、/use SESSION-ID | INDEX、/history、/export [file]、
+  /sessions [page|next|prev]、/chos、/new [title]、/use SESSION-ID | INDEX、/history、/export [file]、
   /help、/quit、/exit。
   /help 仍打印命令表和交互快捷键摘要；未知命令仍返回错误行。
   /export 是新增命令，与 NORMAL 的 :export 走同一条 apiclient.ExportSession 路径。
 - 在同一个输入框里：提交前 TrimSpace，然后**首字符是 /** 就调用
   repl.command（不会发给 Agent）；其他文本一律走 repl.chat（即使文本中间或换行后
   出现 /status）。仅 "/" 不会提交，会提示继续输入命令名。
-- 输入 / 后出现候选（最多显示全部 11 个命令，终端较矮时用 "还有 N 个" 折叠）。
+- 输入 / 后出现候选（最多显示全部 12 个命令，终端较矮时用 "还有 N 个" 折叠）。
+  候选超出一屏时可用鼠标滚轮上下翻看全部候选（每格 3 项，滚到边界夹住且不会滚动
+  下方 transcript；输入文本变化（含 Tab 补全）后偏移重置）；Tab 补全与轮换逻辑不变。
   候选只在输入仍是一个 / 开头且不含空白/换行的命令名前缀时显示。
 - Tab：补全到第一个匹配；匹配多个时重复 Tab 在候选间轮换（从上次的候选集合轮换，
   直到输入其他键）。补全后可按空格继续输入参数，例如 Tab 到 /config 后打
@@ -264,6 +299,34 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
     `/use #2` 选中 `ses_12`；`/use 11` 在第 1 页或第 2 页都越界（每页最多 10 条）。
 - NORMAL 的 `:sessions [page|next|prev]` 与 `:use SESSION-ID|#N` 走同一条 `repl.command` 路径；
   TUI、经典逐行与 `--cli-mode=ansi` 共用同一分页状态与编号规则。
+- **TUI 鼠标滚轮翻页（仅 TUI）**：`/sessions` 输出位于 transcript 末尾时，滚轮向下在
+  列表底部（已回到底部）继续下滚会原地加载下一页并替换当前列表块，页脚与
+  `repl.sessionPage` 同步更新，紧接着 `/use N` 按新页编号选择（例如翻到第 2 页后
+  `/use 1` 选中 `ses_11`）。滚轮向上在列表底部或已滚到 transcript 顶部时加载上一页；
+  其他情况仍按普通 transcript 滚动。列表输出后一旦有别的输出追加或执行其他命令，
+  翻页状态自动失效。PageUp/PageDown 仍只滚动 transcript，不翻页；经典行模式与 ANSI
+  模式的输出和 `/sessions N|next|prev` 语义不变。
+
+### /chos：交互式会话选择器（TUI）
+
+- `/chos`（精确拼写；TUI 中输入 `/chos`，或在 NORMAL 用 `:chos`）打开覆盖 transcript 区
+  的交互式会话选择器。打开时向 Host 实时获取会话列表（与 `/sessions` 同源的
+  `ListSessions`、同排序）；打开期间约每秒后台刷新一次，按会话 ID 保持高亮项并更新
+  标题/顺序。刷新失败或列表变空会关闭选择器并在 transcript 写入本地化提示；打开时
+  列表为空或拉取失败同样关闭并友好报错，不会卡住输入。
+- 初始高亮当前会话并自动滚动使其可见；若当前会话不在列表中（或尚无当前会话），
+  选中第一项/最新会话。每行沿用 `/sessions` 的条目格式并加高亮游标：`❯` 是当前高亮，
+  `*` 始终标当前会话，行内包含 ID、全局序号、标题与更新时间；标题行显示总会话数，
+  页脚显示当前窗口范围（例如 `5–22 of 25`）。列表超过可视行数时随选择自动滚动窗口。
+- 按键（仅在选择器打开时生效）：↑/↓ 逐项移动；PageUp/PageDown 按页移动（重叠 1 行）；
+  鼠标滚轮每格移动 3 项并自动滚动窗口；Enter 切换；Esc 或 Ctrl+C 取消。其他按键被
+  忽略，不会编辑草稿。方向键语义的改变仅限此选择器内部。
+- Enter 复用 `/use <完整会话 ID>`（不走当前页编号，避免编号错位）：关闭选择器后由
+  既有 `/use` 逻辑更新 `r.current`、在 transcript 写入 `current session: ...` 并刷新
+  当前会话状态；聊天草稿（包括 NORMAL 下 `:chos` 的草稿与模式）完整保留。
+- 经典逐行、非 TTY 管道与 `--cli-mode=ansi` 不会进入选择器或等待方向键：`/chos`
+  立即打印本地化提示，请在那些模式用 `/sessions` 列出会话 + `/use <SESSION-ID|INDEX>`
+  切换。`/chos` 已加入斜杠补全、`/help` 命令表、`?` 快捷键面板，12 个 locale 文案齐全。
 
 ## NORMAL 的 “:” 命令
 
@@ -275,6 +338,7 @@ Ctrl+A/E/K/U/W/Y 也可编辑。命令名不区分大小写；输入里前导的
 | 命令 | 作用 |
 | --- | --- |
 | `:sessions [page\|next\|prev]` | 分页列出会话（每页 10 条，当前会话带 *；无参重显当前页，见「会话分页与 /use 索引」） |
+| `:chos` | TUI 中打开交互式会话选择器（↑/↓、滚轮/PgUp/PgDn、Enter 切换、Esc 取消；见「/chos：交互式会话选择器」） |
 | `:new [title]` | 新建并选中会话 |
 | `:use SESSION-ID \| #N` | 切换到现有会话：完整 SID，或当前页第 N 个（1-based；`N`/`#N` 均可） |
 | `:history` | 用 WebUI 式 transcript 重放当前会话（工具条目折叠；重复执行按 call id 复用编号与展开状态）。INSERT 里的 /history 仍保留旧的摘要行格式 |
@@ -288,8 +352,9 @@ Ctrl+A/E/K/U/W/Y 也可编辑。命令名不区分大小写；输入里前导的
 | `:collapse <N\|all>` | 折叠编号 N（或 all）的工具条目，恢复仅 description 的摘要 |
 | `:toggle <N\|all>` | 翻转编号 N（或 all）的展开状态 |
 
-- 以上命令映射到现有能力：/sessions、/new、/use、/config、/status、/version、/help、
-  /quit 与新增 /export 仍走 repl.command；`:history` 通过现有 ListMessages 能力渲染
+- 以上命令映射到现有能力：/sessions、/chos、/new、/use、/config、/status、/version、/help、
+  /quit 与新增 /export 仍走 repl.command（TUI 的 `/chos` 与 `/sessions` 由 `runCommand`
+  分别打开选择器、启用滚轮翻页，其余仍直接走 repl.command）；`:history` 通过现有 ListMessages 能力渲染
   WebUI 式折叠 transcript（已出现过的工具按 call id 复用条目与展开状态）；
   `expand/collapse/toggle/tools` 由交互 UI 本地处理。未知的 `:` 名称仍交给
   repl.command 报错（错误进 transcript）。
@@ -322,68 +387,63 @@ ToolCallID 对应的 tool 结果合成一个工具条目；assistant 文本按�
   transcript 高度变化时自动夹紧滚动。展开命令不会自动滚到底，后续新输出沿用
   原有逻辑滚到底部。
 
+
 ## Markdown 渲染（assistant 文本）
 
-交互式 transcript 中，assistant/model 的普通文本（实时回复与 :history 回放）会经纯 Go
-Markdown → ANSI SGR 渲染（包含 GFM 表格）；用户回显、命令输出、工具参数/结果、错误与面板保持原样式。
-非 TTY 与 --cli-vim=false 的逐行模式仍是纯文本，不输出任何 ANSI。
+交互式 transcript 中，assistant/model 的普通文本（实时回复与 `:history` 回放）走真正的 HTML 中间层：
 
-| Markdown | 渲染 |
+`sanitizeMarkdownSource → goldmark（extension.GFM，保留 raw HTML）→ HTML 字符串 → golang.org/x/net/html 解析 → 安全 allowlist 清理树 → ANSI SGR / GFM 表格`
+
+最终仍产出 `[]renderedLog{text, styled}`：`text` 是纯文本，`logView` 用 `displayWidth` 计宽、折行、滚动；`styled` 只附加渲染器自己生成的 SGR。用户回显、命令输出、工具参数/结果、错误与面板保持原样式；非 TTY、管道和 `--cli-mode=ansi` 仍逐行输出原始 Markdown，不调用该管线。流式 live 在 `done` 前仍是纯文本，回合结束后按最终内容渲染一次。`:history` 回放同样渲染 Markdown，正文前用 dim 的 `[assistant]` 标签行分隔；INSERT 中的旧 `/history` 仍为纯文本摘要。
+
+| 输入 | TUI 渲染 |
 | --- | --- |
-| `#` .. `######` 标题 | 去掉 # 并加粗（H1 加粗+下划线+青色，H2 加粗青色，H3 加粗洋红，H4-H6 加粗） |
-| `**粗体**`, `__粗体__` | SGR 1（bold） |
-| `*斜体*`, `_斜体_` | SGR 3（italic）；snake_case 内的下划线不当斜体 |
-| `行内代码` | 青色（SGR 36）；代码内容不解析 Markdown |
-| 围栏代码块（三个反引号或 ~~~） | 保留原缩进/空行/多行，整体青色；块内不解析 Markdown；未闭合围栏渲染到消息末尾 |
-| `-` / `*` / `+` 无序列表 | 替换为 `• `（青+粗）；保留缩进、可嵌套；支持 `[ ]` / `[x]` 转 ☐ / ☑ |
-| `1.` / `1)` 有序列表 | 保留原编号，正文按行内 Markdown 渲染 |
-| `> ` 引用 | 青色 `│ ` 前缀（多级 >> 重复），文字 dim；内容按行内 Markdown 渲染 |
-| `[text](url)` / `![alt](url)` / `<url>` | 链接文字青色下划线，后接可读的 ` (url)`；不生成 OSC 8 超链接 |
-| `---` / `***` / `___` 分隔线 | 按当前宽度输出整行 dim 的 ─ |
-| GFM 表格（表头 + 分隔行 + 数据行） | Unicode box-drawing 制表符边框、对齐与单元格内联 Markdown，详见「GFM 表格」 |
-| 段落 / 空行 / 删除线 | 保留分行与空行并按宽度折行；`~~删除线~~` 用 SGR 9；未闭合的强调、代码或链接按字面显示 |
+| `#` .. `######` 标题 | H1 加粗+下划线+青色，H2 加粗青色，H3 加粗洋红，H4-H6 加粗 |
+| `**粗体**`, `__粗体__` / `<b>`, `<strong>` | SGR 1（bold）；`**<u>混合</u>**` 等 Markdown 与 HTML 可嵌套 |
+| `*斜体*`, `_斜体_` / `<i>`, `<em>`, `<cite>`, `<var>`, `<dfn>` | SGR 3（italic）；snake_case 内的下划线不当斜体 |
+| `~~删除线~~` / `<s>`, `<del>`, `<strike>` | SGR 9（strike） |
+| `行内代码` / `<code>` / `<kbd>` | 行内代码青色（SGR 36），`kbd` 加粗；代码内容不解析 Markdown/HTML |
+| 围栏/缩进代码块、`<pre>` | 保留原缩进/空行/多行，整体青色；块内 HTML 标签按字面文本显示；未闭合围栏渲染到消息末尾 |
+| `-` / `*` / `+` / `1.` / `1)` 列表 | 项目符号或保留编号，支持嵌套缩进、任务列表 `[ ]`/`[x]` → ☐/☑；`<ul>/<ol>/<li>` 与 `start/value` 同样支持 |
+| `> ` 引用、`blockquote` | dim 文字 + `│ ` 前缀（嵌套递增），内容可含 Markdown/HTML |
+| `[text](url)`、`<url>`、`<a href>` | 仅 `http://` / `https://` / `mailto:`；链接文字青色下划线，label 与 URL 不同时附加可读 ` (url)`；不生成 OSC 8，不自动加载外部资源 |
+| `![alt](https://…)`、安全 `<img src>` | 不加载图片；降级显示 alt（安全 http(s) src 时作为链接），不安全 src 仅保留 alt |
+| `---` / `***` / `___` / `<hr>` | 按当前宽度输出整行 dim 的 `─` |
+| GFM 表格 / raw HTML `<table>` | Unicode box-drawing 边框、对齐与单元格内联 Markdown/HTML/SGR，详见「GFM 表格」 |
+| 原始内联 HTML（`<span>`、`<font>`、`<mark>` 等） | 经 allowlist 重建为文字 + SGR 样式，不显示字面标签，详见下节 |
+| 原始块级 HTML（`<div>`、`<details>`、`<p>`、`<table>` 等） | 行首块标签/注释跨行识别；按 CommonMark 块级 raw HTML 内的 Markdown 不二次解析，安全标签透明保留其块级内容；未知安全标签降级为子内容 |
+| 段落 / 软换行 / 硬换行（两空格或反斜杠）/ `<br>` | 保留分行与空行并按宽度折行；`<br>` 真正换行；未闭合强调、代码或链接按字面显示 |
 
-- 安全：模型文本先逐行做显示清理（ESC 与 C0/C1/DEL 控制字符替换为空格、tab 展开为
-  空格），之后只由渲染器生成 SGR 序列 `\x1b[...m`。模型自带的 ESC/OSC 序列不会执行，
-  渲染结果里也不会出现非 SGR 的转义。
-- 宽度：每行 `renderedLog.text` 保存纯文本可见内容，折行在纯文本上按
-  `runeCellWidth` 计算（CJK 双宽）；`styled` 只是额外的 ANSI 版本。跨行时样式
-  在下一行重新开启并在行尾 reset；滚动、PageUp/PageDown、工具展开/折叠的行数计算都
-  使用纯文本，不受 ANSI 码影响。
-- 配色：只用标准 16 色 SGR 及粗体/斜体/下划线/删除线等属性，不使用背景色。
-  `NO_COLOR` 非空时只去掉颜色代码（如 36/35），保留粗体、下划线等结构属性。
-- :history 回放同样渲染 Markdown，正文前用 dim 的 `[assistant]` 标签行分隔；
-  INSERT 中的旧 /history 仍保持纯文本摘要格式。
-- 实现全部在 `internal/clientcli/markdown.go` 与 `markdown_table.go`，不引入任何外部依赖。
+### 内联/块级 HTML 与安全边界
+
+- 白名单标签（含透明容器）：`a` `abbr` `b` `bdi` `bdo` `blockquote` `br` `caption` `cite` `code` `dd` `del` `details` `dfn` `div` `dl` `dt` `em` `figcaption` `figure` `font` `h1`-`h6` `hr` `i` `ins` `kbd` `li` `mark` `ol` `p` `pre` `q` `s` `samp` `section` `small` `span` `strong` `sub` `summary` `sup` `table` `tbody` `td` `tfoot` `th` `thead` `time` `tr` `u` `ul` `var` `wbr`，以及 `article/aside/header/footer/main/nav/address/center/fieldset/legend/form` 等块容器（透明保留子内容）。
+- 危险容器（连同内容整棵丢弃）：`script` `style` `iframe` `object` `embed` `template` `noscript` `noembed` `noframes` `xmp` `plaintext` `title` `textarea` `svg` `math` `canvas` `applet` `frame` `frameset` `head` `link` `meta` `base` 及媒体标签等；注释、doctype 丢弃；其他未知安全标签只透明保留子内容。
+- 属性只保留必要项：`title/lang/dir`、`a[href]`、`details[open]`、`ol[start]`、`li[value]`、`td/th[colspan,rowspan,align,bgcolor]`、`th[scope]`、`time[datetime]`、通用 `color/bgcolor/style`；所有 `on*`、`class/id`、命名空间属性和未知属性丢弃。
+- 链接 URL 只允许 `http://`、`https://`、`mailto:`；相对地址、协议相对地址、`javascript:`、`data:`、`vbscript:`、含控制字符或反斜杠的 href 被剥离（仅保留安全 label 文本）。实体先解码，文本节点再次清洗解码后出现的 ESC/C0/C1/DEL（例如 `&#27;`），模型原始转义不会进入终端。
+- 解析器只产出自有 SGR；不输出 HTML 源码、CSS 原文、超链接 OSC 或其它终端转义。限制：Markdown 源 1 MiB（按 rune 边界截断加 `…`）、清理树最多 100000 节点、嵌套最多 64 层（更深子树用迭代取文本）、属性值 ≤4096、`style` 总长 ≤4096 / 最多 64 声明 / 单值 ≤512；超限声明/样式按实现拒绝。
+
+### HTML/CSS 控制的 ANSI SGR（颜色与形状）
+
+- **SGR 字符格式**：bold `1`、dim/faint `2`、italic `3`、underline `4`（double `4:2`、curly/wavy `4:3`）、slow blink `5`、rapid blink `6`、reverse `7`、conceal `8`、strikethrough `9`、overline `53`。
+- **颜色**：前景 16 色 `30-37/90-97`、背景 16 色 `40-47/100-107`；256 色 `38;5;n` / `48;5;n`；TrueColor `38;2;r;g;b` / `48;2;r;g;b`；下划线色 `58;5;n` / `58;2;r;g;b`（仅下划线生效时输出）。
+- **颜色语法**：16 基本 named colors（black/red/green/yellow/blue/magenta/cyan/white/gray → 标准 16 色；bright*/light* 别名 → 亮色）；orange/pink 等扩展 named 色输出精确 TrueColor；`#rgb` / `#rgba` / `#rrggbb` / `#rrggbbaa`；`rgb()` / `rgba()`（逗号或现代空格+`/alpha`，支持百分比）；`hsl()` / `hsla()`；显式 `ansi(n)`（0..15）与 `ansi256(n)`（0..255）。`transparent` 或 alpha=0：前景→conceal 并清前景，背景→清背景；非零 alpha 忽略 alpha 保留 RGB。
+- **HTML 标签**：`<b>/<strong>` bold；`<i>/<em>` 等 italic；`<u>/<ins>` underline；`<s>/<del>/<strike>` strike；`<code>` 青色；`<kbd>` bold；`<mark>` bold + 黑字黄底（`1;30;43`）；`<small>` dim；`<big>` bold；`<blink>` slow blink；`<sub>/<sup>` 保留内容（不强改上下标）。
+- **CSS 属性**：`color`、`background-color`、`background`（纯色/none/transparent）、`font-weight`、`font-style`、`text-decoration[-line|-style|-color]`、`opacity`、`visibility`、`filter: invert(...)`、`text-align`（仅决定表格对齐）；兼容属性 `color/bgcolor`（任意允许标签，含 `<font color>`、`<table bgcolor>`、`td/th/tr bgcolor`）。`style` 覆盖标签默认与兼容属性。
+- **形状/效果映射**：`font-weight:bold|bolder|>=600` bold（normal/lighter 关）；`font-style:italic|oblique` italic；`text-decoration` 支持 underline/line-through/overline/blink/rapid-blink/`text-decoration-style: solid|double|wavy|curly`；`opacity` (0,1)→dim、0→dim+conceal；`visibility:hidden|collapse`→conceal；`filter:invert(>0)|invert(100%)`→reverse；`text-decoration:none` 清 underline/strike/overline/blink。
+- **mote 自定义属性**（ANSI 没有直接 CSS 对应时的显式控制）：`-mote-blink: slow|rapid|none`、`-mote-underline-style: single|double|wavy|curly|none`、`-mote-reverse` / `-mote-conceal` / `-mote-overline: true|false`、`-mote-underline-color`。未知 CSS 属性忽略；`animation/transform/position/background-image/url()` 等不支持。
+- **嵌套/恢复**：每次样式变化时输出 ESC[0m 并按子 span 的完整绝对样式重开；子 span 结束后下一兄弟恢复父样式；折行时在新行重开完整样式。CSS `normal/none` 可显式关闭属性；并不逐项依赖 22/23/24/25/27/28/29/39/49/55 关闭码。`NO_COLOR` / `useColor=false` 跳过全部颜色（含 legacy color、fg/bg、下划线色），保留全部结构属性。
+- **安全**：style 严格白名单 + 窄值语法，拒绝 `url(`、`expression(`、`javascript:`、`vbscript:`、`data:`、`var(`、`@`、`behavior:`、`-moz-binding`、反斜杠、花括号、裸分号注入、控制字符或超长值；`color/bgcolor` 只接受可解析颜色；危险 style 声明/值丢弃，不会进入终端。
 
 ### GFM 表格
 
-- 识别：连续的「表头行 + 分隔行 + 若干数据行」。表头行至少有一个未转义的 `|`，分隔行每列
-  匹配 `:?-{3,}:?`（`-` 至少 3 个）且列数与表头一致，否则**不算表格**（按普通段落渲染原
-  Markdown）。外边框管道可省略；`\|` 不拆分列（单元格内显示 `|`，代码段内的 `\|` 也按 GFM
-  变为 `|`）；空行或其他块级结构结束表格。
-- 单元格：按已有行内 Markdown 渲染（粗体/斜体/删除线/行内代码/链接等），表头加粗青色；
-  `:---` 左对齐、`:---:` 居中、`---:` 右对齐（无冒号默认左对齐）。数据行缺列补空单元格，
-  多出的列忽略；空单元格、空列、纯空白行都能正常渲染边框。
-- 外观：`┌─┬─┐` 顶边、`│` 行/列边、`├─┼─┤` 表头分隔、`└─┴─┘` 底边；每列内容左右各留 1 个
-  空格 padding。交互输出不会残留原始的 `|` 或 `---` 分隔行。边框 dim、表头加粗青色，不引入
-  背景色；`NO_COLOR` 只去掉颜色。
-- 宽度/高度：列宽按 `displayWidth` 计算（CJK 双宽；ANSI SGR 不计宽，所有测量基于
-  `renderedLog.text` 纯文本）。先算自然列宽；若 `sum(自然列宽) + 3*列数 + 1 > width`
-  （`3*列数+1` 是每列左右 padding 与边框），从最宽的列开始逐格压缩（列内容宽度下限 2），
-  再把单元格按词边界/CJK 字符边界折行；超过整列宽度的无空格长串按字符强制折行，不截断内容。
-  每个逻辑行的 rowHeight = 该行所有单元格折行后的最大行数；在 rowHeight 个物理行里重复画出
-  左右 `│` 与列分隔 `│`，每格按对齐补空格。同一次渲染的每条表格行 displayWidth 相同且
-  `<= width`；多出来的物理行就是同一逻辑行折到下方继续画。
-- 降级：当每列压到最小内容宽度 2 仍放不下（`sum(min(自然列宽,2)) + 3*列数 + 1 > width`，
-  例如宽 24 放 5 个较宽的列）时，不输出框线表格，而是把原始 Markdown 行按宽度折成纯文本
-  （保留原始 `|`/`---`，每行仍 `<= width`，内容不丢）。自然列宽本来就能放下的窄表格不会降级。
-- 集成：表格只在交互 TUI 的 assistant/history Markdown 中渲染。`logView` 按当前宽度重新
-  渲染（窗口缩放自动重排，行数、滚动与 PageUp/PageDown 按物理行计算）；流式回复的 live 区块
-  在完成前仍是普通文本，回合结束写入 log 后渲染成表格；`--cli-mode=ansi`、非 TTY 与管道
-  保持原始 Markdown 文本，不输出 ANSI 或 box-drawing 表格。
-- `:history` 回放同样渲染表格；INSERT 中的旧 `/history` 仍为纯文本摘要。
+- 识别：由 goldmark GFM 解析表格，再构造 `mdTable`；兼容旧边界——表头行 + 分隔行，分隔行每列匹配 `:?-{3,}:?` 且列数与表头一致，否则不算表格（按普通段落原样渲染）。外边框管道可省略；`\|` 不拆分列（单元格内显示 `|`，代码段内 `\|` 也按 GFM 变为 `|`）；空行或其他块级结构结束表格；围栏/缩进代码内不解析。原始 HTML `<table>` 也走同一套表格渲染（首行作为 header，即使没有 `<th>`）。
+- 单元格：走同一套行内 Markdown + 安全 HTML + SGR（粗体/斜体/删除线/行内代码/链接/彩色 span 等），表头默认加粗青色；`:---` 左对齐、`:---:` 居中、`---:` 右对齐（无冒号默认左对齐，HTML `align`/goldmark `text-align` 同样识别）。数据行缺列补空单元格，多出的列忽略；空单元格、空列、纯空白行都能正常渲染边框。
+- 外观：`┌─┬─┐` 顶边、`│` 行/列边、`├─┼─┤` 表头分隔、`└─┴─┘` 底边；每列内容左右各 1 空格 padding。交互输出不会残留原始的 `|` 或 `---` 分隔行。默认边框 dim、表头加粗青色，不主动加背景色；单元格/表格上的 HTML/CSS `color`/`background-color`（如 `<font color>`、`bgcolor`）可控制 fg/bg 与所有 SGR 形状。`NO_COLOR` 只去掉颜色。
+- 宽度/高度：列宽按 `displayWidth` 计算（CJK 双宽；ANSI SGR 不计宽，所有测量基于 `renderedLog.text` 纯文本）。先算自然列宽；若 `sum(自然列宽) + 3*列数 + 1 > width`（`3*列数+1` 是每列左右 padding 与边框），从最宽的列开始逐格压缩（列内容宽度下限 2），再把单元格按词边界/CJK 字符边界折行；超过整列宽度的无空格长串按字符强制折行，不截断内容。每个逻辑行的 rowHeight = 该行所有单元格折行后的最大行数；在 rowHeight 个物理行里重复画出左右 `│` 与列分隔 `│`，每格按对齐补空格。同一次渲染的每条表格行 displayWidth 相同且 `<= width`；多出来的物理行就是同一逻辑行折到下方继续画。
+- 降级：当每列压到最小内容宽度 2 仍放不下（`sum(min(自然列宽,2)) + 3*列数 + 1 > width`，例如宽 24 放 5 个较宽的列）时，不输出框线表格，而是把原始 Markdown 行按宽度折成纯文本（保留原始 `|`/`---`，每行仍 `<= width`，内容不丢）。自然列宽本来就能放下的窄表格不会降级。
+- 集成：表格只在交互 TUI 的 assistant/history Markdown 中渲染。`logView` 按当前宽度重新渲染（窗口缩放自动重排，行数、滚动与 PageUp/PageDown 按物理行计算）；流式回复的 live 区块在完成前仍是普通文本，回合结束写入 log 后渲染成表格；`--cli-mode=ansi`、非 TTY 与管道保持原始 Markdown 文本，不输出 ANSI 或 box-drawing 表格。`:history` 回放同样渲染表格；INSERT 中的旧 `/history` 仍为纯文本摘要。
 
+实现位于 `internal/clientcli/markdown.go`、`markdown_sgr.go`、`markdown_html.go`、`markdown_html_style.go`、`markdown_html_render.go` 与 `markdown_table.go`；依赖 `github.com/yuin/goldmark v1.7.13`（GFM + unsafe raw HTML）与 `golang.org/x/net v0.42.0`（HTML5 tokenizer/树解析），均由 `go.mod` 固定并可离线构建。测试见 `markdown_test.go`、`markdown_table_test.go`、`markdown_html_test.go`、`markdown_style_test.go`：覆盖真实 HTML 中间字符串、内联/块级 HTML allowlist、危险标签/属性/URL、实体 ESC 注入、CJK 宽度与折行重开 SGR、完整 SGR 属性矩阵（含冒号子参数 4:2/4:3）、颜色语法与 NO_COLOR。
 
 ## NORMAL 模态（类 Vim 键位）
 
@@ -496,14 +556,24 @@ CLI 启动时从 `GET /api/v1/config` 读取 `streaming`（默认 true）存入 
   一次；按 Up 可找回（仅保留最近一次的简化实现）。
 - 终端尺寸每 120ms 轮询一次（只在变化时重绘）；不主动监听 SIGWINCH。窗口缩放后
   自动重新折行。
-- 不支持鼠标、剪贴板图片、行内图片、语言级代码语法高亮（Markdown 代码块只做整体着色）；
-  不提供 /terminal-setup。CLI 交互 Markdown 已支持 GFM 表格（见「GFM 表格」），但仍未实现
-  脚注、引用式链接、HTML 渲染与图片加载；WebUI 的 Markdown 表格支持不在本 CLI 改动范围内。
-- 不使用任何外部 TUI 库；仅用标准库和 go.mod 中已有的 golang.org/x/sys
-  （Windows 控制台模式、Linux termios/ioctl）。Windows 需要支持 VT 的控制台
+- 不支持鼠标点击/拖拽/选区动作，仅交互 TUI 的备用屏幕模式启用滚轮上报（DECSET 1000 +
+  SGR 1006；旧式 X10 仅最小兼容滚轮）。点击/拖动会被忽略；需要选择文本时可用终端自身的
+  Shift+拖动或等价选择修饰键（取决于终端）。终端不上报鼠标时滚轮无效，可继续用
+  PageUp/PageDown；经典逐行 / ANSI / 非 TTY 不启用鼠标。另不支持剪贴板图片、行内图片、
+  语言级代码语法高亮（Markdown 代码块只做整体着色）；不提供 /terminal-setup。
+  CLI 交互 Markdown 已支持 GFM 表格、内联/块级安全 HTML 与完整 ANSI SGR 颜色/形状（见「Markdown 渲染」与「GFM 表格」）；仍未实现脚注、引用式链接、LaTeX 数学、外部图片加载（图片降级为 alt/链接）、CSS 布局/动画或 OSC 8。
+- 不使用任何外部 TUI 库；交互终端控制仍只用标准库和 golang.org/x/sys
+  （Windows 控制台模式、Linux termios/ioctl）。Markdown→HTML 中间层使用 go.mod 中的
+  github.com/yuin/goldmark 与 golang.org/x/net/html（纯 Go，可离线构建）。Windows 需要支持 VT 的控制台
   （Windows 10+ / Windows Terminal）；Linux 为 termios 原始模式。
 - 审批测试：`approval_test.go` 覆盖 y/yes/n/no 大小写、非法输入、审批模式渲染（含 20x6 小终端）、Ctrl+C/Esc 取消、poll 生命周期/过期 seq/网络错误、决定成功/409/可重试失败/重复 Enter、finishChat 恢复输入；`approval_line_test.go` 用 httptest 假 Host 驱动真实 line-mode 审批（非法→合法、拒绝、多审批、poll 失败重试、EOF 取消不产生决定、无审批回归、无 ESC）。
 - 单元测试不依赖真实 TTY 或网络：internal/clientcli 中的 key 解码/编辑缓冲/
   状态机/路由/历史/Ctrl+C/中断/渲染/补全测试使用内存 reader/writer 与假时钟；
   另有非 TTY 回退、终端检测、flag 与环境变量传递的测试；ANSI 模式通过可替换的
   终端检测/Options.ForceClassic 在伪 TTY 上验证不走全屏、输出无 ESC、Markdown 原样。
+- 鼠标滚轮与 /chos 测试：`keys_test` / `wheel_test` 覆盖 SGR 1006 滚轮解码与修饰位掩码、
+  旧式 X10 滚轮、点击/release 忽略、与键盘/粘贴交错解码；`wheel_test` 覆盖普通/NORMAL/busy/
+  冒号/帮助/候选菜单与 `/sessions` 滚轮翻页（含 `/use` 页码对齐、失效清理）；`tty_mouse_test`
+  验证 screenEnter/screenLeave 中 1000+1006 的启用/关闭顺序及 ANSI/经典/管道不启用鼠标；
+  `chos_test` 覆盖默认当前项、列表滚动与自动跟随、↑/↓、滚轮/PgUp/PgDn、Enter 切换并更新
+  `r.current`、草稿保留、Esc/Ctrl+C、轮询刷新/过期结果、空列表/加载失败与 12 locale 文案。

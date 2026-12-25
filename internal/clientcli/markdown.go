@@ -7,17 +7,30 @@ import (
 	"unicode"
 )
 
-// mdStyle is the small SGR attribute set the Markdown renderer emits. Only
-// standard 16-colour SGR attributes are used (no background colours), which
-// keeps code readable on both light and dark terminals. Colour fields are
-// suppressed when NO_COLOR is set; structural attributes stay.
+// mdStyle is the SGR attribute set the Markdown renderer emits. It covers the
+// practical ANSI character-format set: bold(1), dim(2), italic(3), underline
+// (4, optionally 4:2 double / 4:3 curly), slow/rapid blink(5/6), reverse(7),
+// conceal(8), strike(9) and overline(53), plus 16-colour, 256-colour and
+// TrueColor foreground/background and underline colour. Colour fields are
+// suppressed when NO_COLOR is set; structural attributes stay. color is the
+// legacy direct SGR parameter (31..36 etc) still used by the old helper parser;
+// HTML-derived styles use fg instead.
 type mdStyle struct {
-	bold      bool
-	italic    bool
-	underline bool
-	strike    bool
-	dim       bool
-	color     int // 31..36 etc; 0 means default foreground
+	bold           bool
+	italic         bool
+	underline      bool
+	underlineKind  uint8 // 0/1 single (4), 2 double (4:2), 3 curly/wavy (4:3)
+	strike         bool
+	dim            bool
+	blink          bool
+	rapidBlink     bool
+	reverse        bool
+	conceal        bool
+	overline       bool
+	color          int // legacy 30..37/90..97 parameter; 0 means default foreground
+	fg             mdColor
+	bg             mdColor
+	underlineColor mdColor
 }
 
 type mdSpan struct {
@@ -60,74 +73,14 @@ func renderMarkdownWithColor(source string, width int, useColor bool) []rendered
 		width = 1
 	}
 	source = sanitizeMarkdownSource(source)
-	lines := strings.Split(source, "\n")
-	var out []renderedLog
-	for i := 0; i < len(lines); {
-		line := lines[i]
-		if fence, ok := parseMarkdownFenceOpen(line); ok {
-			i++
-			for i < len(lines) && !isMarkdownFenceClose(lines[i], fence) {
-				style := mdStyle{color: 36}
-				out = append(out, renderMarkdownLine(mdLine{spans: []mdSpan{{text: lines[i], style: style}}}, width, useColor)...)
-				i++
-			}
-			if i < len(lines) {
-				i++ // consume closing fence
-			}
-			continue
-		}
-		if strings.TrimSpace(line) == "" {
-			out = append(out, renderedLog{})
-			i++
-			continue
-		}
-		if isMarkdownRule(line) {
-			out = append(out, renderMarkdownLine(mdLine{rule: true}, width, useColor)...)
-			i++
-			continue
-		}
-		if level, text, ok := parseMarkdownHeading(line); ok {
-			spans := parseMarkdownInline(text, headingMarkdownStyle(level), 0)
-			out = append(out, renderMarkdownLine(mdLine{spans: spans}, width, useColor)...)
-			i++
-			continue
-		}
-		if depth, text, ok := parseMarkdownQuote(line); ok {
-			spans := make([]mdSpan, 0, 4)
-			addMarkdownSpan(&spans, strings.Repeat("│ ", depth), mdStyle{color: 36, dim: true})
-			spans = append(spans, parseMarkdownInline(text, mdStyle{dim: true}, 0)...)
-			out = append(out, renderMarkdownLine(mdLine{spans: spans}, width, useColor)...)
-			i++
-			continue
-		}
-		if item, ok := parseMarkdownListItem(line); ok {
-			spans := make([]mdSpan, 0, 4)
-			addMarkdownSpan(&spans, strings.Repeat(" ", item.indent), mdStyle{})
-			addMarkdownSpan(&spans, item.marker, mdStyle{color: 36, bold: true})
-			spans = append(spans, parseMarkdownInline(item.body, mdStyle{}, 0)...)
-			out = append(out, renderMarkdownLine(mdLine{spans: spans}, width, useColor)...)
-			i++
-			continue
-		}
-		// GFM tables: header row + delimiter row + body rows. Checked before
-		// paragraph fallback so pipe rows never leak raw | / --- markup into
-		// the interactive transcript.
-		if table, next, ok := parseMarkdownTable(lines, i); ok {
-			out = append(out, renderMarkdownTable(table, width, useColor)...)
-			i = next
-			continue
-		}
-		// Paragraph line: keep trailing spaces out of the visible text, but
-		// preserve leading indentation for nested list continuations.
-		para := strings.TrimRight(line, " \t")
-		spans := parseMarkdownInline(para, mdStyle{}, 0)
-		out = append(out, renderMarkdownLine(mdLine{spans: spans}, width, useColor)...)
-		i++
+	// The interactive TUI path is a real pipeline: Markdown -> HTML (goldmark
+	// + GFM, Unsafe raw HTML enabled) -> HTML parser/sanitiser -> styled spans
+	// -> ANSI renderedLog rows. The raw ANSI/pipe path never calls this.
+	rows := renderMarkdownViaHTML(source, width, useColor)
+	if len(rows) == 0 {
+		rows = append(rows, renderedLog{})
 	}
-	if len(out) == 0 {
-		out = append(out, renderedLog{})
-	}
-	return out
+	return rows
 }
 
 func headingMarkdownStyle(level int) mdStyle {
@@ -571,13 +524,51 @@ func markdownStyleSGR(st mdStyle, useColor bool) string {
 		parts = append(parts, "3")
 	}
 	if st.underline {
-		parts = append(parts, "4")
+		switch st.underlineKind {
+		case 2:
+			parts = append(parts, "4:2")
+		case 3:
+			parts = append(parts, "4:3")
+		default:
+			parts = append(parts, "4")
+		}
+	}
+	if st.blink {
+		parts = append(parts, "5")
+	}
+	if st.rapidBlink {
+		parts = append(parts, "6")
+	}
+	if st.reverse {
+		parts = append(parts, "7")
+	}
+	if st.conceal {
+		parts = append(parts, "8")
 	}
 	if st.strike {
 		parts = append(parts, "9")
 	}
-	if useColor && st.color != 0 {
-		parts = append(parts, strconv.Itoa(st.color))
+	if st.overline {
+		parts = append(parts, "53")
+	}
+	if useColor {
+		if st.fg.kind != mdColorNone {
+			if s := st.fg.foregroundSGR(); s != "" {
+				parts = append(parts, s)
+			}
+		} else if st.color != 0 {
+			parts = append(parts, strconv.Itoa(st.color))
+		}
+		if st.bg.kind != mdColorNone {
+			if s := st.bg.backgroundSGR(); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		if st.underline && st.underlineColor.kind != mdColorNone {
+			if s := st.underlineColor.underlineColorSGR(); s != "" {
+				parts = append(parts, s)
+			}
+		}
 	}
 	if len(parts) == 0 {
 		return ""

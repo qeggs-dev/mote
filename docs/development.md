@@ -10,7 +10,7 @@ go vet ./...
 go test ./... -count=1
 ```
 
-仅用标准库与纯 Go 依赖（`modernc.org/sqlite`；交互终端的 raw 模式/窗口尺寸用已有的 `golang.org/x/sys`）。可验证无 CGO 构建：
+仅用标准库与纯 Go 依赖（`modernc.org/sqlite`；交互终端的 raw 模式/窗口尺寸用 `golang.org/x/sys`；CLI Markdown 的 HTML 中间层用 `github.com/yuin/goldmark` 与 `golang.org/x/net/html`）。可验证无 CGO 构建：
 
 ```sh
 CGO_ENABLED=0 go build -o mote ./cmd/mote

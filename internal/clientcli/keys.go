@@ -32,6 +32,8 @@ const (
 	keyEnd
 	keyPageUp
 	keyPageDown
+	keyWheelUp
+	keyWheelDown
 	keyCtrl // key with Rune set to the lowercase letter (or '\', ']', '^', '_')
 	keyCtrlLeft
 	keyCtrlRight
@@ -275,12 +277,75 @@ func (ks *keySource) parseCSI() keyEvent {
 			if c == '~' && b.String() == "200" {
 				return ks.readBracketedPaste()
 			}
+			if c == 'M' && b.Len() == 0 {
+				return ks.parseX10Mouse()
+			}
 			return decodeCSI(b.String(), c)
 		}
 		if b.Len() < 64 {
 			b.WriteByte(c)
 		}
 	}
+}
+
+// parseX10Mouse decodes the three raw bytes that follow the legacy X10 mouse
+// introducer ESC [ M. Terminals without SGR (1006) support fall back to this
+// protocol after DECSET 1000 is enabled; only wheel buttons are mapped.
+func (ks *keySource) parseX10Mouse() keyEvent {
+	var buf [3]byte
+	for i := range buf {
+		b, ok := ks.readByte(ks.escTimeout)
+		if !ok {
+			return keyEvent{}
+		}
+		buf[i] = b
+	}
+	button := int(buf[0]) - 32
+	col := int(buf[1]) - 32
+	row := int(buf[2]) - 32
+	if col < 1 || row < 1 {
+		return keyEvent{}
+	}
+	return keyEvent{kind: mouseWheelKind(button, true)}
+}
+
+// mouseWheelKind classifies the button field shared by SGR (1006) and X10
+// mouse reports. Bits 0-1 identify the button, bit 6 marks a wheel event, and
+// shift (4), meta (8), ctrl (16) and motion (32) bits are masked away so a
+// modified wheel still scrolls. Clicks, drags, other buttons and releases
+// (pressed=false) produce keyUnknown.
+func mouseWheelKind(button int, pressed bool) keyKind {
+	if !pressed || button < 0 || button&^0x7f != 0 || button&0x40 == 0 {
+		return keyUnknown
+	}
+	switch button & 3 {
+	case 0:
+		return keyWheelUp
+	case 1:
+		return keyWheelDown
+	}
+	return keyUnknown
+}
+
+// decodeSGRMouse decodes an SGR (1006) mouse report:
+// ESC [ < button ; column ; row M (press) or m (release). Only the wheel
+// buttons 64/65 (plus optional modifier/motion bits) map to key events;
+// clicks, releases, horizontal wheel and malformed reports are ignored.
+func decodeSGRMouse(params string, final byte) keyEvent {
+	if !strings.HasPrefix(params, "<") {
+		return keyEvent{}
+	}
+	fields := strings.Split(params[1:], ";")
+	if len(fields) != 3 {
+		return keyEvent{}
+	}
+	button, errButton := strconv.Atoi(fields[0])
+	col, errCol := strconv.Atoi(fields[1])
+	row, errRow := strconv.Atoi(fields[2])
+	if errButton != nil || errCol != nil || errRow != nil || col < 1 || row < 1 {
+		return keyEvent{}
+	}
+	return keyEvent{kind: mouseWheelKind(button, final == 'M')}
 }
 
 func csiModifier(params string) int {
@@ -322,6 +387,8 @@ func decodeCSI(params string, final byte) keyEvent {
 		return keyEvent{kind: keyHome}
 	case 'F':
 		return keyEvent{kind: keyEnd}
+	case 'M', 'm':
+		return decodeSGRMouse(params, final)
 	case '~':
 		fields := strings.Split(params, ";")
 		code, err := strconv.Atoi(fields[0])

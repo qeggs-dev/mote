@@ -36,12 +36,14 @@ const (
 	effectExit
 	effectHistory
 	effectApproval
+	effectSessionsPage
 )
 
 type cliEffect struct {
 	kind    cliEffectKind
 	text    string
 	approve bool
+	step    int // signed page direction for effectSessionsPage
 }
 
 const (
@@ -51,6 +53,7 @@ const (
 	maxUndo           = 200
 	spinnerInterval   = 120 * time.Millisecond
 	scrollOnNewOutput = 0
+	wheelScrollStep   = 3
 )
 
 // vimUI is the pure-ish interactive prompt state machine. It never touches the
@@ -65,6 +68,17 @@ type vimUI struct {
 
 	log    *logView
 	scroll int
+
+	// sugScroll is the first visible slash-command suggestion. sugQuery is the
+	// input text it was scrolled for; a changed query resets the offset.
+	sugScroll int
+	sugQuery  string
+
+	// sessionChooser is the interactive /chos picker; sessionPager tracks a
+	// /sessions listing at the tail of the transcript so the wheel can turn its
+	// pages in place.
+	sessionChooser *chosPicker
+	sessionPager   *sessionPager
 
 	hist         []string
 	histIdx      int // -1 while editing the live draft
@@ -174,6 +188,9 @@ func (u *vimUI) contentWidth() int {
 
 // handleKey is the single entry point for decoded key events.
 func (u *vimUI) handleKey(ev keyEvent) cliEffect {
+	if u.sessionChooser != nil {
+		return u.handleChosKey(ev)
+	}
 	if u.showHelp {
 		u.handleHelpKey(ev)
 		return cliEffect{}
@@ -214,6 +231,24 @@ func (u *vimUI) handleKey(ev keyEvent) cliEffect {
 	case ev.kind == keyPageDown:
 		u.scrollBy(-u.pageStep())
 		return cliEffect{}
+	case ev.kind == keyWheelUp:
+		if u.scrollSuggestionMenu(-1) {
+			return cliEffect{}
+		}
+		if eff, ok := u.wheelSessionsPage(-1); ok {
+			return eff
+		}
+		u.scrollBy(wheelScrollStep)
+		return cliEffect{}
+	case ev.kind == keyWheelDown:
+		if u.scrollSuggestionMenu(1) {
+			return cliEffect{}
+		}
+		if eff, ok := u.wheelSessionsPage(1); ok {
+			return eff
+		}
+		u.scrollBy(-wheelScrollStep)
+		return cliEffect{}
 	case ev.kind == keyCtrl && ev.r == 'l':
 		return cliEffect{}
 	case ev.kind == keyRune && ev.r == '?' && len(u.buf.text) == 0:
@@ -243,6 +278,10 @@ func (u *vimUI) handleBusyKey(ev keyEvent) {
 		u.scrollBy(u.pageStep())
 	case ev.kind == keyPageDown:
 		u.scrollBy(-u.pageStep())
+	case ev.kind == keyWheelUp:
+		u.scrollBy(wheelScrollStep)
+	case ev.kind == keyWheelDown:
+		u.scrollBy(-wheelScrollStep)
 	}
 }
 
@@ -518,6 +557,7 @@ func (u *vimUI) submit() cliEffect {
 		u.flash = u.t("flash.slashOnly")
 		return cliEffect{}
 	}
+	u.sessionPager = nil
 	u.pushHistory(text)
 	u.histIdx = -1
 	u.histDraft = ""

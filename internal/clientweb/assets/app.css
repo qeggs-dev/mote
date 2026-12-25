@@ -246,7 +246,7 @@ button { -webkit-tap-highlight-color: transparent; }
 .role-system .msg-content { border: 1px dashed var(--line-strong); border-radius: 12px; padding: 9px 12px; color: var(--muted); background: var(--surface); }
 .msg-content.empty { color: var(--muted); font-style: italic; }
 
-/* Assistant Markdown (built with DOM nodes, never by parsing HTML). */
+/* Assistant Markdown (built from DOM nodes; raw HTML is tokenized against an allowlist). */
 .msg-content.md { white-space: normal; }
 .md { line-height: 1.65; min-width: 0; max-width: 100%; }
 .md > :first-child { margin-top: 0; }
@@ -298,6 +298,58 @@ button { -webkit-tap-highlight-color: transparent; }
 }
 .md blockquote p { margin: 0.3em 0; }
 .md hr { border: 0; border-top: 1px solid var(--line-strong); margin: 1em 0; }
+
+/* GFM tables: sit inside a horizontal scroll container so wide tables can
+   never push the chat column past the viewport. Alignment comes from classes
+   (not inline styles) so the strict style-src CSP stays intact. */
+.md .md-table-wrap { max-width: 100%; overflow-x: auto; margin: 0.75em 0; -webkit-overflow-scrolling: touch; }
+.md .md-table {
+  border-collapse: collapse; border-spacing: 0; width: auto; max-width: 100%;
+  font-size: 0.94em; line-height: 1.55;
+}
+.md .md-table th, .md .md-table td {
+  border: 1px solid var(--line); padding: 6px 10px; vertical-align: top;
+  text-align: left; overflow-wrap: anywhere;
+}
+.md .md-table th { background: var(--surface); font-weight: 650; color: var(--ink); }
+.md .md-table tbody tr:nth-child(even) td { background: var(--surface-subtle); }
+.md .md-table .md-align-left { text-align: left; }
+.md .md-table .md-align-center { text-align: center; }
+.md .md-table .md-align-right { text-align: right; }
+
+/* Shapes available through the sanitized HTML allowlist. */
+.md details { margin: 0.55em 0; }
+.md details > summary { cursor: pointer; color: var(--ink-secondary); }
+.md details[open] > summary { margin-bottom: 0.35em; }
+.md mark { background: var(--accent-soft); color: inherit; padding: 0 0.15em; border-radius: 2px; }
+.md kbd {
+  font-family: var(--font-mono); font-size: 0.86em; padding: 0.1em 0.4em;
+  border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: 4px; background: var(--surface);
+}
+.md pre {
+  margin: 0.65em 0; padding: 10px 12px; max-width: 100%; overflow: auto;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--pre);
+  white-space: pre; overflow-wrap: normal; word-break: normal;
+  font-family: var(--font-mono); font-size: 12px; line-height: 1.55;
+}
+.md pre code { padding: 0; border: 0; border-radius: 0; background: transparent; font-size: inherit; }
+
+/* Offline LaTeX via KaTeX's native MathML output: no webfonts or KaTeX
+   stylesheet are needed, and wide display formulas scroll inside the bubble. */
+.md .md-math { max-width: 100%; }
+.md .md-math-inline { display: inline; }
+.md .md-math-inline .katex { font-size: 1.06em; }
+.md .md-math-display {
+  display: block; width: 100%; max-width: 100%; overflow-x: auto; overflow-y: hidden;
+  margin: 0.6em 0; padding: 0.35em 0; text-align: center;
+}
+.md .md-math-display .katex { display: block; }
+.md .md-math-error .md-math-source, .md .md-math-fallback .md-math-source {
+  font-family: var(--font-mono); font-size: 0.88em; color: var(--ink);
+  background: var(--surface-subtle); border: 1px solid var(--line); border-radius: 5px;
+  padding: 0.1em 0.35em; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.md .md-math-error .md-math-source { color: var(--err); border-color: var(--err-line); background: var(--err-soft); }
 
 /* Session log audit blocks: flat, square, neutral. No accent rail, shadow or
    gradient; only error text uses the error token. */

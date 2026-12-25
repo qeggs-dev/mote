@@ -133,6 +133,8 @@ const pagePath = process.argv[4];
 const appSource = fs.readFileSync(appPath, 'utf8');
 const i18nSource = fs.readFileSync(i18nPath, 'utf8');
 const pageHtml = fs.readFileSync(pagePath, 'utf8');
+const nodePath = require('node:path');
+const katexSource = fs.readFileSync(nodePath.join(nodePath.dirname(appPath), 'vendor', 'katex.min.js'), 'utf8');
 
 class ClassList {
   constructor(node) { this.node = node; }
@@ -199,6 +201,12 @@ class FakeNode {
   setAttribute(name, value) { this.attrs[String(name)] = String(value); }
   getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; }
   removeAttribute(name) { delete this.attrs[name]; }
+  toggleAttribute(name, force) {
+    if (force === undefined) { force = !Object.prototype.hasOwnProperty.call(this.attrs, name); }
+    if (force) { this.attrs[String(name)] = ''; if (name === 'open') { this.open = true; } }
+    else { delete this.attrs[String(name)]; if (name === 'open') { this.open = false; } }
+    return force;
+  }
   addEventListener(type, fn) {
     if (!this.listeners[type]) { this.listeners[type] = []; }
     this.listeners[type].push(fn);
@@ -429,11 +437,13 @@ function createEnv(svc, options) {
   const location = { search: '?lang=en', pathname: '/', hash: '' };
   const document = {
     readyState: 'complete',
+    compatMode: 'CSS1Compat',
     documentElement: docEl,
     activeElement: null,
     body: new FakeNode('body'),
     getElementById: function (id) { return nodes[id] || null; },
     createElement: createNode,
+    createElementNS: function (namespace, tag) { return createNode(tag); },
     createTextNode: function (text) { const n = new FakeNode('#text'); n._text = String(text); return n; },
     createDocumentFragment: function () { return new FakeNode('#fragment'); },
     addEventListener: function (type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
@@ -493,6 +503,7 @@ function createEnv(svc, options) {
   sandbox.window = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(i18nSource, sandbox, { filename: 'i18n.js' });
+  if (options.withKatex) { vm.runInContext(katexSource, sandbox, { filename: 'katex.min.js' }); }
 
   const exportNames = [
     'state', 't', 'renderMessages', 'renderEntries', 'normalizeEntries', 'setupLanguage',
@@ -2029,13 +2040,25 @@ async function testModelsFetchListLoadingFailureAndReuse() {
 }
 
 async function testMarkdownStreamingAndDoneConvergence() {
+  function countTag(node, tag) {
+    let n = 0;
+    (function walk(x) { if (!x) { return; } if (x.tagName === tag) { n++; } (x.children || []).forEach(walk); })(node);
+    return n;
+  }
+  function countClass(node, cls) {
+    let n = 0;
+    (function walk(x) { if (!x) { return; } if (hasClass(x, cls)) { n++; } (x.children || []).forEach(walk); })(node);
+    return n;
+  }
   const sc = makeStreamController();
   const TICK = String.fromCharCode(96);
   const d1 = '## Tit';
-  const d2 = '<img src=x onerror=alert(1)> and **bo';
+  const d2 = '<b>bold</b> <img src=x onerror=alert(1)> and **bo';
   const d3 = 'ld** ' + TICK + 'co';
   const d4 = 'de' + TICK + ' [safe](https://safe.example/x) [bad](javascript:alert(1))';
-  const finalContent = d1 + d2 + d3 + d4;
+  const d5 = '\n\n| Name | Value |\n| :--- | ---: |\n| **A** | ' + TICK + 'b' + TICK + ' |\n\n';
+  const d6 = 'Inline math $E=mc^2$ costs $5.';
+  const finalContent = d1 + d2 + d3 + d4 + d5 + d6;
   const finalEntries = [
     { seq: 1, type: 'user/message', time: '2026-01-02T03:04:05Z', data: { text: 'render md' } },
     { seq: 2, type: 'assistant/message', time: '2026-01-02T03:04:08Z', data: { content: finalContent } }
@@ -2046,7 +2069,7 @@ async function testMarkdownStreamingAndDoneConvergence() {
       'POST /api/ui/sessions/sess-1/messages/stream': function () { return { status: 200, streamController: sc }; }
     }
   });
-  const env = createEnv(svc);
+  const env = createEnv(svc, { withKatex: true });
   await waitRounds();
   const els = env.els;
   els.input.value = 'render md';
@@ -2066,9 +2089,11 @@ async function testMarkdownStreamingAndDoneConvergence() {
   await waitRounds(2);
   live = liveNode(env);
   content = findClass(live, 'live-content');
-  assert.equal(findTag(content, 'IMG'), null, 'raw HTML in a streamed delta must never become an element');
+  assert.equal(findTag(content, 'IMG'), null, 'IMG raw HTML must never become an element');
   assert.equal(findTag(content, 'SCRIPT'), null);
-  assert.ok(content.textContent.indexOf('<img src=x onerror=alert(1)>') !== -1, 'raw HTML should stay literal text');
+  assert.equal(findTag(content, 'B').textContent, 'bold', 'allowlisted inline HTML renders while streaming');
+  assert.equal(content.textContent.indexOf('onerror'), -1, 'dangerous raw HTML is stripped, not echoed');
+  assert.equal(content.textContent.indexOf('<img'), -1);
   assert.equal(findTag(content, 'STRONG'), null, 'unclosed emphasis stays literal');
 
   sc.push(sseFrame({ type: 'text_delta', step: 1, delta: d3 }));
@@ -2088,6 +2113,23 @@ async function testMarkdownStreamingAndDoneConvergence() {
   assert.equal(liveLinks[0].getAttribute('href'), 'https://safe.example/x');
   assert.ok(content.textContent.indexOf('javascript:alert(1)') !== -1, 'rejected link stays visible as literal text');
 
+  sc.push(sseFrame({ type: 'text_delta', step: 1, delta: d5 }));
+  await waitRounds(2);
+  content = findClass(liveNode(env), 'live-content');
+  const liveTable = findTag(content, 'TABLE');
+  assert.ok(liveTable, 'GFM table renders in the live stream bubble');
+  assert.equal(findTag(liveTable, 'TH').textContent, 'Name');
+  assert.equal(findTag(liveTable, 'TD').textContent, 'A');
+  assert.ok(findTag(liveTable, 'THEAD'));
+  assert.ok(findTag(liveTable, 'TBODY'));
+
+  sc.push(sseFrame({ type: 'text_delta', step: 1, delta: d6 }));
+  await waitRounds(2);
+  content = findClass(liveNode(env), 'live-content');
+  assert.equal(countClass(content, 'katex'), 1, 'only $E=mc^2$ is typeset, not the $5 price');
+  assert.ok(findTag(content, 'MATH'), 'KaTeX MathML appears in the live stream bubble');
+  assert.ok(content.textContent.indexOf('$5.') !== -1, 'currency stays literal');
+
   sc.push(sseFrame({ type: 'done', response: { content: finalContent, steps: 1, tool_calls: 0, usage: {}, messages: [], entries: copy(finalEntries) } }));
   await waitRounds(16);
   assert.equal(env.mote.state.sending, false);
@@ -2104,6 +2146,13 @@ async function testMarkdownStreamingAndDoneConvergence() {
   assert.ok(findTag(finalBody, 'CODE'));
   assert.equal(findTag(finalBody, 'IMG'), null);
   assert.equal(findTag(finalBody, 'SCRIPT'), null);
+  assert.equal(findTag(finalBody, 'B').textContent, 'bold');
+  const finalTable = findTag(finalBody, 'TABLE');
+  assert.ok(finalTable, 'the committed render also contains the table');
+  assert.equal(findTag(finalTable, 'TH').textContent, 'Name');
+  assert.equal(findTag(finalTable, 'TD').textContent, 'A');
+  assert.equal(countTag(finalBody, 'TABLE'), 1, 'table is rendered exactly once in the committed message');
+  assert.equal(countClass(finalBody, 'katex'), 1, 'the committed message typesets the same single formula');
   const finalLink = findTag(finalBody, 'A');
   assert.ok(finalLink);
   assert.equal(finalLink.getAttribute('href'), 'https://safe.example/x');

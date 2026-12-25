@@ -32,6 +32,16 @@ var appJS string
 //go:embed assets/i18n.js
 var i18nJS string
 
+// KaTeX is vendored locally (MIT, see assets/vendor/katex.LICENSE.txt) so math
+// typesetting works offline. The WebUI uses its MathML output; no webfonts or
+// stylesheets are required, which keeps the strict style-src CSP intact.
+//
+//go:embed assets/vendor/katex.min.js
+var katexJS string
+
+//go:embed assets/vendor/katex.LICENSE.txt
+var katexLicense string
+
 var pageTemplate = template.Must(template.New("mote-web").Parse(pageHTML))
 
 const cookieName = "mote_web_session"
@@ -184,6 +194,10 @@ func (h *webHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		serveAsset(w, r, "text/javascript; charset=utf-8", i18nJS)
 	case path == "/assets/app.css":
 		serveAsset(w, r, "text/css; charset=utf-8", appCSS)
+	case path == "/assets/vendor/katex.min.js":
+		serveAsset(w, r, "text/javascript; charset=utf-8", katexJS)
+	case path == "/assets/vendor/katex.LICENSE.txt":
+		serveAsset(w, r, "text/plain; charset=utf-8", katexLicense)
 	default:
 		http.NotFound(w, r)
 	}

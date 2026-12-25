@@ -76,7 +76,7 @@ func TestRenderSlashMenuAndModes(t *testing.T) {
 	}
 
 	// All commands are listed when only "/" is typed on a tall terminal.
-	u = testUI(80, 24)
+	u = testUI(80, 40)
 	feedText(u, "/")
 	plain = stripANSI(u.renderFrame())
 	for _, c := range slashCommands {

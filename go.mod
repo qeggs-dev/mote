@@ -3,6 +3,8 @@ module github.com/qeggs-dev/mote
 go 1.26.0
 
 require (
+	github.com/yuin/goldmark v1.7.13
+	golang.org/x/net v0.42.0
 	golang.org/x/sys v0.49.0
 	modernc.org/sqlite v1.64.0
 )

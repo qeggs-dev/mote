@@ -79,9 +79,11 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 	streamResults := make(chan streamResult, 64)
 	pollResults := make(chan approvalPollResult, 2)
 	decisionResults := make(chan approvalDecisionResult, 2)
+	chosResults := make(chan chosPollResult, 2)
 	ticker := time.NewTicker(spinnerInterval)
 	defer ticker.Stop()
 	pollInFlightSeq := 0
+	chosPollInFlight := false
 
 	dirty := true
 	for {
@@ -118,6 +120,8 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 				u.startChat(ctx, r, eff.text, results, streamResults)
 			case effectApproval:
 				u.startApprovalDecision(ctx, r, eff, decisionResults)
+			case effectSessionsPage:
+				u.runSessionsPage(r, eff.step)
 			}
 			dirty = true
 		case se := <-streamResults:
@@ -142,6 +146,11 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 			if u.applyApprovalDecision(res) {
 				dirty = true
 			}
+		case res := <-chosResults:
+			chosPollInFlight = false
+			if u.applyChosPollResult(res) {
+				dirty = true
+			}
 		case <-ticker.C:
 			if u.busy {
 				u.spin++
@@ -154,6 +163,11 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 					startApprovalPoll(ctx, r, u.activeSeq, r.current, pollResults)
 				}
 			}
+			if u.sessionChooser != nil && !chosPollInFlight && time.Since(u.sessionChooser.lastRefresh) >= chosPollInterval {
+				u.sessionChooser.lastRefresh = time.Now()
+				chosPollInFlight = true
+				startChosPoll(ctx, r, u.sessionChooser, chosResults)
+			}
 			if w, h, sizeErr := terminalSize(outFile); sizeErr == nil && w > 0 && h > 0 &&
 				(w != u.width || h != u.height) {
 				u.width, u.height = w, h
@@ -165,18 +179,41 @@ func runVimSession(ctx context.Context, r *repl, opts Options, startup string) (
 
 // runCommand executes a slash command through the existing repl.command,
 // capturing its stdout/stderr so it becomes part of the transcript instead of
-// writing over the full-screen prompt.
+// writing over the full-screen prompt. Two TUI-only commands are routed here:
+// /chos opens the interactive picker instead of printing the line-mode hint,
+// and /sessions uses the shared paging helper so its page metadata can arm
+// mouse-wheel page turns. Classic / ANSI clients keep using repl.command.
 func (u *vimUI) runCommand(r *repl, line string) (quit bool) {
 	oldOut, oldErr := r.out, r.errOut
 	var buf bytes.Buffer
 	r.out, r.errOut = &buf, &buf
-	quit, err := r.command(line)
+
+	cmd, rest := splitCommandLine(line)
+	u.sessionPager = nil
+	var err error
+	var info sessionPageInfo
+	switch cmd {
+	case "/chos":
+		u.openChos(r)
+	case "/sessions":
+		info, err = r.sessionsPage(rest)
+	default:
+		quit, err = r.command(line)
+	}
 	r.out, r.errOut = oldOut, oldErr
+
+	startBlock := len(u.log.blocks)
 	if buf.Len() > 0 {
 		u.log.appendOutput(buf.String())
 	}
 	if err != nil {
 		u.log.append(u.t("error.prefix")+err.Error(), logError)
+	}
+	if cmd == "/sessions" && err == nil && info.total > 0 && info.pageCount > 1 && len(u.log.blocks) > startBlock {
+		u.sessionPager = &sessionPager{
+			page: info.page, pageCount: info.pageCount, total: info.total,
+			blockStart: startBlock, blockEnd: len(u.log.blocks),
+		}
 	}
 	u.scroll = 0
 	u.goalX = -1

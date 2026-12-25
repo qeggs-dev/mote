@@ -55,6 +55,7 @@ var helpCatalogKeys = []struct {
 	{helpRowNote, "help.note.commands2", ""},
 	{helpRowNote, "help.note.commands3", ""},
 	{helpRowNote, "help.note.paging", ""},
+	{helpRowNote, "help.note.chos", ""},
 	{helpRowNote, "help.note.toolExpand", ""},
 	{helpRowRule, "", ""},
 	{helpRowSection, "help.section.approval.left", "help.section.approval.desc"},
@@ -210,6 +211,10 @@ func (u *vimUI) handleHelpKey(ev keyEvent) {
 		scroll += page
 	case keyPageUp:
 		scroll -= page
+	case keyWheelDown:
+		scroll += wheelScrollStep
+	case keyWheelUp:
+		scroll -= wheelScrollStep
 	case keyDown:
 		scroll++
 	case keyUp:

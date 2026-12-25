@@ -56,6 +56,10 @@ func (u *vimUI) handleColonKey(ev keyEvent) cliEffect {
 		u.scrollBy(u.pageStep())
 	case keyPageDown:
 		u.scrollBy(-u.pageStep())
+	case keyWheelUp:
+		u.scrollBy(wheelScrollStep)
+	case keyWheelDown:
+		u.scrollBy(-wheelScrollStep)
 	case keyCtrlLeft:
 		u.cmd.pos = prevWord(u.cmd.text, u.cmd.pos)
 	case keyCtrlRight:

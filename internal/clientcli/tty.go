@@ -5,10 +5,20 @@ import (
 	"os"
 )
 
+// Mouse reporting for the interactive TUI only: DECSET 1000 (normal tracking,
+// which includes wheel presses) plus SGR 1006 (modern coordinate/button
+// encoding). The pair is enabled after entering the alternate screen and
+// disabled in reverse order before leaving it; classic line mode and ANSI
+// mode never write these sequences.
+const (
+	mouseTrackingEnter = "\x1b[?1000h\x1b[?1006h"
+	mouseTrackingLeave = "\x1b[?1006l\x1b[?1000l"
+)
+
 // ANSI sequences used when entering and leaving the full-screen prompt.
 const (
-	screenEnter = "\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[H\x1b[?25l"
-	screenLeave = "\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l"
+	screenEnter = "\x1b[?1049h\x1b[?2004h" + mouseTrackingEnter + "\x1b[2J\x1b[H\x1b[?25l"
+	screenLeave = mouseTrackingLeave + "\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l"
 )
 
 // isInteractiveTTY reports whether both sides of the CLI are real console /

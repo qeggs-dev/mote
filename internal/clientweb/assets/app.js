@@ -1022,6 +1022,594 @@
   var MD_MAX_INLINE_SEARCH = 4096;
   var MD_MAX_EMPHASIS_SEARCHES = 1500;
 
+  // ---- raw HTML allowlist sanitizer ---------------------------------------
+  // Raw HTML is tokenized here and rebuilt exclusively with document.createElement:
+  // an allowlist of formatting/structural elements plus a few safe attributes.
+  // Event handlers, style, class/id and unknown attributes are never copied;
+  // active-content containers are dropped together with their content. No HTML
+  // sink is involved, so the strict CSP (script-src 'self'; style-src 'self')
+  // stays unchanged.
+  function markdownNameSet(names) {
+    var map = {};
+    var list = names.split(' ');
+    for (var i = 0; i < list.length; i++) { if (list[i]) { map[list[i]] = true; } }
+    return map;
+  }
+  var MD_HTML_ALLOWED = markdownNameSet('a abbr b bdi bdo blockquote br caption cite code dd del details dfn div dl dt em figcaption figure font ' +
+    'h1 h2 h3 h4 h5 h6 hr i ins kbd li mark ol p pre q s samp section small span strong sub summary sup table tbody td tfoot th thead time tr u ul var wbr');
+  var MD_HTML_VOID = markdownNameSet('br hr wbr');
+  var MD_HTML_DROP = markdownNameSet('script style iframe object embed svg math template noscript noframes textarea title xmp plaintext ' +
+    'listing applet frame frameset');
+  var MD_HTML_BLOCK = markdownNameSet('address article aside blockquote details div dl fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 ' +
+    'header hr main nav ol p pre section summary table tbody td tfoot th thead tr ul li');
+  var MD_HTML_ENTITIES = {
+    amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0', copy: '\u00a9', reg: '\u00ae',
+    trade: '\u2122', hellip: '\u2026', mdash: '\u2014', ndash: '\u2013', laquo: '\u00ab', raquo: '\u00bb',
+    times: '\u00d7', divide: '\u00f7', middot: '\u00b7', bull: '\u2022', colon: ':', sol: '/', num: '#',
+    tab: '\t', newline: '\n'
+  };
+
+  function markdownHasOwn(obj, key) { return Object.prototype.hasOwnProperty.call(obj, key); }
+
+  function markdownDecodeEntities(text) {
+    if (!text || text.indexOf('&') < 0) { return text; }
+    return String(text).replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]+));/g, function (all, dec, hex, named) {
+      if (named) {
+        var lower = named.toLowerCase();
+        return markdownHasOwn(MD_HTML_ENTITIES, lower) ? MD_HTML_ENTITIES[lower] : all;
+      }
+      var code = dec ? parseInt(dec, 10) : parseInt(hex, 16);
+      if (!isFinite(code) || code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) { return '\ufffd'; }
+      try { return String.fromCodePoint(code); } catch (err) { return all; }
+    });
+  }
+
+  function markdownParseHtmlAttrs(src) {
+    var attrs = {};
+    var i = 0;
+    var n = src.length;
+    while (i < n) {
+      while (i < n && /[\s/]/.test(src.charAt(i))) { i++; }
+      if (i >= n) { break; }
+      var nameStart = i;
+      while (i < n && !/[\s=/>]/.test(src.charAt(i))) { i++; }
+      var name = src.slice(nameStart, i).toLowerCase();
+      if (name === '') { i++; continue; }
+      while (i < n && /\s/.test(src.charAt(i))) { i++; }
+      var value = '';
+      if (src.charAt(i) === '=') {
+        i++;
+        while (i < n && /\s/.test(src.charAt(i))) { i++; }
+        var q = src.charAt(i);
+        if (q === '"' || q === "'") {
+          i++;
+          var vstart = i;
+          while (i < n && src.charAt(i) !== q) { i++; }
+          value = src.slice(vstart, i);
+          if (i < n) { i++; }
+        } else {
+          var ustart = i;
+          while (i < n && !/[\s>]/.test(src.charAt(i))) { i++; }
+          value = src.slice(ustart, i);
+        }
+      }
+      if (!markdownHasOwn(attrs, name)) { attrs[name] = markdownDecodeEntities(value); }
+    }
+    return attrs;
+  }
+
+  // Parse one tag / comment / declaration at start. Returns null when the text
+  // is not a complete tag (streaming partials stay literal until '>' arrives).
+  function markdownParseHtmlTagAt(text, start) {
+    var n = text.length;
+    if (text.charAt(start) !== '<') { return null; }
+    if (text.slice(start, start + 4) === '<!--') {
+      var cend = text.indexOf('-->', start + 4);
+      return cend < 0 ? null : { kind: 'skip', end: cend + 3 };
+    }
+    if (text.charAt(start + 1) === '!' || text.charAt(start + 1) === '?') {
+      var dend = text.indexOf('>', start + 2);
+      return dend < 0 ? null : { kind: 'skip', end: dend + 1 };
+    }
+    var i = start + 1;
+    var closing = false;
+    if (text.charAt(i) === '/') { closing = true; i++; }
+    var nameStart = i;
+    if (!/[A-Za-z]/.test(text.charAt(i))) { return null; }
+    i++;
+    while (i < n && /[A-Za-z0-9-]/.test(text.charAt(i))) { i++; }
+    var name = text.slice(nameStart, i).toLowerCase();
+    if (!closing && !(i >= n || /[\s/>]/.test(text.charAt(i)))) { return null; }
+    var j = i;
+    var quote = '';
+    while (j < n) {
+      var ch = text.charAt(j);
+      if (quote) {
+        if (ch === quote) { quote = ''; }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      }
+      j++;
+    }
+    if (j >= n) { return null; }
+    if (closing) { return { kind: 'close', name: name, end: j + 1 }; }
+    var inner = text.slice(i, j);
+    var selfClosing = /\/\s*$/.test(inner);
+    if (selfClosing) { inner = inner.replace(/\/\s*$/, ''); }
+    return { kind: selfClosing ? 'self' : 'open', name: name, attrs: markdownParseHtmlAttrs(inner), end: j + 1 };
+  }
+
+  function markdownSafeInt(value, min, max) {
+    var s = String(value === undefined || value === null ? '' : value).trim();
+    if (!/^\d{1,6}$/.test(s)) { return null; }
+    var num = parseInt(s, 10);
+    if (num < min || num > max) { return null; }
+    return num;
+  }
+
+  // ---- strictly validated inline CSS (applied via CSSOM) -------------------
+  // Only five presentational properties are accepted. Values are validated
+  // against narrow grammars that reject url(), expression(), var(), escapes,
+  // comments, !important and any additional declaration. Styles are assigned
+  // through element.style (CSSOM) rather than a style attribute, so the strict
+  // style-src 'self' CSP is not weakened and does not need unsafe-inline.
+  var MD_SAFE_STYLE_PROPS = { color: true, 'background-color': true, 'font-weight': true, 'font-style': true, 'text-decoration': true };
+
+  function markdownSafeColorValue(value) {
+    var v = String(value).trim();
+    if (/^(?:#[0-9a-fA-F]{3}|#[0-9a-fA-F]{4}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8})$/.test(v)) { return v; }
+    if (/^[a-zA-Z]{3,24}$/.test(v)) { return v; }
+    if (/^(?:rgb|rgba|hsl|hsla)\(\s*[0-9a-zA-Z.%+\-,\s/]+\)$/i.test(v)) { return v; }
+    return '';
+  }
+
+  function markdownSafeStyleValue(prop, value) {
+    var v = String(value).trim().replace(/\s+/g, ' ');
+    if (v === '' || v.length > 80) { return ''; }
+    if (/[;{}<>\\@"'\x60]|\/\*|\*\/|url\s*\(|expression|var\s*\(|!important/i.test(v)) { return ''; }
+    if (prop === 'color' || prop === 'background-color') {
+      return markdownSafeColorValue(v);
+    }
+    if (prop === 'font-weight') {
+      if (/^(?:normal|bold|bolder|lighter)$/i.test(v)) { return v.toLowerCase(); }
+      if (/^[0-9]{1,4}(?:\.[0-9]+)?$/.test(v)) {
+        var num = parseFloat(v);
+        if (num >= 1 && num <= 1000) { return v; }
+      }
+      return '';
+    }
+    if (prop === 'font-style') {
+      if (/^(?:normal|italic|oblique)(?:\s+-?[0-9]+(?:\.[0-9]+)?deg)?$/i.test(v)) { return v; }
+      return '';
+    }
+    if (prop === 'text-decoration') {
+      if (/^(?:none|underline|overline|line-through)(?:\s+(?:none|underline|overline|line-through))*$/i.test(v)) { return v; }
+      if (/^(?:inherit|initial|unset)$/i.test(v)) { return v; }
+      return '';
+    }
+    return '';
+  }
+
+  function markdownApplySafeStyle(el, raw) {
+    var parts = String(raw === undefined || raw === null ? '' : raw).split(';');
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      var colon = part.indexOf(':');
+      if (colon <= 0) { continue; }
+      var prop = part.slice(0, colon).trim().toLowerCase();
+      if (!markdownHasOwn(MD_SAFE_STYLE_PROPS, prop)) { continue; }
+      var safeValue = markdownSafeStyleValue(prop, part.slice(colon + 1));
+      if (!safeValue) { continue; }
+      if (prop === 'color') { el.style.color = safeValue; }
+      else if (prop === 'background-color') { el.style.backgroundColor = safeValue; }
+      else if (prop === 'font-weight') { el.style.fontWeight = safeValue; }
+      else if (prop === 'font-style') { el.style.fontStyle = safeValue; }
+      else if (prop === 'text-decoration') { el.style.textDecoration = safeValue; }
+    }
+  }
+
+  // Rebuild a clean element from parsed attributes. Only the attributes copied
+  // here survive; on* handlers, class, id and all other attributes are dropped.
+  // A strictly validated style subset is applied through CSSOM (el.style).
+  function markdownCreateHtmlElement(name, attrs, options) {
+    if (!MD_HTML_ALLOWED[name]) { return null; }
+    var href = '';
+    if (name === 'a') {
+      if (options && options.allowLinks === false) { return null; }
+      href = markdownSafeUrl(attrs.href);
+      if (!href) { return null; }
+    }
+    var el = document.createElement(name);
+    if (markdownHasOwn(attrs, 'style')) { markdownApplySafeStyle(el, attrs.style); }
+    if (name === 'font' && markdownHasOwn(attrs, 'color')) {
+      var fontColor = markdownSafeColorValue(attrs.color);
+      if (fontColor) { el.style.color = fontColor; }
+    }
+    if (name === 'a') {
+      el.className = 'md-link';
+      el.setAttribute('href', href);
+      el.setAttribute('target', '_blank');
+      el.setAttribute('rel', 'noopener noreferrer');
+    } else if (name === 'details') {
+      if (markdownHasOwn(attrs, 'open')) { el.toggleAttribute('open', true); }
+    } else if (name === 'ol') {
+      if (markdownHasOwn(attrs, 'start')) {
+        var start = markdownSafeInt(attrs.start, 0, 1000000);
+        if (start !== null) { el.setAttribute('start', String(start)); }
+      }
+    } else if (name === 'td' || name === 'th') {
+      if (markdownHasOwn(attrs, 'colspan')) { var cs = markdownSafeInt(attrs.colspan, 1, 1000); if (cs !== null) { el.setAttribute('colspan', String(cs)); } }
+      if (markdownHasOwn(attrs, 'rowspan')) { var rs = markdownSafeInt(attrs.rowspan, 1, 1000); if (rs !== null) { el.setAttribute('rowspan', String(rs)); } }
+      if (name === 'th' && (attrs.scope === 'row' || attrs.scope === 'col' || attrs.scope === 'rowgroup' || attrs.scope === 'colgroup')) {
+        el.setAttribute('scope', attrs.scope);
+      }
+    } else if (name === 'time') {
+      if (markdownHasOwn(attrs, 'datetime')) {
+        var dt = String(attrs.datetime).slice(0, 100).trim();
+        if (dt !== '') { el.setAttribute('datetime', dt); }
+      }
+    }
+    if (markdownHasOwn(attrs, 'title')) {
+      var title = String(attrs.title).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, 500);
+      if (title !== '') { el.setAttribute('title', title); }
+    }
+    if (markdownHasOwn(attrs, 'dir') && (attrs.dir === 'ltr' || attrs.dir === 'rtl' || attrs.dir === 'auto')) {
+      el.setAttribute('dir', attrs.dir);
+    }
+    if (markdownHasOwn(attrs, 'lang')) {
+      var lang = String(attrs.lang).trim();
+      if (/^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8}){0,4}$/.test(lang)) { el.setAttribute('lang', lang); }
+    }
+    return el;
+  }
+
+  // Skip a dangerous element with its content. Raw-text containers end at the
+  // first closing tag; other containers honor nesting. Unclosed containers
+  // swallow the remainder, matching browser parsing.
+  function markdownSkipDangerousElement(text, from, name) {
+    if (name === 'embed' || name === 'frame') { return from; }
+    if (name === 'plaintext') { return text.length; }
+    var rawText = name === 'script' || name === 'style' || name === 'textarea' || name === 'title' || name === 'xmp' ||
+      name === 'iframe' || name === 'noembed' || name === 'noframes' || name === 'listing';
+    if (rawText) {
+      var re = new RegExp('<\\/' + name + '(?=[\\s>])[^>]*>', 'i');
+      var rest = text.slice(from);
+      var found = re.exec(rest);
+      return found ? from + found.index + found[0].length : text.length;
+    }
+    var depth = 1;
+    var tagRe = new RegExp('<(/?)' + name + '(?=[\\s/>])[^>]*>', 'gi');
+    tagRe.lastIndex = from;
+    var match;
+    while ((match = tagRe.exec(text)) !== null) {
+      if (match[1] === '/') {
+        depth--;
+        if (depth === 0) { return tagRe.lastIndex; }
+      } else if (!/\/\s*>$/.test(match[0])) {
+        depth++;
+      }
+    }
+    return text.length;
+  }
+
+  function markdownFindDelimited(text, from, token) {
+    var j = from;
+    var limit = text.length - token.length;
+    while (j <= limit) {
+      if (text.charAt(j) === '\\') {
+        if (text.slice(j, j + token.length) === token) { return j; }
+        j += 2;
+        continue;
+      }
+      if (text.slice(j, j + token.length) === token) { return j; }
+      j++;
+    }
+    return -1;
+  }
+
+  // Inline $...$ (currency-safe closing rules) or $$...$$.
+  function markdownParseDollarMath(text, i) {
+    var n = text.length;
+    if (text.charAt(i) !== '$') { return null; }
+    if (text.charAt(i + 1) === '$') {
+      var close = markdownFindDelimited(text, i + 2, '$$');
+      if (close < 0) { return null; }
+      var displayTex = text.slice(i + 2, close);
+      if (displayTex.trim() === '') { return null; }
+      return { tex: displayTex.trim(), end: close + 2, display: true };
+    }
+    var first = text.charAt(i + 1);
+    if (first === '' || /\s/.test(first)) { return null; }
+    var j = i + 1;
+    while (j < n) {
+      var c = text.charAt(j);
+      if (c === '\\') { j += 2; continue; }
+      if (c === '$') {
+        var prev = text.charAt(j - 1);
+        var after = text.charAt(j + 1);
+        if (j > i + 1 && !/\s/.test(prev) && !/[0-9]/.test(after)) {
+          return { tex: text.slice(i + 1, j), end: j + 1, display: false };
+        }
+        // This '$' cannot close the opener (whitespace/currency rule): treat
+        // the opener as literal and let the scan resume from this dollar.
+        return null;
+      }
+      j++;
+    }
+    return null;
+  }
+
+  // Block math: a line opening with $$ ... $$ or \[ ... \] (may span lines).
+  function markdownMatchMathBlock(lines, i) {
+    var first = lines[i].replace(/^ {0,3}/, '');
+    var open = '';
+    var closeToken = '';
+    if (first.slice(0, 2) === '$$') { open = '$$'; closeToken = '$$'; }
+    else if (first.slice(0, 2) === '\\[') { open = '\\['; closeToken = '\\]'; }
+    else { return null; }
+    var rest = first.slice(open.length);
+    var same = markdownFindDelimited(rest, 0, closeToken);
+    if (same >= 0) {
+      var one = rest.slice(0, same).trim();
+      if (one === '') { return null; }
+      return { tex: one, next: i + 1 };
+    }
+    var body = [rest];
+    var limit = Math.min(lines.length, i + 400);
+    var j = i + 1;
+    while (j < limit) {
+      var at = markdownFindDelimited(lines[j], 0, closeToken);
+      if (at >= 0) {
+        body.push(lines[j].slice(0, at));
+        var tex = body.join('\n').trim();
+        if (tex === '') { return null; }
+        return { tex: tex, next: j + 1 };
+      }
+      body.push(lines[j]);
+      j++;
+    }
+    return null;
+  }
+
+  function appendMarkdownMath(parent, tex, display) {
+    var wrap = document.createElement(display ? 'div' : 'span');
+    wrap.className = 'md-math ' + (display ? 'md-math-display' : 'md-math-inline');
+    var source = String(tex === undefined || tex === null ? '' : tex).trim();
+    var engine = null;
+    try {
+      if (typeof katex !== 'undefined' && katex && typeof katex.render === 'function') { engine = katex; }
+    } catch (err) { engine = null; }
+    if (engine) {
+      try {
+        engine.render(source, wrap, { displayMode: !!display, output: 'mathml', throwOnError: true, trust: false, strict: 'ignore' });
+        wrap.setAttribute('data-math', 'katex');
+        parent.appendChild(wrap);
+        return;
+      } catch (err2) {
+        wrap.textContent = '';
+        wrap.className += ' md-math-error';
+        wrap.setAttribute('title', String(err2 && err2.message ? err2.message : err2));
+      }
+    } else {
+      wrap.className += ' md-math-fallback';
+    }
+    var code = document.createElement('code');
+    code.className = 'md-math-source';
+    code.textContent = source;
+    wrap.appendChild(code);
+    parent.appendChild(wrap);
+  }
+
+  // ---- GFM tables ----------------------------------------------------------
+  function markdownCountBackslashes(text, index) {
+    var count = 0;
+    for (var i = index - 1; i >= 0 && text.charAt(i) === '\\'; i--) { count++; }
+    return count;
+  }
+
+  function markdownHasUnescapedPipe(line) {
+    for (var i = 0; i < line.length; i++) {
+      if (line.charAt(i) === '|' && markdownCountBackslashes(line, i) % 2 === 0) { return true; }
+    }
+    return false;
+  }
+
+  // Split a table row on unescaped pipes, honoring leading/trailing optional
+  // outer pipes, escaped \| cells, and pipes inside code spans. Code-span pipes
+  // follow GFM: they must be backslash-escaped and become literal pipes.
+  function markdownSplitTableRow(line) {
+    var s = String(line).trim();
+    if (s.charAt(0) === '|') { s = s.slice(1); }
+    if (s.charAt(s.length - 1) === '|' && markdownCountBackslashes(s, s.length - 1) % 2 === 0) { s = s.slice(0, -1); }
+    var cells = [];
+    var cur = '';
+    var i = 0;
+    var n = s.length;
+    while (i < n) {
+      var ch = s.charAt(i);
+      if (ch === '\\' && i + 1 < n) {
+        var next = s.charAt(i + 1);
+        if (next === '|') { cur += '|'; i += 2; continue; }
+        cur += ch + next;
+        i += 2;
+        continue;
+      }
+      if (ch === MD_TICK) {
+        var end = markdownSkipCodeSpan(s, i);
+        if (end > i) {
+          cur += s.slice(i, end).split('\\|').join('|');
+          i = end;
+          continue;
+        }
+      }
+      if (ch === '|') { cells.push(cur.trim()); cur = ''; i++; continue; }
+      cur += ch;
+      i++;
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+
+  function markdownTableAlignment(cell) {
+    var c = String(cell).trim();
+    if (!/^:?-+:?$/.test(c)) { return null; }
+    var left = c.charAt(0) === ':';
+    var right = c.charAt(c.length - 1) === ':';
+    if (left && right) { return 'center'; }
+    if (right) { return 'right'; }
+    if (left) { return 'left'; }
+    return '';
+  }
+
+  function markdownMatchTableAt(lines, i) {
+    if (i + 1 >= lines.length) { return null; }
+    if (markdownIndent(lines[i]) > 3) { return null; }
+    if (!markdownHasUnescapedPipe(lines[i]) || !markdownHasUnescapedPipe(lines[i + 1])) { return null; }
+    var header = markdownSplitTableRow(lines[i]);
+    var delimiter = markdownSplitTableRow(lines[i + 1]);
+    if (header.length < 1 || delimiter.length !== header.length) { return null; }
+    var aligns = [];
+    for (var c = 0; c < delimiter.length; c++) {
+      var align = markdownTableAlignment(delimiter[c]);
+      if (align === null) { return null; }
+      aligns.push(align);
+    }
+    var rows = [];
+    var j = i + 2;
+    while (j < lines.length) {
+      if (markdownIsBlank(lines[j])) { break; }
+      if (markdownIsBlockStart(lines[j])) { break; }
+      rows.push(markdownSplitTableRow(lines[j]));
+      j++;
+    }
+    return { block: { type: 'table', header: header, aligns: aligns, rows: rows }, next: j };
+  }
+
+  function markdownAppendTableCell(rowEl, cellTag, align, text) {
+    var cell = document.createElement(cellTag);
+    if (align) {
+      cell.className = 'md-align-' + align;
+      cell.setAttribute('align', align);
+    }
+    appendMarkdownInline(cell, text, null, 0);
+    rowEl.appendChild(cell);
+  }
+
+  function appendMarkdownTable(parent, block) {
+    var wrap = document.createElement('div');
+    wrap.className = 'md-table-wrap';
+    var table = document.createElement('table');
+    table.className = 'md-table';
+    var thead = document.createElement('thead');
+    var headRow = document.createElement('tr');
+    for (var c = 0; c < block.header.length; c++) {
+      markdownAppendTableCell(headRow, 'th', block.aligns[c] || '', block.header[c]);
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    var tbody = document.createElement('tbody');
+    for (var r = 0; r < block.rows.length; r++) {
+      var tr = document.createElement('tr');
+      for (var k = 0; k < block.header.length; k++) {
+        var cellText = block.rows[r][k] === undefined ? '' : block.rows[r][k];
+        markdownAppendTableCell(tr, 'td', block.aligns[k] || '', cellText);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    parent.appendChild(wrap);
+  }
+
+  // ---- block-level raw HTML ------------------------------------------------
+  function markdownHtmlBlockStart(line) {
+    var m = /^ {0,3}<([A-Za-z][A-Za-z0-9-]*)(?=[\s/>])/.exec(line);
+    if (!m) { return ''; }
+    var name = m[1].toLowerCase();
+    return (MD_HTML_BLOCK[name] || MD_HTML_DROP[name]) ? name : '';
+  }
+
+  function markdownMatchHtmlBlock(lines, i) {
+    var line = lines[i];
+    var trimmed = line.replace(/^ {0,3}/, '');
+    if (trimmed.slice(0, 4) === '<!--') {
+      var parts = [];
+      var q = i;
+      while (q < lines.length) {
+        parts.push(lines[q]);
+        if (lines[q].indexOf('-->') >= 0) { return { html: parts.join('\n'), next: q + 1 }; }
+        q++;
+      }
+      return { html: parts.join('\n'), next: q };
+    }
+    var name = markdownHtmlBlockStart(line);
+    if (!name) { return null; }
+    if (MD_HTML_VOID[name]) { return { html: trimmed, next: i + 1 }; }
+    var depth = 0;
+    var closeRe = new RegExp('<(/?)' + name + '(?=[\\s/>])([^>]*)>', 'gi');
+    var j = i;
+    while (j < lines.length && j - i <= 400) {
+      closeRe.lastIndex = 0;
+      var m;
+      while ((m = closeRe.exec(lines[j])) !== null) {
+        if (m[1] === '/') { depth--; }
+        else if (!/\/\s*>$/.test(m[0])) { depth++; }
+      }
+      if (depth <= 0) { return { html: lines.slice(i, j + 1).join('\n'), next: j + 1 }; }
+      j++;
+    }
+    var end = i;
+    while (end < lines.length && !markdownIsBlank(lines[end])) { end++; }
+    if (end === i) { end = i + 1; }
+    return { html: lines.slice(i, end).join('\n'), next: end };
+  }
+
+  function appendMarkdownHtmlBlock(parent, html) {
+    var source = String(html === undefined || html === null ? '' : html);
+    var current = parent;
+    var stack = [];
+    var buf = '';
+    var i = 0;
+    var n = source.length;
+    function flushText() {
+      if (buf !== '') { current.appendChild(document.createTextNode(markdownDecodeEntities(buf))); buf = ''; }
+    }
+    function closeTag(tagName) {
+      for (var k = stack.length - 1; k >= 0; k--) {
+        if (stack[k].name === tagName) {
+          stack.length = k;
+          current = k > 0 ? stack[k - 1].el : parent;
+          return;
+        }
+      }
+    }
+    while (i < n) {
+      var lt = source.indexOf('<', i);
+      if (lt < 0) { buf += source.slice(i); break; }
+      buf += source.slice(i, lt);
+      var tok = markdownParseHtmlTagAt(source, lt);
+      if (!tok) { buf += '<'; i = lt + 1; continue; }
+      flushText();
+      i = tok.end;
+      if (tok.kind === 'skip') { continue; }
+      if (tok.kind === 'close') { closeTag(tok.name); continue; }
+      if (MD_HTML_DROP[tok.name]) { i = markdownSkipDangerousElement(source, tok.end, tok.name); continue; }
+      if (!MD_HTML_ALLOWED[tok.name]) { continue; }
+      var el = markdownCreateHtmlElement(tok.name, tok.attrs, null);
+      if (!el) { continue; }
+      current.appendChild(el);
+      if (tok.kind === 'open' && !MD_HTML_VOID[tok.name]) {
+        stack.push({ name: tok.name, el: el });
+        current = el;
+      }
+    }
+    flushText();
+  }
+
+
+
   function markdownIsBlank(line) { return /^[ \t]*$/.test(line); }
 
   function markdownIndent(line) {
@@ -1069,6 +1657,8 @@
     if (/^ {0,3}(\x60{3,}|~{3,})/.test(line)) { return true; }
     if (markdownIsHR(line)) { return true; }
     if (/^ {0,3}>/.test(line)) { return true; }
+    if (/^ {0,3}(\$\$|\\\[)/.test(line)) { return true; }
+    if (markdownHtmlBlockStart(line) !== '') { return true; }
     if (markdownListMatch(line)) { return true; }
     return false;
   }
@@ -1156,6 +1746,12 @@
         blocks.push({ type: 'code', lang: lang, text: codeLines.join('\n') });
         continue;
       }
+      var mathBlock = markdownMatchMathBlock(lines, i);
+      if (mathBlock) {
+        blocks.push({ type: 'math', tex: mathBlock.tex });
+        i = mathBlock.next;
+        continue;
+      }
       var heading = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/.exec(line);
       if (heading) {
         var headingText = heading[2] || '';
@@ -1183,11 +1779,24 @@
         i = parsedList.next;
         continue;
       }
+      var tableMatch = markdownMatchTableAt(lines, i);
+      if (tableMatch) {
+        blocks.push(tableMatch.block);
+        i = tableMatch.next;
+        continue;
+      }
+      var htmlBlock = markdownMatchHtmlBlock(lines, i);
+      if (htmlBlock) {
+        blocks.push({ type: 'html', html: htmlBlock.html });
+        i = htmlBlock.next;
+        continue;
+      }
       var paraLines = [line.replace(/^ {0,3}/, '')];
       i++;
       while (i < n) {
         if (markdownIsBlank(lines[i])) { break; }
         if (markdownIsBlockStart(lines[i])) { break; }
+        if (markdownMatchTableAt(lines, i)) { break; }
         paraLines.push(lines[i].replace(/^ {0,3}/, ''));
         i++;
       }
@@ -1273,6 +1882,18 @@
     }
     if (block.type === 'hr') {
       parent.appendChild(document.createElement('hr'));
+      return;
+    }
+    if (block.type === 'math') {
+      appendMarkdownMath(parent, block.tex, true);
+      return;
+    }
+    if (block.type === 'table') {
+      appendMarkdownTable(parent, block);
+      return;
+    }
+    if (block.type === 'html') {
+      appendMarkdownHtmlBlock(parent, block.html);
     }
   }
 
@@ -1405,14 +2026,14 @@
   }
 
   function markdownEscapable(ch) {
-    return !!ch && /[\\\u0060*_{}\[\]()#+\-.!~<>|]/.test(ch);
+    return !!ch && /[\\\u0060*_{}\[\]()#+\-.!~<>|$]/.test(ch);
   }
 
   function appendMarkdownInline(parent, text, options, depth) {
     options = options || {};
     if (!text) { return; }
     if (depth > MD_MAX_INLINE_DEPTH) {
-      parent.appendChild(document.createTextNode(text));
+      parent.appendChild(document.createTextNode(markdownDecodeEntities(text)));
       return;
     }
     var allowLinks = options.allowLinks !== false;
@@ -1420,22 +2041,67 @@
     var i = 0;
     var n = text.length;
     var buf = '';
+    var current = parent;
+    var htmlStack = [];
     function flush() {
-      if (buf !== '') { parent.appendChild(document.createTextNode(buf)); buf = ''; }
+      if (buf !== '') { current.appendChild(document.createTextNode(markdownDecodeEntities(buf))); buf = ''; }
+    }
+    function openElement(el, tagName) {
+      flush();
+      current.appendChild(el);
+      htmlStack.push({ name: tagName, el: el });
+      current = el;
+    }
+    function closeElement(tagName) {
+      for (var k = htmlStack.length - 1; k >= 0; k--) {
+        if (htmlStack[k].name === tagName) {
+          htmlStack.length = k;
+          current = k > 0 ? htmlStack[k - 1].el : parent;
+          return true;
+        }
+      }
+      return false;
     }
     function recurse(element, inner) {
       appendMarkdownInline(element, inner, { allowLinks: allowLinks, budget: budget }, depth + 1);
     }
     while (i < n) {
       var ch = text.charAt(i);
-      if (ch === '\\' && i + 1 < n && markdownEscapable(text.charAt(i + 1))) {
-        buf += text.charAt(i + 1);
-        i += 2;
+      if (ch === '\\') {
+        var nextChar = text.charAt(i + 1);
+        if (nextChar === '(' || nextChar === '[') {
+          var mathEnd = markdownFindDelimited(text, i + 2, nextChar === '(' ? '\\)' : '\\]');
+          if (mathEnd >= 0) {
+            var mathTex = text.slice(i + 2, mathEnd);
+            if (mathTex.trim() !== '') {
+              flush();
+              appendMarkdownMath(current, mathTex, nextChar === '[');
+              i = mathEnd + 2;
+              continue;
+            }
+          }
+        }
+        if (nextChar !== '' && markdownEscapable(nextChar)) {
+          buf += nextChar;
+          i += 2;
+          continue;
+        }
+      }
+      if (ch === '$') {
+        var dollarMath = markdownParseDollarMath(text, i);
+        if (dollarMath) {
+          flush();
+          appendMarkdownMath(current, dollarMath.tex, dollarMath.display);
+          i = dollarMath.end;
+          continue;
+        }
+        buf += ch;
+        i++;
         continue;
       }
       if (ch === '\n') {
         flush();
-        parent.appendChild(document.createElement('br'));
+        current.appendChild(document.createElement('br'));
         i++;
         continue;
       }
@@ -1460,7 +2126,7 @@
           var codeEl = document.createElement('code');
           codeEl.className = 'md-inline-code';
           codeEl.textContent = codeText === '' ? ' ' : codeText;
-          parent.appendChild(codeEl);
+          current.appendChild(codeEl);
           i = codeClose + ticks;
           continue;
         }
@@ -1494,11 +2160,39 @@
           var autoUrl = markdownSafeUrl(auto[1]);
           if (autoUrl) {
             flush();
-            var autoText = auto[1];
-            appendMarkdownAnchor(parent, autoUrl, function (a) { a.textContent = autoText; });
+            var autoText = markdownDecodeEntities(auto[1]);
+            appendMarkdownAnchor(current, autoUrl, function (a) { a.textContent = autoText; });
             i += auto[0].length;
             continue;
           }
+        }
+        var htmlTag = markdownParseHtmlTagAt(text, i);
+        if (htmlTag) {
+          if (htmlTag.kind === 'skip') {
+            i = htmlTag.end;
+            continue;
+          }
+          if (htmlTag.kind === 'close') {
+            flush();
+            closeElement(htmlTag.name);
+            i = htmlTag.end;
+            continue;
+          }
+          if (MD_HTML_DROP[htmlTag.name]) {
+            i = markdownSkipDangerousElement(text, htmlTag.end, htmlTag.name);
+            continue;
+          }
+          var htmlEl = markdownCreateHtmlElement(htmlTag.name, htmlTag.attrs, { allowLinks: allowLinks });
+          if (htmlEl) {
+            if (htmlTag.kind === 'open' && !MD_HTML_VOID[htmlTag.name]) {
+              openElement(htmlEl, htmlTag.name);
+            } else {
+              flush();
+              current.appendChild(htmlEl);
+            }
+          }
+          i = htmlTag.end;
+          continue;
         }
       }
       if (allowLinks && (ch === 'h' || ch === 'H')) {
@@ -1511,7 +2205,7 @@
             if (safeBare) {
               flush();
               var bareText = trimmedUrl;
-              appendMarkdownAnchor(parent, safeBare, function (a) { a.textContent = bareText; });
+              appendMarkdownAnchor(current, safeBare, function (a) { a.textContent = bareText; });
               i += trimmedUrl.length;
               continue;
             }
@@ -1561,7 +2255,7 @@
             wrapEl = document.createElement('em');
             recurse(wrapEl, innerText);
           }
-          parent.appendChild(wrapEl);
+          current.appendChild(wrapEl);
           i = closing.start + closing.length;
           continue;
         }

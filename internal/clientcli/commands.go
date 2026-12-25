@@ -17,14 +17,25 @@ import (
 // command uses translate(r.lang, "cmd.help") so each locale gets its own text.
 var helpText = translate(DefaultLanguage, "cmd.help")
 
-// command handles one slash command. quit=true means the CLI should exit.
-func (r *repl) command(line string) (quit bool, err error) {
+// splitCommandLine returns the lower-cased command name and its argument
+// text. It is shared by the classic command dispatcher and the TUI command
+// runner so both route the same words identically.
+func splitCommandLine(line string) (cmd, rest string) {
 	fields := strings.Fields(line)
 	if len(fields) == 0 {
+		return "", ""
+	}
+	cmd = strings.ToLower(fields[0])
+	rest = strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
+	return cmd, rest
+}
+
+// command handles one slash command. quit=true means the CLI should exit.
+func (r *repl) command(line string) (quit bool, err error) {
+	cmd, rest := splitCommandLine(line)
+	if cmd == "" {
 		return false, nil
 	}
-	cmd := strings.ToLower(fields[0])
-	rest := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
 	switch cmd {
 	case "/help":
 		fmt.Fprint(r.out, r.t("cmd.help"))
@@ -54,6 +65,12 @@ func (r *repl) command(line string) (quit bool, err error) {
 		return false, r.newSession(rest)
 	case "/use":
 		return false, r.useSession(strings.TrimSpace(rest))
+	case "/chos":
+		// The interactive picker lives in the TUI (runCommand intercepts it
+		// there). Line-oriented and ANSI clients never wait for arrow keys:
+		// they get a one-line hint pointing at /sessions and /use instead.
+		fmt.Fprintln(r.out, r.t("cmd.chos.classic"))
+		return false, nil
 	case "/history":
 		return false, r.history()
 	case "/export":
@@ -232,14 +249,28 @@ func sessionPageSlice(sessions []store.Session, page int) (pageSessions []store.
 	return sessions[start:end], page, pageCount
 }
 
+// sessionPageInfo describes the page rendered by sessionsPage. The TUI keeps
+// it so mouse-wheel paging can advance in place and keep /use indexes aligned
+// with the page currently on screen.
+type sessionPageInfo struct {
+	total, page, pageCount int
+}
+
 // sessions renders one page of the session list. With no argument it redraws
 // the stored current page; N selects a 1-based page and next/prev move one
 // page. Invalid or out-of-range pages report a localized error and leave the
 // current page untouched.
 func (r *repl) sessions(rest string) error {
+	_, err := r.sessionsPage(rest)
+	return err
+}
+
+// sessionsPage is the shared paging implementation for the classic command and
+// the TUI. It renders the page to r.out and reports which page was shown.
+func (r *repl) sessionsPage(rest string) (sessionPageInfo, error) {
 	sessions, err := r.api.ListSessions(r.ctx)
 	if err != nil {
-		return err
+		return sessionPageInfo{}, err
 	}
 	page := r.currentSessionPage()
 	pageCount := sessionPages(len(sessions))
@@ -253,12 +284,12 @@ func (r *repl) sessions(rest string) error {
 		default:
 			n, parseErr := strconv.Atoi(arg)
 			if parseErr != nil || n < 1 {
-				return failure.New(failure.Usage, "%s", r.t("cmd.sessions.invalidPage", arg))
+				return sessionPageInfo{}, failure.New(failure.Usage, "%s", r.t("cmd.sessions.invalidPage", arg))
 			}
 			target = n
 		}
 		if target < 1 || target > pageCount {
-			return failure.New(failure.Usage, "%s", r.t("cmd.sessions.pageOutOfRange", target, pageCount))
+			return sessionPageInfo{}, failure.New(failure.Usage, "%s", r.t("cmd.sessions.pageOutOfRange", target, pageCount))
 		}
 		page = target
 	}
@@ -268,7 +299,7 @@ func (r *repl) sessions(rest string) error {
 	r.sessionPage = page
 	if len(sessions) == 0 {
 		fmt.Fprintln(r.out, r.t("cmd.sessions.empty"))
-		return nil
+		return sessionPageInfo{total: 0, page: page, pageCount: pageCount}, nil
 	}
 	pageSessions, page, pageCount := sessionPageSlice(sessions, page)
 	for i, s := range pageSessions {
@@ -279,7 +310,7 @@ func (r *repl) sessions(rest string) error {
 		fmt.Fprintln(r.out, r.t("cmd.sessions.item", mark, oneLine(s.ID), i+1, oneLine(s.Title), oneLine(s.UpdatedAt)))
 	}
 	fmt.Fprintln(r.out, r.t("cmd.sessions.footer", page, pageCount, len(sessions)))
-	return nil
+	return sessionPageInfo{total: len(sessions), page: page, pageCount: pageCount}, nil
 }
 
 // parseSessionIndex reports whether arg is a 1-based index on the current

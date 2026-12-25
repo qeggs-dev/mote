@@ -17,8 +17,8 @@ mote 用 Go 编写：同一个二进制按 `--role` 参数加载 Starter、Host�
 - **统一后台任务池**：普通工具调用经 Host 任务池提交并隐式等待；`async_run` 将任意普通工具作为后台任务并返回 `task_id`，用 `wait_task` 等待结果，另有 `task_status` / `task_list` / `cancel_task`。任务在 Host 进程内存中，可跨回合等待（需审批的调用应在原回合内等待），关机会取消未完成任务。
 - **可扩展上下文注入**：请求前经 `internal/contextinject` Pipeline 收集按优先级排序且有字符预算的上下文块，以一条带 `<mote-context kind=...>` 标记的 system 消息紧跟顶层系统提示注入（不写日志/不进入用户历史）；内置 `agent-instructions`（Workspace `AGENTS.md`）、`runtime-context`、`time-context`、`system-reminder`、`tool-guidance`、`memory-guidance`、`skill-catalog`（`.mote/skills/*/SKILL.md` 元数据）；新 Provider 可注册扩展。
 - **全流程流式输出（默认）**：OpenAI 兼容 / Anthropic / Gemini Provider 均支持 SSE 流式与非流式 `Chat`，Agent 实时发出文本/推理/工具步骤事件；Host 新增 SSE 端点 `/api/v1/sessions/{id}/messages/stream` 与 WebUI 同源代理，原同步 `/messages` 端点保持兼容。WebUI 与 CLI 默认增量显示并在 `done` 后按最终 entries 收敛；每模型设置 `streaming`（默认 true），可在 WebUI 设置页或 `/config set streaming` 关闭并回退整条非流式链路。
-- CLI Client：默认在交互 TTY 上提供对话优先的全屏多行输入框（Enter 发送、Ctrl+J / Shift+Enter 换行、`/` 开头执行斜杠命令、Tab 补全与候选、`?` 快捷键面板、Thinking spinner 与中断）；Esc 进入 NORMAL 模态（类 Vim 键位：h/j/k/l、dd、yy/p、u…），NORMAL 按 `:` 可用 `:sessions`、`:new`、`:use`、`:history`、`:export [file]`、`:config`、`:status`、`:version`、`:help`、`:quit` 等命令；工具调用与结果默认折叠为仅含编号、工具名与 description 的条目，用 `:tools` / `:expand` / `:collapse` / `:toggle` 查看或改变展开状态；默认交互输入框会把 assistant Markdown 渲染为 ANSI SGR（标题/粗体/斜体/行内代码/代码块/列表/引用/链接/分隔线）；仅旧式无 ANSI Escape 的老终端兼容模式用 `--cli-mode=ansi`（或旧别名 `--cli-vim=false`）。CLI 忙碌期间若出现待审批请求，输入区会变成审批输入框，必须键入 y/yes 或 n/no（不分大小写，Enter 提交）；WebUI 的输入区则替换为审批卡片，有「审批通过」「审批拒绝」按钮。启动时摘要模型配置；`/config`、`/sessions`、`/new`、`/use`、`/history`、`/export`、`/status`、`/version` 等命令与旧版一致；非 TTY 自动回退原有逐行界面。 新增 `--lang CODE` / `--language CODE`（默认 `en`，12 个 locale，`--help`/提示/错误/帮助面板/审批/streaming 状态均可切换）；也可用 SQLite 设置或 `/config set language CODE` 固定默认语言（优先级：flag > `MOTE_CLI_LANG` > DB `cli_language` > `en`）。 `/sessions [page|next|prev]` 分页列出会话（每页 10 条、编号从 1 开始），`/use <当前页编号|#编号|SESSION-ID>` 可切换当前页对应会话；交互式 Markdown 支持 Unicode 框线表格，按终端宽度压缩列并折行、自动计算 rowHeight，绝不超过终端宽度（ANSI 模式仍保留原始 Markdown）。
-- WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史）、LLM 配置表单；工具调用与结果合并折叠、思维链折叠，折叠摘要显示模型填写的操作描述，卡片更单调且为直角；亮白/暗色主题沿用 DSH 的语义配色、细边框与系统字体栈；输入区下方有 DSH 风格会话统计栏（轮/步、平均 tok/s、输入与缓存命中率、总计、最近上下文 token）；界面 i18n 支持 12 种常见语言（顶栏切换、自动检测、记住选择）；设置中心管理协议（OpenAI 兼容 / Anthropic / Gemini）、API Key、思考强度、自定义系统提示词、每模型上下文上限/收缩阈值/保留最近消息数、思维链回传开关（send_reasoning）、流式输出开关（streaming）、亮暗/跟随系统主题、密码与锁定；支持发送中插话、Session Log 导出；设置密码后可锁定 Host 并整个文件加密数据库（未设密码不加密）；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。 设置弹窗已拆为四个标签页（模型与连接 / 生成与上下文 / 外观 / 安全与锁定，ARIA+键盘可切）；填写 API URL 与 API Key 后可点击获取模型列表并点选模型（支持 OpenAI 兼容 / Anthropic / Gemini，Key 不返回且错误脱敏）；assistant 历史与流式气泡使用安全纯 JS Markdown→DOM 渲染（标题/强调/代码块/列表/引用/安全链接，拒绝 raw HTML，表格暂不支持）；外观页可设 CLI 默认语言。
+- CLI Client：默认在交互 TTY 上提供对话优先的全屏多行输入框（Enter 发送、Ctrl+J / Shift+Enter 换行、`/` 开头执行斜杠命令、Tab 补全与候选、`?` 快捷键面板、Thinking spinner 与中断）；Esc 进入 NORMAL 模态（类 Vim 键位：h/j/k/l、dd、yy/p、u…），NORMAL 按 `:` 可用 `:sessions`、`:new`、`:use`、`:history`、`:export [file]`、`:config`、`:status`、`:version`、`:help`、`:quit` 等命令；工具调用与结果默认折叠为仅含编号、工具名与 description 的条目，用 `:tools` / `:expand` / `:collapse` / `:toggle` 查看或改变展开状态；默认交互输入框会把 assistant Markdown 渲染为 ANSI SGR（标题/粗体/斜体/下划线/删除线/blink/reverse/conceal/overline/行内代码/代码块/列表/引用/链接/分隔线/GFM 表格/安全内联 HTML 与 16/256/TrueColor 前景背景色等）；仅旧式无 ANSI Escape 的老终端兼容模式用 `--cli-mode=ansi`（或旧别名 `--cli-vim=false`）。CLI 忙碌期间若出现待审批请求，输入区会变成审批输入框，必须键入 y/yes 或 n/no（不分大小写，Enter 提交）；WebUI 的输入区则替换为审批卡片，有「审批通过」「审批拒绝」按钮。启动时摘要模型配置；`/config`、`/sessions`、`/new`、`/use`、`/history`、`/export`、`/status`、`/version` 等命令与旧版一致；非 TTY 自动回退原有逐行界面。 新增 `--lang CODE` / `--language CODE`（默认 `en`，12 个 locale，`--help`/提示/错误/帮助面板/审批/streaming 状态均可切换）；也可用 SQLite 设置或 `/config set language CODE` 固定默认语言（优先级：flag > `MOTE_CLI_LANG` > DB `cli_language` > `en`）。 `/sessions [page|next|prev]` 分页列出会话（每页 10 条、编号从 1 开始），`/use <当前页编号|#编号|SESSION-ID>` 可切换当前页对应会话；交互式 Markdown 先经 goldmark → HTML 中间层 → x/net/html 解析/安全 allowlist 清理 → ANSI SGR（支持内联/块级 HTML、CSS 颜色/形状与完整实用 ANSI SGR）；GFM 表格用 Unicode 框线，按终端宽度压缩列并折行、自动计算 rowHeight，绝不超过终端宽度（ANSI 模式仍保留原始 Markdown）。TUI 支持鼠标滚轮：聊天/流式、`?` 命令表、`/` 候选列表、`/sessions` 滚轮翻页与 `/chos` 选择器；方向键与 PageUp/PageDown 保持原语义。`/chos`（choice session；NORMAL `:chos`）打开实时会话选择器：↑/↓ 选择、Enter 切换到所选会话（复用 /use）、Esc/Ctrl+C 取消，列表可滚轮/翻页定位。
+- WebUI Client：完整的本机聊天界面（会话列表、新建/切换、消息历史）、LLM 配置表单；工具调用与结果合并折叠、思维链折叠，折叠摘要显示模型填写的操作描述，卡片更单调且为直角；亮白/暗色主题沿用 DSH 的语义配色、细边框与系统字体栈；输入区下方有 DSH 风格会话统计栏（轮/步、平均 tok/s、输入与缓存命中率、总计、最近上下文 token）；界面 i18n 支持 12 种常见语言（顶栏切换、自动检测、记住选择）；设置中心管理协议（OpenAI 兼容 / Anthropic / Gemini）、API Key、思考强度、自定义系统提示词、每模型上下文上限/收缩阈值/保留最近消息数、思维链回传开关（send_reasoning）、流式输出开关（streaming）、亮暗/跟随系统主题、密码与锁定；支持发送中插话、Session Log 导出；设置密码后可锁定 Host 并整个文件加密数据库（未设密码不加密）；回环 cookie 鉴权，同源读写 API 与 CSRF 校验。 设置弹窗已拆为四个标签页（模型与连接 / 生成与上下文 / 外观 / 安全与锁定，ARIA+键盘可切）；填写 API URL 与 API Key 后可点击获取模型列表并点选模型（支持 OpenAI 兼容 / Anthropic / Gemini，Key 不返回且错误脱敏）；assistant 历史与流式气泡使用安全纯 JS Markdown→DOM 渲染：支持 GFM 表格（窄屏横向滚动）、安全内联/块级 HTML allowlist（含安全 CSS color/background-color/font-weight/font-style/text-decoration 等颜色与形状）、离线 KaTeX 0.19.1 行内/块级 LaTeX（`$…$`、`$$…$$`、`\(…\)`、`\[…\]`，MathML 输出）；拒绝 script/事件/危险 URL，不依赖 CDN；外观页可设 CLI 默认语言。
 - MCP stdio 客户端库（JSON-RPC 2.0、initialize、tools/list、tools/call）已实现；尚未接入 Host。
 - 纯 Go 依赖（含 SQLite），`CGO_ENABLED=0` 可静态构建。
 
@@ -67,7 +67,7 @@ Read hello.txt and replace world with mote
 ./mote --client none
 ```
 
-CLI 命令：`/config`、`/sessions`、`/new`、`/use`、`/history`、`/export [file]`、`/status`、`/version`、`/help`、`/quit`（`/exit` 别名）。管道与重定向自动使用逐行模式。 其中 `/quit` / `/exit` 是全局退出命令：CLI 会请求 Host 优雅关闭，Starter 随即结束同实例的其他客户端；直接关闭终端/EOF 不会主动关 Host，兄弟客户端可继续独立运行。
+CLI 命令：`/config`、`/sessions`、`/chos`、`/new`、`/use`、`/history`、`/export [file]`、`/status`、`/version`、`/help`、`/quit`（`/exit` 别名）。管道与重定向自动使用逐行模式。 其中 `/quit` / `/exit` 是全局退出命令：CLI 会请求 Host 优雅关闭，Starter 随即结束同实例的其他客户端；直接关闭终端/EOF 不会主动关 Host，兄弟客户端可继续独立运行。
 
 ### CLI 快捷键
 
@@ -81,7 +81,7 @@ TTY 默认输入框（对话优先）；完整键位、边界与终端差异见 
 | `↑`/`↓`, `Ctrl+P`/`Ctrl+N` | 多行光标移动；首/末行翻历史 |
 | `Ctrl+A`/`E`, `Ctrl+K`/`U`/`W`, `Ctrl+Y` | 行首尾、删除、粘贴删除内容 |
 | `Esc` / `Ctrl+C` / `Ctrl+D` | 进入 NORMAL / 清空或中断、再按退出 / 删除字符、空输入两次退出 |
-| `?` · `PageUp`/`PageDown` | 空输入时开关快捷键面板 · 滚动记录 |
+| `?` · `PageUp`/`PageDown` · 鼠标滚轮 | 空输入时开关快捷键面板 · 滚动记录（滚轮也滚动帮助、斜杠候选、`/sessions` 分页与 `/chos` 选择器） |
 
 | NORMAL 模态（Esc 进入，`i`/`a` 返回） | 作用 |
 | --- | --- |
@@ -93,7 +93,7 @@ TTY 默认输入框（对话优先）；完整键位、边界与终端差异见 
 
 | NORMAL 的 `:` 命令 | 作用 |
 | --- | --- |
-| `:sessions`, `:new [title]`, `:use ID`, `:history` | 会话管理（同 WebUI 能力） |
+| `:sessions`, `:chos`, `:new [title]`, `:use ID`, `:history` | 会话管理（同 WebUI 能力）；`:chos` 打开交互式会话选择器 |
 | `:export [file]` | 导出 Session Log JSON；默认 `mote-session-<id>.json`，打印保存路径 |
 | `:config`, `:status`, `:version`, `:help`, `:quit` | 配置（不回显 API Key）、状态、帮助、退出 |
 | `:tools`, `:expand N`, `:collapse N`, `:toggle N` | 工具条目列表 / 展开 / 折叠 / 翻转；`N` 可写编号或 `all` |
@@ -106,8 +106,8 @@ TTY 默认输入框（对话优先）；完整键位、边界与终端差异见 
 
 - [架构](docs/architecture.md)：角色、进程树、Agent 回路、文件工具与 MCP 客户端。
 - [HTTP 协议](docs/protocol.md)：`/version`、配置、会话、对话与鉴权。
-- [CLI 交互式输入与 NORMAL 模态键位](docs/cli.md)：对话优先的全屏输入框、斜杠命令补全、多行编辑、NORMAL 模态、`:` 命令、工具条目折叠展开、Markdown ANSI 渲染、`--cli-mode` / `--cli-vim` 及 `--lang` 多语言/DB 默认语言。
-- [WebUI 客户端与浏览器 API](docs/webui.md)：cookie 登录、同源写校验、设置标签页、模型列表获取、Markdown 渲染、界面行为与快捷键。
+- [CLI 交互式输入与 NORMAL 模态键位](docs/cli.md)：对话优先的全屏输入框、斜杠命令补全、多行编辑、NORMAL 模态、`:` 命令、`/chos` 会话选择器、鼠标滚轮与命令表/会话分页滚动、Markdown→HTML→ANSI 渲染（表格/内联 HTML/完整 SGR）、`--cli-mode` / `--cli-vim` 及 `--lang` 多语言/DB 默认语言。
+- [WebUI 客户端与浏览器 API](docs/webui.md)：cookie 登录、同源写校验、设置标签页、模型列表获取、GFM 表格/安全 HTML/离线 KaTeX LaTeX 渲染、界面行为与快捷键。
 - [数据库](docs/database.md)：schema v4、迁移、`shell_logs` / `memories`、独占与元数据。
 - [会话日志](docs/session-log.md)：APPEND_ONLY `session_log`、事件类型、model-visible 投影与审计查询。
 - [自动上下文压缩](docs/context-compaction.md)：每模型上限/阈值/保留最近 100 条、User "Got It" / "Continue the task." 握手、持久化边界、环境回退与已知限制。
