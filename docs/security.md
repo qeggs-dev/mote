@@ -20,9 +20,9 @@
 
 WebUI 的「设置」弹窗或 Host API 可以设置一个可选的 Host 密码。**不设置密码时，数据库不加密**，行为与之前相同（仅依赖文件系统/用户账户权限与独占锁）。设置密码后，它同时用于：
 
-1. **锁定 Host**：`POST /api/v1/lock` 成功返回 `{"locked":true}`。锁定状态下除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock` 和 `POST /api/v1/shutdown` 之外的受保护 API 返回 HTTP 423，`error.code = "HOST_LOCKED"`。`GET /api/v1/status` 返回 `locked:true`、`schema_version:0`。
+1. **锁定 Host**：`POST /api/v1/lock` 成功返回 `{"locked":true}`。锁定状态下除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock`、`POST /api/v1/shutdown` 与内存中的 `GET/PUT/DELETE /api/v1/webui` 链接注册表之外的受保护 API 返回 HTTP 423，`error.code = "HOST_LOCKED"`。`GET /api/v1/status` 返回 `locked:true`、`schema_version:0`。
 2. **解锁 Host**：`POST /api/v1/unlock`，Body `{"password":"…"}`（仍需 Host bearer 令牌与协议头）。密码错误返回 HTTP 401 `UNAUTHORIZED`，且不解密、不改写文件。解锁成功后返回 `{"locked":false}`，Host 恢复所有 API。
-3. **数据库加密**：锁定 Host 时，Host 关闭 SQLite 连接，然后用密码派生的密钥加密整个数据库文件（文件魔数 `MOTEDB01`）。如果 Host 在解锁状态且设置了密码时正常退出（包括 `POST /api/v1/shutdown` / 取消 ctx），也会先关闭连接并加密文件。下次启动发现加密文件时，Host 直接进入锁定状态（只提供 `/version`、认证后的 `/status`/`/unlock`/`/shutdown`），输入密码解锁后才打开 SQLite 与恢复数据。**不设置密码**时退出不加密、也不进入锁定态。
+3. **数据库加密**：锁定 Host 时，Host 关闭 SQLite 连接，然后用密码派生的密钥加密整个数据库文件（文件魔数 `MOTEDB01`）。如果 Host 在解锁状态且设置了密码时正常退出（包括 `POST /api/v1/shutdown` / 取消 ctx），也会先关闭连接并加密文件。下次启动发现加密文件时，Host 直接进入锁定状态（只提供 `/version`、认证后的 `/status`/`/unlock`/`/shutdown`，以及内存中的 `/api/v1/webui` 链接注册表），输入密码解锁后才打开 SQLite 与恢复数据。**不设置密码**时退出不加密、也不进入锁定态。
    - 加密信封：`[8 字节 magic][16 字节随机 salt][12 字节随机 nonce][AES-256-GCM ciphertext+tag]`；密钥由 PBKDF2-HMAC-SHA256（120,000 次迭代，32 字节）派生。salt/nonce 每次加密重新随机生成。明文先经校验必须是 SQLite 数据库，密文原子替换原文件（同目录临时文件 + rename）。
    - 密码只保存在 Host 进程内存中（解锁期间）；锁定后清除内存中的密码，解锁必须重新输入。密码不写入数据库、日志、API 响应或页面 localStorage。加密文件无法用错误密码恢复；忘记密码即不可恢复。
    - **边界（请明确）**：这是整文件静态加密，不是 SQLite 页级透明加密。Host 已解锁并运行时，SQLite 连接需要可读写的明文数据库文件（与之前一样位于原数据库路径）；因此运行中的明文文件仍在磁盘上。锁定时、以及带密码正常退出后文件为密文。进程被强杀或崩溃且当时处于解锁状态时，不会自动加密。密码保护用于 at-rest 锁定/正常退出；不防御同一账户下可读取进程内存或运行中文件的攻击者，也不替代操作系统账户与文件权限保护。

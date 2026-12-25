@@ -94,6 +94,11 @@ type api struct {
 	// modelsTimeout bounds one provider model-catalog request. Zero uses
 	// defaultModelListTimeout; tests may shorten it.
 	modelsTimeout time.Duration
+
+	// webuiMu protects webuiURL, the current WebUI Client's browser-facing
+	// login link. It lives only in Host memory and is cleared on exit.
+	webuiMu  sync.RWMutex
+	webuiURL string
 }
 
 // activeTurn is the in-flight Agent turn that may accept steer messages.
@@ -218,6 +223,17 @@ func (a *api) Handler() http.Handler {
 				return
 			}
 			a.protect(a.handleListModels).ServeHTTP(w, r)
+		case "/api/v1/webui":
+			switch r.Method {
+			case http.MethodGet:
+				a.protect(a.handleGetWebUI).ServeHTTP(w, r)
+			case http.MethodPut:
+				a.protect(a.handlePutWebUI).ServeHTTP(w, r)
+			case http.MethodDelete:
+				a.protect(a.handleDeleteWebUI).ServeHTTP(w, r)
+			default:
+				methodNotAllowed(w, "GET, PUT, DELETE")
+			}
 		case "/api/v1/sessions":
 			switch r.Method {
 			case http.MethodGet:
@@ -338,7 +354,7 @@ func (a *api) protect(next http.HandlerFunc) http.Handler {
 
 func lockedRouteAllowed(path string) bool {
 	switch path {
-	case "/api/v1/status", "/api/v1/shutdown", "/api/v1/lock", "/api/v1/unlock":
+	case "/api/v1/status", "/api/v1/shutdown", "/api/v1/lock", "/api/v1/unlock", "/api/v1/webui":
 		return true
 	}
 	return false

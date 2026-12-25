@@ -10,6 +10,13 @@ mote web: http://127.0.0.1:<port>/?key=<browser-key>
 
 **Host 的 Bearer 令牌只在 WebUI Client 服务端使用，绝不出现在浏览器 HTML/JS/JSON/URL 中。** 所有 Host 调用都由服务端 `apiclient.Client` 发出。
 
+## 启动注册与 CLI `/web`
+
+- WebUI Client 在随机 key 与回环监听就绪后，把完整登录链接（即 `mote web: ...` 打印的同一字符串）通过 `PUT /api/v1/webui` 尽力注册到 Host 的内存注册表（2 秒超时）。注册通常发生在启动 banner 打印之前；失败（例如旧 Host 没有该路由、超时）会被忽略，WebUI 仍正常提供服务并保留原 banner，不依赖注册成功。
+- Host 的注册表只按当前 Host 实例存在内存中（不写数据库、日志或配置响应），Host 退出或重启即清空。新注册会替换旧链接；WebUI Client 退出（ctx 取消或服务器停止）时用独立的 1 秒上下文 `DELETE /api/v1/webui`，在 body 中带上自己注册的同一 URL；Host 只在 URL 与当前注册完全相等时清空，所以旧 WebUI 关闭不会误删后来启动的新 WebUI 链接。
+- 同一实例的 CLI 中可随时用 `/web`（TUI、经典逐行与 ANSI；NORMAL `:web`）经 `apiclient.GetWebUI` 读取 Host 的 `GET /api/v1/webui`，并打印与启动时相同的完整 `mote web: http://127.0.0.1:<port>/?key=<browser-key>`，方便重新打开或复制。未运行 WebUI 时打印本地化提示（英文为 `WebUI is not running in this instance. Start mote with --client web or --client cli,web.`）并正常返回；Host 调用失败按普通命令错误处理。详见 [cli.md](cli.md) 与 [protocol.md](protocol.md)。
+- 安全：`/api/v1/webui` 需要 Host bearer + 协议头（锁定时仍可用，见 [protocol.md](protocol.md)），响应含浏览器登录 key，但浏览器 API `/api/ui/*` 不暴露也不代理该注册表；CLI `/web` 只打印此 URL，绝不打印 Host bearer。启动 banner 与 `/web` 输出会留在终端滚动记录中，请勿公开分享带 key 的链接。Host 只接受严格形状 `http://127.0.0.1:<port>/?key=<non-empty>` 的 URL（校验规则见 [protocol.md](protocol.md)）。
+
 ## 界面
 
 - 顶部：Host 状态条（版本、协议、schema、PID、启动时间、**Workspace 路径** \(#host-workspace\)、**沙盒状态徽标** `#host-sandbox`，以及 pending/none 时的 `#sandbox-banner` 警告条）与「导出会话日志」按钮（有当前会话时可用）。「设置」入口位于**左下角会话侧边栏底部**（`.sidebar-foot` 内、配置摘要下方），不再占用顶栏。
@@ -121,7 +128,7 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 
 ## 浏览器 API（仅由 WebUI Client 提供）
 
-这些是 WebUI Client 自己的同源 JSON 接口，不是 Host 的 `/api/v1/*`（Host 的 token 协议见 [protocol.md](protocol.md)）。全部需要 `mote_web_session` cookie。
+这些是 WebUI Client 自己的同源 JSON 接口，不是 Host 的 `/api/v1/*`（Host 的 token 协议见 [protocol.md](protocol.md)）。全部需要 `mote_web_session` cookie。Host 的 `/api/v1/webui` 注册表不属于浏览器 API，`/api/ui/*` 不会暴露或代理它。
 
 | 方法与路径 | 说明 |
 |---|---|
@@ -148,6 +155,8 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 `go test ./internal/clientweb -count=1`：cookie 兑换、无 cookie/错 key、未授权 API 不触达 Host、缺失 `X-Mote-Web`/跨源拒绝、config 脱敏、会话与消息浏览器 API 全流程（含 `entries`）、静态资源与 XSS 转义、`Run` 的 URL 打印与停止、缺 env；`theme_test.go` 固定 DSH 亮/暗 token；`log_render_test.go` 同时做源码级断言和 Node 最小 DOM harness（node 不存在时跳过），验证工具调用+结果在同一 `<details class="tool-group">` 默认折叠、思维链默认折叠且 summary 为折叠空白后的单行预览（含换行后下一行开头、无实际换行符）、展开 pre 的原文精确保留、孤儿/未完成/错误/截断标注、seq 顺序、summary 的单行省略 CSS、直角单调样式、折叠摘要中 description 展示和旧数据回退、底部统计栏的 `computeSessionStats`/渲染断言；i18n 测试见下节；`stream_api_test.go` 覆盖 WebUI 流式代理的 cookie/CSRF/空文本/转发/done/错误脱敏/config streaming 往返；`settings_runtime_test.go` 的 Node harness 新增流式增量文本与思考、工具状态、done 收敛不重复、error/断流清理、开关关闭走旧端点、与审批卡片共存等场景；并新增发送完成后侧栏标题刷新场景：假 Host 在非流式响应与流式 `done` 后让列表中的标题改变，断言侧栏显示新标题、当前选择/草稿/滚动位置保持，流式期间旧标题不变且审批卡片流程完成后也刷新。`settings_runtime_test.go` 的 Node harness 在 mock DOM 上覆盖设置字段回填与保存、主题切换持久化、密码/锁定/解锁、锁定态启动、插话乐观气泡、导出下载，以及三项上下文输入/`send_reasoning` 开关的默认/回填、保存 payload、阈值 0 自动 75% 回写、三段前端校验、模型切换省略未改字段与 per-model 互不影响；并新增两段**审批卡片**真实 app.js 场景（poll → 显示 description/tool/target/reason/workspace → 输入禁用 → 批准、提交中按钮禁用与不重复 POST → 原 SendMessage 仍挂起 → 同回合第二个审批拒绝 → 外部取消清理 → 完成恢复输入；以及 409 过期提示、500 可重试保留卡片、503 poll 瞬时失败后恢复）。`approval_proxy_test.go` 覆盖审批代理的 GET/POST/CSRF/400/409/502/无 cookie 与 status.workspace；`approval_runtime_test.go` 做审批 HTML/CSS/i18n/key 静态断言并重跑 DOM harness 校验两段审批场景确实执行。`api_test.go` 另验证浏览器 API 对 4 个新配置字段的转发、默认值、切换模型独立性、省略字段保持与 Host 错误透传。真实浏览器冒烟（可选）：设置 `MOTE_EDGE_PATH` 指向 Chromium 内核浏览器并运行 `TestWebUIBrowserAPIDrivesRealHostAndEditsFile`，会新开 profile 用带 key 的 URL 登录，等 `app.js` 拉取配置与会话，断言 `--dump-dom` 中渲染出消息与工具调用；设置 `MOTE_WEBUI_SCREENSHOT` 可保存 1440×1000 截图；设置 `MOTE_EDGE_FORCE_DARK=1` 会加 `--force-dark-mode` 验证暗色主题；设置 `MOTE_WEBUI_LANG`（如 `en`、`ja`、`zh-CN`）会加到 WebUI URL 的 `lang` 查询参数并在 DOM 中断言相应语言的标签。2026-12-24 已用此方式在 Edge headless 下验证 zh-CN 亮色、en 亮色与 ja 暗色界面（含操作描述摘要与底部统计栏的本地化数值），并保存截图。2026-12-24 亮色与暗色都在本机 Edge headless 下通过了 DOM 冒烟并截图检查（页面渲染了用户消息、`edit_file` 调用与结果、最终回答）。像素级视觉未做自动差异回归。
 
 `internal/e2e.TestWebUIBrowserAPIDrivesRealHostAndEditsFile` 用真实编译的 `mote` Host 进程 + 回环 WebUI 运行 + `httptest` 假 OpenAI 服务验证：cookie 登录 → 配置 → 创建会话 → 发消息 → Agent 调用 `edit_file` 改写工作目录文件 → 历史持久化；假 Provider 的 usage 带 `prompt_cache_hit_tokens`，并验证 `duration_ms`、cache 聚合和浏览器 DOM 中的统计栏（1 轮 2 步、80% 缓存命中、总计 38、上下文 20 tok）。
+
+WebUI 注册生命周期测试：`webui_registration_test.go` 覆盖 Run 注册与退出注销、旧 Host 404 容忍、注册失败容忍、退出不删除新链接、锁定态注册以及浏览器页面不泄漏注册 URL；Host 侧见 `internal/host/webui_test.go`，CLI 侧见 `internal/clientcli/web_test.go` 与 `web_integration_test.go`（真实 Host + WebUI + CLI 闭环）。
 
 ## 阶段 12B：沙盒状态显示
 

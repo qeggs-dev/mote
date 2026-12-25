@@ -372,8 +372,18 @@ func TestWheelScrollsSlashSuggestionMenu(t *testing.T) {
 		t.Fatalf("small terminal first wheel = %d, want %d", small.sugScroll, wheelScrollStep)
 	}
 	pressKey(small, keyWheelDown)
-	if small.sugScroll != smallMax {
-		t.Fatalf("small terminal second wheel = %d, want clamped %d", small.sugScroll, smallMax)
+	wantSecond := 2 * wheelScrollStep
+	if wantSecond > smallMax {
+		wantSecond = smallMax
+	}
+	if small.sugScroll != wantSecond {
+		t.Fatalf("small terminal second wheel = %d, want %d (max %d)", small.sugScroll, wantSecond, smallMax)
+	}
+	if small.sugScroll < smallMax {
+		pressKey(small, keyWheelDown)
+		if small.sugScroll != smallMax {
+			t.Fatalf("small terminal next wheel = %d, want clamped %d", small.sugScroll, smallMax)
+		}
 	}
 	plain = stripANSI(small.renderFrame())
 	if !strings.Contains(plain, smallMatches[len(smallMatches)-1].name) {

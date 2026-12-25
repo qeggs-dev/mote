@@ -46,6 +46,15 @@ var pageTemplate = template.Must(template.New("mote-web").Parse(pageHTML))
 
 const cookieName = "mote_web_session"
 
+// Bounds for the best-effort Host registration calls. The browser link is
+// registered after the listener is accepting connections and unregistered on
+// shutdown; an old Host without /api/v1/webui or a slow Host must never stop
+// the WebUI from starting or from exiting.
+const (
+	webUIRegisterTimeout   = 2 * time.Second
+	webUIUnregisterTimeout = time.Second
+)
+
 // contentSecurityPolicy keeps every script, style and fetch on this origin and
 // forbids inline code and plugins. The page only uses embedded same-origin assets.
 const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -111,7 +120,24 @@ func Run(ctx context.Context, opts Options) error {
 	srv := &http.Server{Handler: newHandler(key, api), ReadHeaderTimeout: 5 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(ln) }()
-	fmt.Fprintf(opts.Out, "mote web: http://%s/?key=%s\n", ln.Addr().String(), key)
+	webURL := fmt.Sprintf("http://%s/?key=%s", ln.Addr().String(), key)
+	// Best-effort: publish the browser login link for this Host instance so
+	// CLI /web can print it later. Registration failures (for example an old
+	// Host without /api/v1/webui) are ignored: the local WebUI still starts,
+	// keeps the printed banner and the browser key never leaves this process
+	// except through the authenticated Host registration.
+	registerCtx, cancelRegister := context.WithTimeout(ctx, webUIRegisterTimeout)
+	_, _ = api.RegisterWebUI(registerCtx, webURL)
+	cancelRegister()
+	// The Host clears the link only on an exact URL match, so shutting down
+	// cannot remove a newer WebUI registration. Use a fresh short context:
+	// ctx is normally already cancelled when Run exits.
+	defer func() {
+		unregisterCtx, cancelUnregister := context.WithTimeout(context.Background(), webUIUnregisterTimeout)
+		defer cancelUnregister()
+		_ = api.UnregisterWebUI(unregisterCtx, webURL)
+	}()
+	fmt.Fprintf(opts.Out, "mote web: %s\n", webURL)
 
 	var runErr error
 	select {

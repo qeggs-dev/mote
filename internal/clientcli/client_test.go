@@ -37,6 +37,8 @@ type fakeState struct {
 	next          int
 	requests      []recordedRequest
 	configUpdates []wire.ConfigUpdateRequest
+	// webuiURL is the value returned by the fake Host GET /api/v1/webui.
+	webuiURL string
 
 	// getConfigStatus, when non-zero, makes GET /api/v1/config fail with that status.
 	getConfigStatus int
@@ -136,6 +138,11 @@ func newFakeHost(t *testing.T) (*httptest.Server, *fakeState) {
 				sessions = []store.Session{}
 			}
 			_ = json.NewEncoder(w).Encode(wire.SessionListResponse{Sessions: sessions})
+		case r.URL.Path == "/api/v1/webui" && r.Method == http.MethodGet:
+			st.mu.Lock()
+			webURL := st.webuiURL
+			st.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(wire.WebUIResponse{Available: webURL != "", URL: webURL})
 		case r.URL.Path == "/api/v1/sessions" && r.Method == http.MethodPost:
 			var in wire.CreateSessionRequest
 			_ = json.Unmarshal(body, &in)

@@ -93,15 +93,15 @@ WebUI 在输入区下方用 `entries` 聚合显示当前会话的轮/步、平�
 
 `internal/clientweb` 在回环地址上提供同源页面与 `/api/ui/*` 浏览器 API：cookie 由一次性 key 兑换；所有写请求要求 `X-Mote-Web: 1` 和同源检查；Host bearer 只留在 Client 进程。页面用 `entries` 渲染日志：思维链默认折叠为单行预览（换行折叠为空格，显示下一行开头；超宽省略），展开显示保留换行的多行原文；同一工具调用的参数与结果放进同一个默认折叠的卡片组（更单调、直角），展开可看原文。assistant 正文（历史与流式 live）通过 `app.js` 内的安全 Markdown→DOM 渲染器显示：GFM 表格、allowlist 重建的内联/块级 HTML（含安全 CSS 颜色/形状）、离线 KaTeX 0.19.1 的 MathML 公式；只用 createElement/createTextNode，拒绝 script/事件/危险 URL，不依赖 CDN。用户/reasoning/tool 文本仍为 `textContent`。设置弹窗用 4 个 ARIA 标签页（模型与连接 / 生成与上下文 / 外观 / 安全与锁定；←/→/Home/End 键盘切换）压缩长度，包含逐模型上下文与流式开关、全局 `cli_language`、Host 密码/锁定；模型与连接标签通过 `POST /api/ui/config/models` 代理 Host `POST /api/v1/config/models` 获取可选模型（三协议、key 安全复用/脱敏，见 [protocol.md](protocol.md#模型列表发现)）。另有会话列表/新建/切换、`Enter` 提交、`Shift+Enter` 换行、`Esc` 关闭配置或清空草稿、textarea 自动增高。发送回合进行中轮询 approval：有待审批时输入区被**审批卡片**替换（description、工具、action、target、reason、workspace 与「审批通过」「审批拒绝」按钮），通过同源 proxy 发决定，随后恢复输入区。状态条显示 Host `workspace`。
 
-详见 [webui.md](webui.md) 与 [workspace-approval.md](workspace-approval.md)。
+WebUI Client 在回环监听与随机 key 就绪后，把完整浏览器登录链接通过 Host 的 `PUT /api/v1/webui` 尽力注册到当前 Host 的内存注册表（2 秒超时；失败如旧 Host 404 被忽略，不阻止启动和 banner）；退出时用独立 1 秒上下文 `DELETE` 同一 URL（compare-and-delete，避免旧 WebUI 误删新注册）。Host 的 `GET/PUT/DELETE /api/v1/webui` 受 Bearer + 协议头保护（锁定时也可用），只保存当前实例内存中的链接（不写 SQLite/日志），Host 启动为空、退出/重启清空。详见 [webui.md](webui.md)、[protocol.md](protocol.md) 与 [workspace-approval.md](workspace-approval.md)。
 
 ### CLI Client
 
-CLI 的交互式 Markdown 走 goldmark GFM → HTML 字符串 → x/net/html 解析/安全 allowlist 清理 → ANSI SGR（含完整实用 SGR 字符格式与颜色/形状），并支持 TUI 鼠标滚轮（聊天、帮助命令表、斜杠候选、`/sessions` 翻页）与 `/chos` 交互式会话选择器；详见 [cli.md](cli.md)。
+CLI 的交互式 Markdown 走 goldmark GFM → HTML 字符串 → x/net/html 解析/安全 allowlist 清理 → ANSI SGR（含完整实用 SGR 字符格式与颜色/形状），并支持 TUI 鼠标滚轮（聊天、帮助命令表、斜杠候选、`/sessions` 翻页）与 `/chos` 交互式会话选择器。`/web`（NORMAL `:web`）通过 `apiclient.GetWebUI` 读取 Host 注册表并原样打印 `mote web: <URL>`（未运行 WebUI 时打印本地化提示），只输出浏览器登录 URL，绝不输出 Host bearer；详见 [cli.md](cli.md)。
 
 ### 配置与存储
 
-- `settings` 表（key/value）：`llm.base_url`、`llm.model`、`llm.api_key`、`llm.protocol`、`llm.reasoning_effort`、`system.prompt`、`llm.model_context_profiles`（per-model JSON：limit/threshold/keep_recent/send_reasoning/streaming）、全局 `cli.language`（CLI 默认界面语言，默认 en，12 locale canonical）、`workspace.sandbox`（持久化的沙盒同意结果 JSON：`{mode:"workspace",root}` 或 `{mode:"none"}`）。任务池是纯内存的，不写表。API Key 不回显（`GET /api/v1/config` 只返回 `api_key_set`）；不设 Host 密码时数据库按设计明文保存，设置密码并锁定/正常退出后整个数据库文件用 AES-256-GCM 加密，见 [security.md](security.md)。Host 可按 `openai` / `anthropic` / `gemini` 协议构造 Provider，思考强度由 Provider 映射；`send_reasoning` 的协议行为见 [llm.md](llm.md)。
+- `settings` 表（key/value）：`llm.base_url`、`llm.model`、`llm.api_key`、`llm.protocol`、`llm.reasoning_effort`、`system.prompt`、`llm.model_context_profiles`（per-model JSON：limit/threshold/keep_recent/send_reasoning/streaming）、全局 `cli.language`（CLI 默认界面语言，默认 en，12 locale canonical）、`workspace.sandbox`（持久化的沙盒同意结果 JSON：`{mode:"workspace",root}` 或 `{mode:"none"}`）。任务池是纯内存的，不写表；WebUI 链接注册表同样只存在 Host 内存，不写入 settings。API Key 不回显（`GET /api/v1/config` 只返回 `api_key_set`）；不设 Host 密码时数据库按设计明文保存，设置密码并锁定/正常退出后整个数据库文件用 AES-256-GCM 加密，见 [security.md](security.md)。Host 可按 `openai` / `anthropic` / `gemini` 协议构造 Provider，思考强度由 Provider 映射；`send_reasoning` 的协议行为见 [llm.md](llm.md)。
 - `sessions` 与 append-only `session_log` 保存全部会话历史；schema v3 引入 session_log，schema v4 增加 `shell_logs`（完整 stdout/stderr）与 `memories`（跨 session 记忆），与前者共用 `mote.db`/连接/事务。日志事件、模型可见投影与审计查询见 [session-log.md](session-log.md)，schema 见 [database.md](database.md)，记忆见 [memory.md](memory.md)。
 - 配置 API：`GET /api/v1/config`、`PUT /api/v1/config`、`POST /api/v1/config/models`（模型目录发现，使用 `internal/llm/{openai,anthropic,gemini}` 的 `ListModels` 与共享 `internal/llm/modellist` 的 HTTP/脱敏/排序 helper；见 [protocol.md](protocol.md#模型列表发现)）。
 
@@ -124,6 +124,7 @@ CLI 的交互式 Markdown 走 goldmark GFM → HTML 字符串 → x/net/html 解
 - Host ↔ Client 一律走本机 HTTP。
 - Host 只监听 `127.0.0.1` 的随机端口。
 - `/version` 免鉴权；其余 `/api/v1/*` 同时要求 Bearer 令牌与 `X-Mote-Protocol` 头。
+- `/api/v1/webui`（GET/PUT/DELETE）注册并查询当前 WebUI 的浏览器登录链接（含浏览器 key）：只存在 Host 内存，锁定时也可用，浏览器 `/api/ui/*` 不暴露该注册表；客户端仍须通过 Bearer + 协议头访问。
 - WebUI 浏览器只与 WebUI Client 的回环端口通信，Host 令牌不离开服务端进程。
 - 当前未实现：向已经在运行的 Host 追加 Client、外部自定义 Client 命令、MCP 接入 Host。
 

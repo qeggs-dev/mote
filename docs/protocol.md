@@ -29,6 +29,9 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 | `GET /api/v1/config` | 是 | 脱敏配置：`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、当前模型生效的 `context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning` / `streaming`、`password_set`、全局 `cli_language` |
 | `PUT /api/v1/config` | 是 | 写入模型/协议/思考强度/初始提示词/全局 `cli_language` 及该模型的上下文/推理回传/流式设置；`api_key` 为空时保留原 key；`cli_language` 省略时保留原值 |
 | `POST /api/v1/config/models` | 是 | 模型列表发现：body `{base_url, protocol?, api_key?}` → `{models:[…]}`（排序去重）。未填 key 时仅当 base_url（忽略尾斜杠）与协议匹配已保存配置才复用已存 key；错误码 `MODEL_LIST_FAILED` / `MODEL_LIST_TIMEOUT` / `MODEL_LIST_EMPTY`；key 永不出现在响应/错误中 |
+| `GET /api/v1/webui` | 是 | 读取当前 Host 实例内存中注册的 WebUI 浏览器登录链接：`{"available":true,"url":"http://127.0.0.1:<port>/?key=<browser-key>"}` 或 `{"available":false,"url":""}`；锁定时仍可用；`Cache-Control: no-store` |
+| `PUT /api/v1/webui` | 是 | 注册/替换当前 WebUI 链接；body `{"url":"http://127.0.0.1:<port>/?key=<browser-key>"}`；严格校验（见「WebUI 链接注册」）；成功 200 返回 `{"available":true,"url":"…"}`，非法 URL 400 `BAD_REQUEST`；锁定时仍可用 |
+| `DELETE /api/v1/webui` | 是 | compare-and-delete：body `{"url":"…"}` 必须与当前注册 URL 完全相等才清空，否则成功但保留当前链接（旧 WebUI 退出不会误删新注册）；body 非法 400；200 返回操作后的 `{"available","url"}`；锁定时仍可用 |
 | `GET /api/v1/sessions` | 是 | 会话列表（`updated_at` 降序） |
 | `POST /api/v1/sessions` | 是 | 创建会话；body 可选 `{"title":"..."}`；返回 201 |
 | `GET /api/v1/sessions/{id}/messages` | 是 | 会话元数据 + 模型可见消息 `messages` + 完整日志 `entries`（`seq` 升序） |
@@ -92,7 +95,7 @@ X-Mote-Protocol: 0.2.0
 - 上下文、推理回传与流式设置是**每模型**一份，存在 `settings` 的 `llm.model_context_profiles` JSON map 中；新值写入本次生效的 `model` 名下。`context_limit_tokens`（默认 128000，范围 1..4,000,000）、`compact_after_tokens`（默认 limit 的 75%=96000；`0` 表示自动 75%，必须 `<= context_limit_tokens`）、`keep_recent_messages`（默认 100，范围 0..1000）、`send_reasoning`（默认 false）、`streaming`（默认 **true**，per-model 布尔开关）。这些字段在 `ConfigUpdateRequest` 中是指针：省略或 JSON `null` 保留目标模型原值；旧客户端不发送它们不会清除 per-model 值。
 - 上下文解析优先级：该模型显式字段 > 环境变量回退（仅未显式设置的 limit/threshold）> built-in 默认。`PUT` 在写任何设置前校验字段及合并后的 `compact_after_tokens <= context_limit_tokens`，非法返回 400 `BAD_REQUEST` 且不产生部分写入。`GET` 返回当前模型生效的合并值。详见 [context-compaction.md](context-compaction.md)；`send_reasoning` 的 Provider 支持与限制见 [llm.md](llm.md)。
 - 配置存入 SQLite 的 `settings`；设置密码并锁定/正常退出后数据库整体加密，未设置密码则保持明文。未配置时对话返回 400 `CONFIG_REQUIRED`。
-- 锁定状态：除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock`、`POST /api/v1/shutdown` 之外的受保护端点返回 423 `HOST_LOCKED`。
+- 锁定状态：除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock`、`POST /api/v1/shutdown` 与 `GET/PUT/DELETE /api/v1/webui` 之外的受保护端点返回 423 `HOST_LOCKED`。
 
 ### 模型列表发现
 
@@ -108,6 +111,18 @@ X-Mote-Protocol: 0.2.0
 - **Gemini**：`base_url` 按 generateContent 规则（裸 host 补 `/v1beta`；已有 `/v1beta` 或 `/v1` 保留）后 `GET {root}/models?pageSize=1000`；`x-goog-api-key: <key>` 只放请求头（不在 URL 查询里）；按 `nextPageToken` 跟随 `pageToken`（最多 20 页）；解析 `models[].name` 并去掉 `models/` 前缀。
 - 响应：`200 {"models":["…"]}`——trim、去空、去重并按字符串升序排序（三协议一致，由 `internal/llm/modellist` 共享）；`models` 永不为 null；没有 key 字段。
 - 错误（错误信封同错误响应章节）：请求校验失败 400 `BAD_REQUEST`；上游非 2xx/无效 JSON/网络失败 502 `MODEL_LIST_FAILED`；20s 超时 504 `MODEL_LIST_TIMEOUT`；空列表 502 `MODEL_LIST_EMPTY`。上游错误 body 最多保留 2KB 预览，key 被替换为 `[REDACTED]`；错误/响应/日志中都不出现 key；若模型名意外包含 key 同样替换为 `[REDACTED]`。模型目录请求不跟随重定向（避免自定义鉴权头被重放），3xx 按非 2xx 错误处理；响应体上限 4MiB。
+
+### WebUI 链接注册
+
+`GET/PUT/DELETE /api/v1/webui` 用于让同一 Host 实例中的 CLI `/web` 重新打印当前 WebUI 的浏览器登录链接（响应 `wire.WebUIResponse{available,url}`，请求 body `wire.WebUIURLRequest{url}`）。它和其他受保护端点一样需要 `Authorization: Bearer <MOTE_HOST_TOKEN>` 与兼容的 `X-Mote-Protocol`（缺失/错误 → 401/400/426）；支持 `GET`/`PUT`/`DELETE`，其他方法返回 405 `METHOD_NOT_ALLOWED` 与 `Allow: GET, PUT, DELETE`。
+
+- **仅内存、按 Host 实例**：注册表只存在 Host 进程内存（互斥保护），不写 SQLite/settings、日志或配置响应；Host 启动时为空，重启/实例结束后自然丢失，多个 Host 实例互不影响。新的 `PUT` 直接替换当前链接；`DELETE` 只清除与 body 中 `url` 完全相等的当前链接（compare-and-delete），旧 WebUI 退出时不会误删后来注册的新链接；不匹配或重复删除都是成功的 no-op，响应报告当前状态。
+- **GET**：未注册时 `200 {"available":false,"url":""}`；已注册时 `200 {"available":true,"url":"http://127.0.0.1:<port>/?key=<browser-key>"}`。响应沿用全局 `Cache-Control: no-store`。
+- **PUT 严格校验**（失败 400 `BAD_REQUEST`，现有注册不变，错误不回显提交的 URL/key）：总长不超过 2048 字节；严格小写 `http://`；host 只能是 `127.0.0.1` 且必须带显式、规范十进制端口 1..65535；path 必须为 `/`；query 只能有且只有一个非空 `key` 参数（不超过 512 字节，解码后不含空白/控制字符）；拒绝 userinfo、opaque、fragment、反斜杠、空白/控制字符、编码路径及其他 query 参数。因此只接受内置 WebUI Client 打印的浏览器登录 URL 形状，不能注册任意 URL、HTTPS 或其他 host。
+- **DELETE**：body `{"url":"…"}` 必填并同样校验，否则 400；URL 比较使用常数时间比较。
+- **锁定时可用**：`/api/v1/webui` 在 `lockedRouteAllowed` 中，Host 锁定时 `GET/PUT/DELETE` 仍正常工作（WebUI 启动注册、CLI `/web` 查询不受锁定影响）；其他受保护路由仍返回 423，lock/unlock/密码流程不变。
+- **安全边界**：响应包含浏览器登录 key，因此只通过受 Host bearer 保护的 Host API 暴露；任何持有 Host bearer 的进程本就可访问 Host 的全部能力，CLI `/web` 只打印该 URL，绝不打印 Host bearer。浏览器侧没有新增 `/api/ui/webui` 之类的代理路由，`/api/ui/*` 不透传注册表；key 不写入数据库。终端滚动记录/输出中会显示该 URL，用户应避免公开分享。
+- **生命周期**：`clientweb.Run` 在监听成功并生成随机 key 后，先以 2 秒超时尽力 `PUT` 注册打印的完整 URL，再打印启动 banner；注册失败（如旧 Host 404/超时）被忽略，WebUI 正常启动。退出时用全新的 1 秒上下文尽力 `DELETE` 同一 URL（独立于已运行的 ctx），不阻塞正常关闭，也不会误删新注册。
 
 ### 审批（提权工具 / Workspace 沙盒同意）
 
@@ -218,11 +233,14 @@ Host 启动并开始提供 HTTP 服务后，在 stdout 输出恰好一行 JSON�
 - Host 只监听 IPv4 回环地址 `127.0.0.1`。Starter 会拒绝非回环/无端口的 ready URL。
 - 临时令牌只通过环境变量传给子进程，不进命令行参数、不写数据库、不出现在状态响应中。
 - WebUI 浏览器拿不到 Host 令牌；浏览器与 WebUI Client 之间使用独立的随机会话 key（首次访问后换成 HttpOnly、SameSite=Strict 的 Cookie）。
+- WebUI 浏览器登录链接（含随机 key）只存在 Host 内存，经 Bearer + 协议头保护的 `/api/v1/webui` 注册/查询/compare-and-delete；不写数据库、不出现在配置响应中，Host 退出即消失。浏览器侧不暴露该注册表，Host bearer 仍不离开服务端进程。
 
 ## WebUI 的浏览器 API
 
 流式代理：`POST /api/ui/sessions/{id}/messages/stream`（cookie + `X-Mote-Web: 1` + 同源校验）把浏览器请求转发到 Host 的 SSE 端点并逐事件重新序列化（错误经 bearer 脱敏）；浏览器断开时取消上游请求。旧的 `POST /api/ui/sessions/{id}/messages` 保持同步 JSON 行为。详见 [streaming.md](streaming.md) 与 [webui.md](webui.md)。
 
 WebUI Client 另有一组自有同源接口 `/api/ui/*`（cookie 鉴权，写请求要求 `X-Mote-Web: 1` 与同源检查），只用于浏览器与 WebUI Client 间交互，不代替本章的 Host bearer 协议。审批代理为 `GET /api/ui/sessions/{id}/approval` 与 `POST /api/ui/sessions/{id}/approval`（POST 需 `X-Mote-Web: 1` + 同源；透传 Host 的 pending/决定，409→409；`GET /api/ui/status` 也包含 `workspace`）。详见 [webui.md](webui.md) 与 [workspace-approval.md](workspace-approval.md)。
+
+Host 的 `/api/v1/webui` 注册表不属于浏览器 API：`/api/ui/*` 不暴露也不代理它；CLI `/web` 直接通过受 Host bearer 保护的 Host API 读取链接。
 
 模型列表发现代理：`POST /api/ui/config/models`（cookie + `X-Mote-Web: 1` + 同源校验）把 `{base_url, protocol, api_key?}` 转发给 Host `POST /api/v1/config/models`，返回 `{models:[…]}`；Host 错误码/状态原样映射（`MODEL_LIST_FAILED`/`MODEL_LIST_EMPTY`→502、`MODEL_LIST_TIMEOUT`→504、`BAD_REQUEST`→400），Host bearer 与提交的 API key 都会从错误消息和返回的模型名中脱敏。`GET/PUT /api/ui/config` 的字段包含 `cli_language`（PUT 转发可选指针字段）。详见 [webui.md](webui.md)。

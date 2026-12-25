@@ -120,7 +120,7 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
 
 - 本地化：启动摘要（connected 行、提示行、config 摘要、sandbox 模式/pending/warning
   说明、配置读取 warning）、`/help` 整页与斜杠命令说明、`/status` `/version`
-  `/config` `/sessions` `/chos` `/new` `/use` `/history` `/export` 的输出标签与错误、
+  `/config` `/sessions` `/chos` `/new` `/use` `/history` `/export` `/web` 的输出标签与错误、
   `/config` 的校验提示、`/export` 保存结果、TUI 的 INSERT/NORMAL 状态徽标与
   CHAT/COMMAND 路由、状态行提示、输入占位符、flash 消息、NORMAL 冒号命令帮助、快捷键
   面板（标题/分组/说明/滚动提示）、审批卡片与 y/yes n/no 提示、streaming live
@@ -129,6 +129,7 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
   `pageOutOfRange`、`cmd.use.indexOutOfRange`）、帮助与 `?` 面板的翻页说明同样覆盖全部 12 个 locale。
   `/chos` 的斜杠说明、命令表行、经典模式提示、空列表/加载失败错误、选择器标题/范围/提示
   （`slash.chos`、`cmd.help`、`cmd.chos.*`、`picker.*`、`help.note.chos`）也覆盖全部 12 个 locale。
+- `/web` / `:web` 文案（`slash.web`、`cmd.web.unavailable`、`cmd.web.url`、`cmd.help` 的 `/web` 行、`help.note.commands2` 的 `:web`）覆盖全部 12 个 locale；URL 输出一律使用 `mote web: %s`。
 - 未翻译：模型回复与推理正文、工具名/参数/结果、用户输入、AGENTS/上下文、命令名、
   `--flag` 名、`INSERT`/`NORMAL`/`CHAT`/`COMMAND`/`APPROVAL` 等模式 token、
   `docs/cli.md` 等路径。中文文案作为 `zh-CN` 目录保留（旧中文默认值即 zh-CN 翻译）。
@@ -257,14 +258,15 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
 ## 斜杠命令与补全
 
 - 所有原有命令继续工作：/status、/version、/config [show]、/config set ...、
-  /sessions [page|next|prev]、/chos、/new [title]、/use SESSION-ID | INDEX、/history、/export [file]、
+  /sessions [page|next|prev]、/chos、/new [title]、/use SESSION-ID | INDEX、/history、/export [file]、/web、
   /help、/quit、/exit。
   /help 仍打印命令表和交互快捷键摘要；未知命令仍返回错误行。
   /export 是新增命令，与 NORMAL 的 :export 走同一条 apiclient.ExportSession 路径。
+  /web（NORMAL :web）通过 apiclient.GetWebUI 读取 Host 当前实例注册的 WebUI 浏览器链接并打印完整 URL，见下文「/web：重新打印当前 WebUI 链接」。
 - 在同一个输入框里：提交前 TrimSpace，然后**首字符是 /** 就调用
   repl.command（不会发给 Agent）；其他文本一律走 repl.chat（即使文本中间或换行后
   出现 /status）。仅 "/" 不会提交，会提示继续输入命令名。
-- 输入 / 后出现候选（最多显示全部 12 个命令，终端较矮时用 "还有 N 个" 折叠）。
+- 输入 / 后出现候选（最多显示全部 13 个命令，终端较矮时用 "还有 N 个" 折叠）。
   候选超出一屏时可用鼠标滚轮上下翻看全部候选（每格 3 项，滚到边界夹住且不会滚动
   下方 transcript；输入文本变化（含 Tab 补全）后偏移重置）；Tab 补全与轮换逻辑不变。
   候选只在输入仍是一个 / 开头且不含空白/换行的命令名前缀时显示。
@@ -307,6 +309,14 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
   翻页状态自动失效。PageUp/PageDown 仍只滚动 transcript，不翻页；经典行模式与 ANSI
   模式的输出和 `/sessions N|next|prev` 语义不变。
 
+### /web：重新打印当前 WebUI 链接
+
+- `/web`（精确拼写；TUI、经典逐行与 ANSI 均可用；NORMAL `:web`、`:WEB` 或 `:/web` 由 submitColon 映射到同一 `/web`）调用 `apiclient.GetWebUI` → Host `GET /api/v1/webui`（Bearer + `X-Mote-Protocol`）。Host 返回 `available:true` 且 URL 非空时，向 `r.out` 打印与 WebUI 启动 banner 完全相同的 `mote web: <完整 URL>\n`（含 `?key=<browser-key>`）；TUI 中由 `runCommand` 收入 transcript，经典 line / ANSI 写入 stdout，均可直接点击/复制。不改变当前会话、草稿或模式。
+- 本实例没有运行 WebUI / 注册已清空（`available:false` 或 URL 为空）时打印本地化 `cmd.web.unavailable` 并正常返回（不是未知命令，不是错误）。英文：`WebUI is not running in this instance. Start mote with --client web or --client cli,web.`。Host 调用本身失败（网络/401/500 等）按普通命令错误处理（TUI 红色 error 行，经典模式 stderr/error 行）。
+- 注册生命周期：WebUI Client 启动后把打印的完整链接尽力 `PUT /api/v1/webui` 注册；Host 只在内存保存（不写数据库/日志；Host 重启或退出即清空）。WebUI 退出时以同一 URL `DELETE /api/v1/webui` compare-and-delete，不会误删新注册。旧 Host 无此路由时 WebUI 仍正常启动，只是 `/web` 会得到不可用或旧 Host 的 404 错误；`--client cli`（没有 web）时提示用 `--client web` 或 `--client cli,web` 启动。Host 锁定状态下 `/api/v1/webui` 仍可读，`/web` 照常工作。
+- 安全：`/web` 输出的是**浏览器登录 key URL**，不输出 Host bearer token；Host 端点受 bearer 保护，浏览器 `/api/ui/*` 不暴露该注册表。带 key 的 URL 会进入终端输出/滚动记录，避免公开分享；需要时可用 `/web` 重新获取当前链接。
+- `/web` 已加入斜杠补全（`/w` 匹配唯一项）、`/help` 命令表与 `?` 快捷键面板（`:web`）；新增 `slash.web`、`cmd.web.unavailable`、`cmd.web.url` 文案覆盖 12 个 locale。测试见 `web_test.go`（命令、TUI/经典、`:web`、补全/帮助/i18n）与 `web_integration_test.go`（真实 Host + WebUI + CLI 闭环）。
+
 ### /chos：交互式会话选择器（TUI）
 
 - `/chos`（精确拼写；TUI 中输入 `/chos`，或在 NORMAL 用 `:chos`）打开覆盖 transcript 区
@@ -343,6 +353,7 @@ Ctrl+A/E/K/U/W/Y 也可编辑。命令名不区分大小写；输入里前导的
 | `:use SESSION-ID \| #N` | 切换到现有会话：完整 SID，或当前页第 N 个（1-based；`N`/`#N` 均可） |
 | `:history` | 用 WebUI 式 transcript 重放当前会话（工具条目折叠；重复执行按 call id 复用编号与展开状态）。交互 TUI 中的 `/history` 也走同一套 Markdown 渲染路径；经典逐行 / ANSI 的 `/history` 仍保留纯文本摘要格式 |
 | `:export [file]` | 通过 apiclient.ExportSession 导出 Session Log JSON；无参数时写到当前目录的 `mote-session-<id>.json`，并在 transcript 打印保存路径；路径可带空格（首尾引号可选） |
+| `:web` | 重新打印当前实例 WebUI 的完整登录 URL（含浏览器 key，同 `/web`）；没有 WebUI 时打印本地化提示并正常返回 |
 | `:config` / `:config set ...` | 同 /config：显示 base_url/model/api_key_set（不回显 API Key），也可设置配置 |
 | `:status` / `:version` | 同 /status、/version |
 | `:help` | 打印 /help（含 NORMAL 命令与快捷键摘要） |
@@ -353,7 +364,7 @@ Ctrl+A/E/K/U/W/Y 也可编辑。命令名不区分大小写；输入里前导的
 | `:toggle <N\|all>` | 翻转编号 N（或 all）的展开状态 |
 
 - 以上命令映射到现有能力：/sessions、/chos、/new、/use、/config、/status、/version、/help、
-  /quit 与新增 /export 仍走 repl.command（TUI 的 `/chos` 与 `/sessions` 由 `runCommand`
+  /quit 与新增 /export、/web 仍走 repl.command（TUI 的 `/chos` 与 `/sessions` 由 `runCommand`
   分别打开选择器、启用滚轮翻页，`/history` 也由 `runCommand` 转入下面的 Markdown 感知回放，
   其余仍直接走 repl.command）；`:history` 与 TUI `/history` 通过现有 ListMessages 能力渲染
   WebUI 式折叠 transcript（已出现过的工具按 call id 复用条目与展开状态）；
@@ -578,3 +589,5 @@ CLI 启动时从 `GET /api/v1/config` 读取 `streaming`（默认 true）存入 
   验证 screenEnter/screenLeave 中 1000+1006 的启用/关闭顺序及 ANSI/经典/管道不启用鼠标；
   `chos_test` 覆盖默认当前项、列表滚动与自动跟随、↑/↓、滚轮/PgUp/PgDn、Enter 切换并更新
   `r.current`、草稿保留、Esc/Ctrl+C、轮询刷新/过期结果、空列表/加载失败与 12 locale 文案。
+
+- `/web` 测试：`web_test.go` 覆盖有 URL 时精确输出（并校验 apiclient 的 GET 请求/头部）、12 locale 不可用提示、Host 错误传播、TUI transcript 捕获与 NORMAL `:web` 映射、经典/ANSI 输出、斜杠补全、`/help`、`?` 命令表与 12 locale 文案；`web_integration_test.go` 用真实 Host + WebUI Client + CLI 验证注册、`/web` 输出同一带 key URL、浏览器可登录、退出后 compare-and-delete 清空；Host 路由/校验/锁定时可用/并发测试见 `internal/host/webui_test.go`，apiclient 方法测试见 `internal/apiclient/webui_test.go`，WebUI 注册生命周期测试见 `internal/clientweb/webui_registration_test.go`。

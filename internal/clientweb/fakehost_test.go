@@ -61,6 +61,8 @@ type fakeHost struct {
 	nextID          int
 	errors          map[string]*failure.Error
 	approvals       map[string]*wire.ApprovalRequest
+	// webuiURL is the in-memory WebUI registration served by /api/v1/webui.
+	webuiURL string
 }
 
 type fakeModelContext struct {
@@ -234,12 +236,14 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	locked := f.locked
 	f.mu.Unlock()
-	if locked && !(r.Method == http.MethodGet && path == "/api/v1/status") && !(r.Method == http.MethodPost && path == "/api/v1/unlock") {
+	if locked && path != "/api/v1/webui" && !(r.Method == http.MethodGet && path == "/api/v1/status") && !(r.Method == http.MethodPost && path == "/api/v1/unlock") {
 		writeTestError(w, http.StatusLocked, failure.New(failure.Locked, "host is locked"))
 		return
 	}
 
 	switch {
+	case path == "/api/v1/webui":
+		f.serveWebUI(w, r, bodyBytes)
 	case r.Method == http.MethodGet && path == "/api/v1/status":
 		f.mu.Lock()
 		locked = f.locked

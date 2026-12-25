@@ -75,6 +75,8 @@ func (r *repl) command(line string) (quit bool, err error) {
 		return false, r.history()
 	case "/export":
 		return false, r.exportSession(rest)
+	case "/web":
+		return false, r.web()
 	case "/quit", "/exit":
 		// An explicit quit command ends the whole mote instance: ask the Host
 		// to shut down gracefully; its Starter will then stop sibling clients.
@@ -99,6 +101,23 @@ func (r *repl) requestHostShutdown() {
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	_ = r.api.Shutdown(ctx)
+}
+
+// web prints this instance's browser-facing WebUI link, including the browser
+// login key. The Host keeps the link only in memory and publishes it under
+// bearer authentication, so /web never reveals the Host bearer token. Without
+// a running WebUI it prints a localized hint and succeeds.
+func (r *repl) web() error {
+	web, err := r.api.GetWebUI(r.ctx)
+	if err != nil {
+		return err
+	}
+	if !web.Available || web.URL == "" {
+		fmt.Fprintln(r.out, r.t("cmd.web.unavailable"))
+		return nil
+	}
+	fmt.Fprintf(r.out, r.t("cmd.web.url")+"\n", web.URL)
+	return nil
 }
 
 func (r *repl) config(rest string) error {
