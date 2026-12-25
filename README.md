@@ -67,7 +67,7 @@ Read hello.txt and replace world with mote
 ./mote --client none
 ```
 
-CLI 命令：`/config`、`/sessions`、`/new`、`/use`、`/history`、`/export [file]`、`/status`、`/version`、`/help`、`/quit`（`/exit` 别名）。管道与重定向自动使用逐行模式。
+CLI 命令：`/config`、`/sessions`、`/new`、`/use`、`/history`、`/export [file]`、`/status`、`/version`、`/help`、`/quit`（`/exit` 别名）。管道与重定向自动使用逐行模式。 其中 `/quit` / `/exit` 是全局退出命令：CLI 会请求 Host 优雅关闭，Starter 随即结束同实例的其他客户端；直接关闭终端/EOF 不会主动关 Host，兄弟客户端可继续独立运行。
 
 ### CLI 快捷键
 

@@ -41,7 +41,9 @@ Starter (mote [flags])
 ### 就绪与退出
 
 - Host 先启动 HTTP 监听循环再打印 ready 行；`/version` 同时充当就绪探针。
-- 一个 Client 正常退出（例如 `/quit`）不会终止其他 Client；所有 Client 都结束后才关闭 Host。
+- 普通 Client 进程正常退出时不会影响兄弟 Client；全部 Client 都结束后 Starter 才关闭 Host。
+- CLI 的 `/quit` / `/exit` 是全局退出命令：Client 会向 Host 发送 `POST /api/v1/shutdown`，Host 干净退出后 Starter 终止其余 Client 并以成功结束。
+- Host 在仍有 Client 时以 0 退出（例如被客户端请求关闭）视为优雅关停，Starter 回收其他 Client 并返回成功；非零退出仍返回 `HOST_EXITED`。
 - 任一 Client 以错误退出时，Starter 终止其余 Client、请求 Host 关停并返回 `CLIENT_FAILED`。
 - 上下文被取消（终端 Ctrl+C / SIGINT）时，Starter 终止剩余 Client、请求 Host 关停并清理。
 - Host 提前退出时 Starter 终止 Client 并返回 `HOST_EXITED`。

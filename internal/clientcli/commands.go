@@ -1,10 +1,12 @@
 package clientcli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/qeggs-dev/mote/internal/failure"
 	"github.com/qeggs-dev/mote/internal/store"
@@ -57,10 +59,29 @@ func (r *repl) command(line string) (quit bool, err error) {
 	case "/export":
 		return false, r.exportSession(rest)
 	case "/quit", "/exit":
+		// An explicit quit command ends the whole mote instance: ask the Host
+		// to shut down gracefully; its Starter will then stop sibling clients.
+		r.requestHostShutdown()
 		return true, nil
 	default:
 		return false, failure.New(failure.Usage, "%s", r.t("cmd.unknown", cmd))
 	}
+}
+
+// requestHostShutdown asks the Host to stop after an explicit /quit or /exit.
+// It is best-effort and bounded: the CLI still exits if the Host is already
+// gone or unreachable.
+func (r *repl) requestHostShutdown() {
+	if r.api == nil {
+		return
+	}
+	parent := r.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	_ = r.api.Shutdown(ctx)
 }
 
 func (r *repl) config(rest string) error {

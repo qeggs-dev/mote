@@ -280,7 +280,9 @@ func Run(ctx context.Context, opts Options) error {
 			if waitErr != nil {
 				return failure.Wrap(failure.HostExited, waitErr, "host exited before clients finished")
 			}
-			return failure.New(failure.HostExited, "host exited before clients finished")
+			// A clean Host exit (for example an explicit client /quit asked
+			// the Host to shut down) ends the instance gracefully.
+			return nil
 		case res := <-events:
 			remaining--
 			if res.err != nil && firstClientErr == nil {
@@ -549,6 +551,20 @@ func shutdownHost(hp *hostProcess, token string, timeout time.Duration) error {
 			}
 			return failure.Wrap(failure.HostExited, waitErr, "host exited with error")
 		default:
+		}
+		// A client /quit may have already asked the Host to stop, so the
+		// shutdown request can race with the Host closing its listener.
+		// Give it a brief grace period to finish cleanly before killing it.
+		grace := time.NewTimer(min(timeout, time.Second))
+		select {
+		case waitErr := <-hp.done:
+			hp.exited = true
+			hp.exitErr = waitErr
+			if waitErr == nil {
+				return nil
+			}
+			return failure.Wrap(failure.HostExited, waitErr, "host exited with error")
+		case <-grace.C:
 		}
 		_ = hp.cmd.Process.Kill()
 		<-hp.done
