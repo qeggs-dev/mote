@@ -562,11 +562,17 @@ func TestLiveMarkdownCacheInvalidationOnStepToolRollbackAndWidth(t *testing.T) {
 		t.Errorf("live content lost after reasoning delta: %q", markdownRowsText(rowsWithReasoning))
 	}
 
-	// A new step invalidates the cache; the next render rebuilds it from scratch.
+	// A new step moves the finished step (and its cache) into the chronological
+	// segment history; the current step starts without a cache and builds a
+	// fresh one from its own text.
 	u.applyStreamEvent(7, wire.StreamEvent{Type: wire.StreamEventStepStarted, Step: 2})
 	if u.live.md != nil {
-		t.Fatal("step change did not drop the live Markdown cache")
+		t.Fatal("step change did not clear the current step's Markdown cache")
 	}
+	if len(u.live.segments) != 1 || u.live.segments[0].md != c1 || u.live.segments[0].content == "" {
+		t.Fatalf("finished step was not frozen with its own cache: %+v", u.live.segments)
+	}
+	u.applyStreamEvent(7, wire.StreamEvent{Type: wire.StreamEventTextDelta, Step: 2, Delta: "Second step text"})
 	_ = u.renderLiveLines(innerWidth(u.width))
 	c2 := u.live.md
 	if c2 == nil || c2 == c1 {
@@ -576,7 +582,7 @@ func TestLiveMarkdownCacheInvalidationOnStepToolRollbackAndWidth(t *testing.T) {
 		t.Fatalf("fresh step cache should have been updated exactly once: %+v", c2.stats)
 	}
 
-	// A newly started tool also drops the cache.
+	// A newly started tool also drops the current step's cache.
 	u.applyStreamEvent(7, wire.StreamEvent{Type: wire.StreamEventToolCallStarted, Step: 2, Index: 0, CallID: "c1", Name: "echo"})
 	if u.live.md != nil {
 		t.Fatal("new tool did not drop the live Markdown cache")
@@ -586,7 +592,10 @@ func TestLiveMarkdownCacheInvalidationOnStepToolRollbackAndWidth(t *testing.T) {
 		t.Fatal("new tool did not get a fresh cache")
 	}
 
-	// Rollback: replace the source with unrelated shorter text.
+	// Rollback: replace the live source with unrelated shorter text (clearing
+	// frozen earlier steps because this simulates a rollback of the whole live
+	// document rather than a normal new step).
+	u.live.segments = nil
 	u.live.content = "Rewritten *tail*"
 	rows := u.renderLiveLines(innerWidth(u.width))
 	joined := strings.Join(markdownRowsText(rows), "\n")

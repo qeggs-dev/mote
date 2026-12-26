@@ -104,12 +104,48 @@ type liveState struct {
 	step       int
 	compacting bool
 	tools      []*liveToolView
+	// segments holds completed earlier steps of this turn in event order.
+	// Freezing each step keeps its text and tool rows above later step text
+	// instead of pinning every tool row below the newest live content.
+	segments []liveSegment
 
 	// md caches the incremental Markdown rendering of content for the live
 	// block only (committed transcript blocks are cached by logView). It is
 	// reset with the whole liveState on a new turn / finish / interrupt and
 	// invalidated when a new step or tool starts.
 	md *markdownStreamCache
+}
+
+// liveSegment is one completed step of the in-flight turn. md belongs to the
+// frozen segment; markdownStreamCache handles width changes.
+type liveSegment struct {
+	step      int
+	content   string
+	reasoning string
+	tools     []*liveToolView
+	md        *markdownStreamCache
+}
+
+// hasStepData reports whether the current live step has anything to render.
+func (l *liveState) hasStepData() bool {
+	return l.content != "" || l.reasoning != "" || len(l.tools) > 0
+}
+
+// freezeCurrentStep moves the current step into segments (chronological) and
+// clears the per-step state. A non-rendering step (such as one superseded
+// immediately by the next step_started) is dropped instead of leaving a gap.
+func (l *liveState) freezeCurrentStep() {
+	if l.hasStepData() {
+		seg := liveSegment{step: l.step, content: l.content, reasoning: l.reasoning, md: l.md}
+		if len(l.tools) > 0 {
+			seg.tools = append([]*liveToolView(nil), l.tools...)
+		}
+		l.segments = append(l.segments, seg)
+	}
+	l.content = ""
+	l.reasoning = ""
+	l.tools = nil
+	l.md = nil
 }
 
 func (u *vimUI) ensureLiveTool(ev wire.StreamEvent) *liveToolView {
@@ -156,7 +192,8 @@ func (u *vimUI) applyStreamEvent(seq int, ev wire.StreamEvent) bool {
 	case wire.StreamEventStepStarted:
 		if u.live.step != ev.Step {
 			// A new step must not inherit the previous step's cached rows.
-			u.live.md = nil
+			// Freeze the finished step (including its tool rows) ahead of it.
+			u.live.freezeCurrentStep()
 		}
 		u.live.step = ev.Step
 		u.live.compacting = false
@@ -217,44 +254,52 @@ func (u *vimUI) renderLiveLines(width int) []renderedLog {
 		status = u.t("live.compacting")
 	}
 	add(status, logMeta)
-	if strings.TrimSpace(l.reasoning) != "" {
-		add(u.t("live.reasoning"), logMeta)
-		lines := strings.Split(strings.TrimRight(l.reasoning, "\n"), "\n")
-		if len(lines) > 30 {
-			lines = append([]string{"…"}, lines[len(lines)-30:]...)
-		}
-		for _, ln := range lines {
-			add("  "+ln, logMeta)
-		}
-	}
-	if l.content != "" {
-		// Live assistant text goes through the same Markdown -> HTML -> ANSI
-		// pipeline as committed transcript entries. The incremental cache only
-		// re-renders the still-volatile tail of the document (see
-		// markdownStreamCache) so a long answer is not re-parsed per delta.
-		if l.md == nil {
-			l.md = &markdownStreamCache{}
-		}
-		out = append(out, l.md.render(l.content, width, markdownColorEnabled())...)
-	}
-	for _, t := range l.tools {
-		state := u.t("live.toolRunning")
-		if t.hasResult {
-			if t.isError {
-				state = u.t("live.toolError")
-			} else {
-				state = u.t("live.toolDone")
+	renderStep := func(reasoning, content string, tools []*liveToolView, md **markdownStreamCache) {
+		if strings.TrimSpace(reasoning) != "" {
+			add(u.t("live.reasoning"), logMeta)
+			lines := strings.Split(strings.TrimRight(reasoning, "\n"), "\n")
+			if len(lines) > 30 {
+				lines = append([]string{"…"}, lines[len(lines)-30:]...)
+			}
+			for _, ln := range lines {
+				add("  "+ln, logMeta)
 			}
 		}
-		name := t.name
-		if name == "" {
-			name = u.t("live.toolFallback")
+		if content != "" {
+			// Live assistant text goes through the same Markdown -> HTML -> ANSI
+			// pipeline as committed transcript entries. Each step owns its
+			// incremental cache, so freezing a finished step reuses its rows and
+			// re-renders them on a width change instead of pinning them at the
+			// tail after later step content.
+			if *md == nil {
+				*md = &markdownStreamCache{}
+			}
+			out = append(out, (*md).render(content, width, markdownColorEnabled())...)
 		}
-		text := fmt.Sprintf("→ %s · %s", name, state)
-		if t.arguments != "" {
-			text += " · " + summarizeArguments(u.lang, t.arguments)
+		for _, t := range tools {
+			state := u.t("live.toolRunning")
+			if t.hasResult {
+				if t.isError {
+					state = u.t("live.toolError")
+				} else {
+					state = u.t("live.toolDone")
+				}
+			}
+			name := t.name
+			if name == "" {
+				name = u.t("live.toolFallback")
+			}
+			text := fmt.Sprintf("→ %s · %s", name, state)
+			if t.arguments != "" {
+				text += " · " + summarizeArguments(u.lang, t.arguments)
+			}
+			add(text, logTool)
 		}
-		add(text, logTool)
 	}
+	for i := range l.segments {
+		seg := &l.segments[i]
+		renderStep(seg.reasoning, seg.content, seg.tools, &seg.md)
+	}
+	renderStep(l.reasoning, l.content, l.tools, &l.md)
 	return out
 }
