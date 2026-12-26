@@ -4,6 +4,8 @@
 
 mote 的 Provider 抽象在 `internal/llm`，具体协议实现在 `internal/llm/openai`、`internal/llm/anthropic` 与 `internal/llm/gemini`。Provider 都接收同一份 `llm.Request`/`llm.Message`，Host 通过 `buildLLMProvider` 按配置协议选择。
 
+**多供应商**：Host 可保存多个供应商 profile（`llm.providers` + `llm.active_provider_id`，字段含 name/protocol/base_url/model/api_key/reasoning_effort），旧单一配置自动迁移为 `default`。每次构建 Agent 时 `readLLMConfig` 读取当前 active profile，再由 `buildLLMProvider` 按该 profile 的 protocol 选择适配器；切换 active 只影响之后的新回合。`system_prompt`、按模型名的 `llm.model_context_profiles`（context/compact/keep_recent/send_reasoning/streaming）和全局 `cli_language` 仍为全局设置；`reasoning_effort` 随供应商 profile 保存。API Key 永不回显；供应商 CRUD/active 切换见 [protocol.md](protocol.md#多供应商配置)。
+
 ## 默认：不重放 reasoning
 
 assistant 的 `Reasoning` 始终完整保存在 `sessionlog` 的 `assistant/message.reasoning` 字段里供审计和 UI 显示，但默认的模型可见投影与后续 Provider 请求不包含它：

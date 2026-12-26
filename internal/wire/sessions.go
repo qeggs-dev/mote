@@ -23,6 +23,10 @@ type ConfigResponse struct {
 	// CLILanguage is the Host-wide default locale for the CLI client (one of
 	// zh-CN, zh-TW, en, ja, ko, es, fr, de, it, pt-BR, ru, vi; default en).
 	CLILanguage string `json:"cli_language"`
+	// Providers is the full redacted provider list and ActiveProviderID names
+	// the profile supplying the legacy top-level LLM fields above.
+	Providers        []LLMProvider `json:"providers,omitempty"`
+	ActiveProviderID string        `json:"active_provider_id,omitempty"`
 }
 
 // ConfigUpdateRequest updates model, prompt, reasoning and per-model context
@@ -45,6 +49,8 @@ type ConfigUpdateRequest struct {
 	// older clients cannot overwrite it. A non-nil value is validated and
 	// case-normalized to the canonical locale code.
 	CLILanguage *string `json:"cli_language,omitempty"`
+	// ProviderName renames the active provider when set.
+	ProviderName *string `json:"provider_name,omitempty"`
 }
 
 // ModelListRequest is the POST /api/v1/config/models body. The Host fetches the

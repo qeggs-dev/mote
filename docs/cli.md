@@ -117,6 +117,92 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
   `MOTE_CLI_LANG` 仍可临时覆盖而不写入 DB。
 - CLI 从不直接打开 SQLite；语言设置由 Host 的 `/api/v1/config` 读写。
 
+### 完整配置命令（多供应商，与 WebUI 对等）
+
+`/config` 命令族同时服务于 TUI 的 `:config ...`、交互式 TUI 的 `/config ...` 与经典逐行 / ANSI 模式；三者都进入同一个 `repl.command` → `repl.config` 分发器。多供应商升级后：
+
+```text
+/config                                   # 同 /config show
+/config show
+/config set FIELD VALUE
+/config set URL MODEL [KEY]               # 旧快捷写法，保留
+/config models
+/config provider [list]
+/config provider add NAME PROTOCOL URL MODEL [KEY] [--activate]
+/config provider use NAME|ID
+/config provider remove NAME|ID
+/config provider rename NAME|ID NEW_NAME
+/config lock
+/config unlock PASSWORD
+/config password set NEW                  # 尚无密码时
+/config password set CURRENT NEW          # 已有密码时
+/config password remove [CURRENT]
+```
+
+#### `/config` / `/config show`
+
+- 保留原有前 5 行及顺序：`base_url`、`model`、`api_key_set`、`streaming`（active 模型生效值）、`language`（规范化后的 `cli_language`，未设置为 `en`）。
+- 追加展示 active 供应商完整字段：`provider_id`、`provider_name`、`protocol`、`reasoning_effort`（空显示 `(none)`）；全局字段：`system_prompt`（带引号转义，多行显示为 `\n`）、`context_limit_tokens`、`compact_after_tokens`、`keep_recent_messages`、`send_reasoning`、`password_set`。
+- `providers:` 下列出全部已保存供应商，一行一个，字段齐全：`id`、`name`、`protocol`、`base_url`、`model`、`reasoning_effort`、`api_key_set`、`active`；active 行以 `* ` 标记并带 `active: true`，非 active 行以空格缩进。没有供应商时显示 `providers:` 后跟 `  (none)`，`provider_id` / `provider_name` 显示 `(none)`。
+- API key 与密码永不出现在输出中，只有 `api_key_set` / `password_set` 布尔值。供应商名称、URL、模型等动态值的控制字符会被安全折叠或转义，不会向终端注入转义序列。
+
+#### `/config set FIELD VALUE` 与引号
+
+支持的字段（大小写不敏感）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `provider_name` | 重命名 active 供应商（经 `provider_name` 字段发给 `PUT /api/v1/config`） |
+| `protocol` | `openai` \| `anthropic` \| `gemini`（Host 校验） |
+| `base_url` | active 供应商的 http(s) 地址 |
+| `model` | active 供应商的模型 |
+| `api_key` | 设置/轮换 active 供应商的 key；空串表示保留已存 key |
+| `reasoning_effort` | 空串（清空）\| `low` \| `medium` \| `high` |
+| `system_prompt` | 系统提示词；长文本请加双引号；`""` 清空 |
+| `context_limit_tokens` | 整数；Host 校验范围与依赖关系 |
+| `compact_after_tokens` | 整数；Host 校验 |
+| `keep_recent_messages` | 整数；Host 校验 |
+| `send_reasoning` | `true`/`false`/`1`/`0`（也接受 `t`/`f` 等 ParseBool 形式） |
+| `streaming` | 同上；并立即更新当前进程的 `repl.streaming` |
+| `language` | 12 locale 之一，按既有规则规范化（`zh_cn` → `zh-CN`）；只写 `cli_language` |
+
+- 参数按命令行风格切分：空白分隔参数；双引号可包裹含空格的值（如 `/config set system_prompt "You are helpful."`、`/config set provider_name "My Provider"`、`/config provider add "Work Claude" anthropic https://.../v1 claude-x "sk-..." --activate`）；引号内/外可用反斜杠转义：`\"`、`\\`、`\n`（换行）、`\t`、`\r`，其余 `\x` 取字面 `x`；单引号是普通字符。未闭合的双引号或末尾悬空反斜杠是 usage error。
+- `""` 是真实的空参数：可清空 `system_prompt`、`reasoning_effort`（空 `protocol` 由 Host 默认 `openai`）；`base_url`/`model` 为空仍是缺失字段错误。用双引号传入数字（如 `context_limit_tokens "128000"`）会去掉外层引号后按整数解析。
+- 字段后有多余未加引号的词（如 `/config set system_prompt hello world`）会报 usage error 并提示加双引号，不会误当旧快捷写法。
+- 布尔值非法、整数解析失败都会在 CLI 端给出带字段名的本地化错误（不发出更新请求）；整数范围/依赖、URL、protocol、reasoning_effort 等语义校验由 Host 做，Host 的 400 错误原样显示。带 `api_key` 的更新（字段形式或旧快捷形式）如果 Host/代理在错误里回显了该 key，CLI 会把错误里的 key 替换为 `[redacted]`；成功输出里也没有 key。
+- 非 language 的单字段更新都随请求发送当前 active 的 `base_url`+`model`（`PUT /api/v1/config` 新语义：更新 active provider 并应用全局字段）；与旧客户端一致，未配置 endpoint 时仅 `language` 可单独更新。`language` 更新保持原仅 `cli_language` 的请求形状（空的 base_url/model + cli_language 指针）。
+- 旧快捷 `/config set URL MODEL [KEY]` 保留：2 或 3 个参数且不是已知字段名即按 URL/MODEL/[KEY] 处理；原有缺失值、旧快捷的校验提示（`missing ...`）与 `api_key` 脱敏不变。
+- `language` 只持久化 Host 全局默认，新启动的 CLI 才使用；当前会话 `r.lang` 不变，`/config show` 立即显示新 `language`。
+- 成功更新后打印完整 `/config` 输出（包含 active id/name/各字段/providers）并同步 `repl.streaming = cfg.Streaming`。
+
+#### `/config models`
+
+- 无参数。读取当前 `GET /api/v1/config` 后调用 `POST /api/v1/config/models`，请求体带 active 的 `base_url` 与 `protocol`，`api_key` 恒为空（不向请求写 key）；Host 只在 base_url/protocol 匹配时复用已存 key。
+- 输出 `models (N):` 与每行 `  - <model-id>`（控制字符会被安全折叠）；空目录输出本地化 no-models 文案（成功）。
+- 未配置 endpoint 时本地报既有 `missing base_url/model`；Host 报错原样显示（错误中不回显 key）；多余参数是 usage error，不发请求；Host 锁定（423）时显示解锁提示。
+
+#### `/config provider ...`
+
+- `provider` 或 `provider list`：调用 `GET /api/v1/providers`，以与 `/config show` 相同的 `providers:` 格式列出（不带全局字段）。
+- `provider add NAME PROTOCOL URL MODEL [KEY] [--activate]`：`POST /api/v1/providers`。`--activate` 可出现在参数任意位置；当前无 active 时 Host 总会让新供应商成为 active，已有 active 时必须带 `--activate` 才切换。成功打印 `added provider NAME (ID)` 及新 provider 列表；API key 可省略（`api_key_set: false`），错误回显 key 时一律 `[redacted]`。
+- `provider use NAME|ID`：先 `GET /api/v1/providers`，按 **id（大小写不敏感）或 name（去首尾空白、大小写不敏感）** 唯一解析后 `POST /api/v1/providers/{id}/activate`。成功打印 `active provider: NAME (ID)`、列表，并刷新 `repl.streaming`（active 模型变化可能改变生效的 streaming）。0 个匹配报 not found；多个匹配（例如名字与 id 冲突）报 ambiguous 并列出候选 `name (id)`，请改用 id；这两种情况都不会发出 activate 请求。
+- `provider remove NAME|ID`：解析后 `DELETE /api/v1/providers/{id}`；成功打印 `removed provider NAME` 及 Host 返回的新列表。删除的是 active 时由 Host 自动激活剩余第一项（列表会标出新的 `*`/`active: true`），删除最后一项后 active 为空（`providers:` 后接 `  (none)`）；同时刷新 `repl.streaming`。
+- `provider rename NAME|ID NEW_NAME`：解析后 `PUT /api/v1/providers/{id}`。按契约该 PUT 为全量替换：CLI 回传列表里已有的 `protocol`/`base_url`/`model`/`reasoning_effort` 与新 `name`，`api_key` 留空（保留已存 key，不发送 `clear_api_key`），`activate` 为 false；不改变 active。成功打印 `renamed provider OLD to NEW` 及列表。
+- `add` 参数不足/过多、未知 `--flag`、未知子命令、`use`/`remove` 缺参、`rename` 少新名字等均为本地化 usage error（`usage: /config provider ...`）。
+- Host 校验错误（重名 409、未知 id 404、非法 protocol/URL、空名字等）直接显示其 message；provider add 的错误若回显提交的 API key，会被替换成 `[redacted]`。
+
+#### `/config lock`、`/config unlock` 与密码
+
+- `/config lock`：`POST /api/v1/lock`。成功打印本地化 locked 提示（数据库已加密）；未设置密码时显示 Host 的错误（`set a password before locking the host`），不会进入锁定态。重复锁定 Host 返回 locked=true，CLI 正常打印提示。
+- 锁定后除安全路由外其他 API 都返回 423；`/config`、`/config models`、`/config provider ...`、`/config password ...` 会显示本地化解锁提示（`host is locked: use /config unlock PASS to unlock it`），不会尝试修改。
+- `/config unlock PASSWORD`：`POST /api/v1/unlock`。密码可含空格（双引号）；成功后打印解锁提示并尝试用 `GET /api/v1/config` 刷新 `repl.streaming`。密码错误显示 Host 的 `invalid password` 错误；如错误正文回显了提交的密码，CLI 会把提交的密码替换为 `[redacted]`，绝不输出密码原文。
+- `/config password set ...`：先 `GET /api/v1/config` 读取 `password_set`。无密码时语法是 `set NEW`；已有密码时必须 `set CURRENT NEW`（只给一个参数会报 `a password is already set...` 的 usage error，不发请求）。调用 `PUT /api/v1/security/password`（`PasswordUpdateRequest`），成功打印 `host password updated`；当前密码错误 401、新密码过长 400 等错误中的 current/new 密码同样会被替换为 `[redacted]`；锁定状态下不能改密码（显示解锁提示）。
+- `/config password remove [CURRENT]`：无密码时使用 `set NEW` 的提示；已有密码时必须给 `CURRENT`，调用 `PUT /api/v1/security/password` 且 `new_password` 为空（删除密码，成功打印 `host password removed`）；错误里的密码同样脱敏。`password_set` 可在 `/config show` 查看。
+- 所有密码参数只出现在发往 Host 的 JSON 请求体里；CLI 输出、错误行、usage 提示都不会回显它们。
+
+> WebUI 主题是浏览器本地偏好，不属于 Host 配置，因此 CLI 没有对应命令：这是契约明确的对等范围之外。
+
+
 ### 本地化范围与布局
 
 - 本地化：启动摘要（connected 行、提示行、config 摘要、sandbox 模式/pending/warning
@@ -131,6 +217,7 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
   `/chos` 的斜杠说明、命令表行、经典模式提示、空列表/加载失败错误、选择器标题/范围/提示
   （`slash.chos`、`cmd.help`、`cmd.chos.*`、`picker.*`、`help.note.chos`）也覆盖全部 12 个 locale。
 - `/web` / `:web` 文案（`slash.web`、`cmd.web.unavailable`、`cmd.web.url`、`cmd.help` 的 `/web` 行、`help.note.commands2` 的 `:web`）覆盖全部 12 个 locale；URL 输出一律使用 `mote web: %s`。
+- 多供应商/配置对等新增的命令行文案（`cmd.config.help`、`cmd.configUsage`、`slash.config`、`help.note.config`、`cmd.config.provider*`、`cmd.config.models*`、`cmd.config.password*`、`cmd.config.locked`/`unlocked`/`hostLocked`、`cmd.config.unterminatedQuote`/`extraArgs`/`invalidBool`/`invalidNumber` 等）覆盖全部 12 个 locale；字段名、命令名与 `--flag` 保持不翻译，`/config` 的 `base_url`/`model`/`api_key_set` 等字段标签沿用原有技术字段名。
 - 未翻译：模型回复与推理正文、工具名/参数/结果、用户输入、AGENTS/上下文、命令名、
   `--flag` 名、`INSERT`/`NORMAL`/`CHAT`/`COMMAND`/`APPROVAL` 等模式 token、
   `docs/cli.md` 等路径。中文文案作为 `zh-CN` 目录保留（旧中文默认值即 zh-CN 翻译）。
@@ -361,7 +448,7 @@ Ctrl+A/E/K/U/W/Y 也可编辑。命令名不区分大小写；输入里前导的
 | `:history` | 用 WebUI 式 transcript 重放当前会话（工具条目折叠；重复执行按 call id 复用编号与展开状态）。交互 TUI 中的 `/history` 也走同一套 Markdown 渲染路径；经典逐行 / ANSI 的 `/history` 仍保留纯文本摘要格式 |
 | `:export [file]` | 通过 apiclient.ExportSession 导出 Session Log JSON；无参数时写到当前目录的 `mote-session-<id>.json`，并在 transcript 打印保存路径；路径可带空格（首尾引号可选） |
 | `:web` | 重新打印当前实例 WebUI 的完整登录 URL（含浏览器 key，同 `/web`）；没有 WebUI 时打印本地化提示并正常返回 |
-| `:config` / `:config set ...` | 同 /config：显示 base_url/model/api_key_set（不回显 API Key），也可设置配置 |
+| `:config` / `:config ...` | 同 `/config`（同一 dispatcher）：show/set/models/provider/lock/unlock/password 全部可用；不回显 API Key/密码，见「完整配置命令（多供应商，与 WebUI 对等）」 |
 | `:status` / `:version` | 同 /status、/version |
 | `:help` | 打印 /help（含 NORMAL 命令与快捷键摘要） |
 | `:quit` | 退出（:exit、:q、:qa、:q! 也按退出处理） |

@@ -85,6 +85,8 @@ type updateConfigAPIRequest struct {
 	SendReasoning      *bool   `json:"send_reasoning"`
 	Streaming          *bool   `json:"streaming"`
 	CLILanguage        *string `json:"cli_language"`
+	// ProviderName renames the active provider when set (multi-provider parity).
+	ProviderName *string `json:"provider_name"`
 }
 
 type sendMessageAPIRequest struct {
@@ -121,6 +123,18 @@ func (h *webHandler) serveAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handleListModels(w, r)
+	case rest == "providers":
+		switch r.Method {
+		case http.MethodGet:
+			h.handleListProviders(w, r)
+		case http.MethodPost:
+			if !h.requireSameOriginWrite(w, r) {
+				return
+			}
+			h.handleCreateProvider(w, r)
+		default:
+			methodNotAllowedAPI(w, "GET, POST")
+		}
 	case rest == "sessions":
 		switch r.Method {
 		case http.MethodGet:
@@ -161,6 +175,35 @@ func (h *webHandler) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleUnlock(w, r)
 	default:
+		if id, action, ok := providerResource(rest); ok {
+			switch action {
+			case "":
+				switch r.Method {
+				case http.MethodPut:
+					if !h.requireSameOriginWrite(w, r) {
+						return
+					}
+					h.handleUpdateProvider(w, r, id)
+				case http.MethodDelete:
+					if !h.requireSameOriginWrite(w, r) {
+						return
+					}
+					h.handleDeleteProvider(w, r, id)
+				default:
+					methodNotAllowedAPI(w, "PUT, DELETE")
+				}
+			case "activate":
+				if r.Method != http.MethodPost {
+					methodNotAllowedAPI(w, "POST")
+					return
+				}
+				if !h.requireSameOriginWrite(w, r) {
+					return
+				}
+				h.handleActivateProvider(w, r, id)
+			}
+			return
+		}
 		if id, action, ok := sessionResource(rest); ok {
 			switch action {
 			case "messages":
@@ -396,6 +439,7 @@ func (h *webHandler) handleUpdateConfig(w http.ResponseWriter, r *http.Request) 
 		SendReasoning:      in.SendReasoning,
 		Streaming:          in.Streaming,
 		CLILanguage:        in.CLILanguage,
+		ProviderName:       in.ProviderName,
 	})
 	if err != nil {
 		h.writeHostError(w, err)

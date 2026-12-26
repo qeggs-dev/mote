@@ -42,7 +42,14 @@
     modelsLoading: false,
     modelsSeq: 0,
     modelsItems: [],
-    modelsStatus: null
+    modelsStatus: null,
+    providers: [],
+    activeProviderId: '',
+    providerAddOpen: false,
+    providerBusy: false,
+    providerDeleteArmed: '',
+    providersSeq: 0,
+    providerRefreshSeq: 0
   };
 
   function t(key, vars) { return i18n.t(key, vars); }
@@ -107,6 +114,20 @@
       configStreaming: byId('config-streaming'),
       configTheme: byId('config-theme'),
       configCliLanguage: byId('config-cli-language'),
+      configProviderName: byId('config-provider-name'),
+      configProvidersList: byId('config-providers-list'),
+      configProvidersEmpty: byId('config-providers-empty'),
+      providerNew: byId('provider-new'),
+      providerAddPanel: byId('provider-add-panel'),
+      providerName: byId('provider-name'),
+      providerProtocol: byId('provider-protocol'),
+      providerBaseUrl: byId('provider-base-url'),
+      providerModel: byId('provider-model'),
+      providerApiKey: byId('provider-api-key'),
+      providerReasoning: byId('provider-reasoning'),
+      providerActivate: byId('provider-activate'),
+      providerCreate: byId('provider-create'),
+      providerCancel: byId('provider-cancel'),
       configSummary: byId('config-summary'),
       passwordStatus: byId('password-status'),
       configCurrentPassword: byId('config-current-password'),
@@ -393,6 +414,7 @@
     return api('GET', '/api/ui/config').then(function (cfg) {
       state.config = cfg;
       state.configError = null;
+      syncProvidersFromConfig(cfg);
       renderConfigSummary();
       updateConfigMeta();
     }).catch(function (err) {
@@ -442,6 +464,7 @@
     if (els.configSendReasoning) { els.configSendReasoning.checked = !!cfg.send_reasoning; }
     if (els.configStreaming) { els.configStreaming.checked = cfg.streaming !== false; }
     if (els.configCliLanguage) { els.configCliLanguage.value = cfg.cli_language || 'en'; }
+    if (els.configProviderName) { els.configProviderName.value = activeProviderNameOf(cfg); }
     if (els.configApiKey) { els.configApiKey.value = ''; }
   }
 
@@ -683,23 +706,30 @@
     els.configPanel.hidden = false;
     selectConfigTab('model');
     resetModelsUi();
+    setProviderAddOpen(false);
+    state.providerDeleteArmed = '';
+    renderProviders();
     if (els.configApiKey) { els.configApiKey.value = ''; }
     clearPasswordFields();
     if (els.configTheme) { els.configTheme.value = state.theme; }
     if (els.configCliLanguage) { els.configCliLanguage.value = (state.config && state.config.cli_language) || 'en'; }
     updateConfigMeta();
+    var cfgSeq = ++state.providerRefreshSeq;
     api('GET', '/api/ui/config').then(function (cfg) {
-      if (state.locked) { return; }
+      if (state.locked || cfgSeq !== state.providerRefreshSeq) { return; }
       state.config = cfg;
+      syncProvidersFromConfig(cfg);
       fillConfigForm(cfg);
       clearPasswordFields();
       updateConfigMeta();
       renderConfigSummary();
+      loadProviders();
       if (els.configBaseUrl && state.configTab === 'model') {
         els.configBaseUrl.focus();
         els.configBaseUrl.select();
       }
     }).catch(function (err) {
+      if (cfgSeq !== state.providerRefreshSeq) { return; }
       if (err && err.code === 'HOST_LOCKED') { return; }
       showAlert(els.configMessage, 'config.load_failed', { message: formatError(err) });
     });
@@ -709,6 +739,8 @@
     if (!els.configPanel) { return; }
     els.configPanel.hidden = true;
     resetModelsUi();
+    setProviderAddOpen(false);
+    state.providerDeleteArmed = '';
     if (els.configApiKey) { els.configApiKey.value = ''; }
     clearPasswordFields();
     hideAlert(els.configMessage);
@@ -754,6 +786,8 @@
       reasoning_effort: els.configReasoning ? els.configReasoning.value : '',
       system_prompt: els.configSystemPrompt ? els.configSystemPrompt.value : ''
     };
+    var providerName = els.configProviderName ? String(els.configProviderName.value).trim() : '';
+    if (providerName !== '') { payload.provider_name = providerName; }
     var previous = state.config;
     var modelChanged = !!(previous && payload.model !== previous.model);
     var contextUntouched = !!(previous &&
@@ -774,11 +808,14 @@
     state.configSaving = true;
     els.configSave.disabled = true;
     api('PUT', '/api/ui/config', payload).then(function (cfg) {
+      state.providerRefreshSeq++;
       state.config = cfg;
+      syncProvidersFromConfig(cfg);
       fillConfigForm(cfg);
       updateConfigMeta();
       renderConfigSummary();
       showOk(els.configMessage, 'config.saved');
+      loadProviders();
     }).catch(function (err) {
       if (err && err.code === 'HOST_LOCKED') { return; }
       showAlert(els.configMessage, 'config.save_failed', { message: formatError(err) });
@@ -844,6 +881,278 @@
       return;
     }
     submitPassword(current, '', true);
+  }
+
+  // ---- provider profiles --------------------------------------------------
+  // GET /api/ui/providers lists the saved profiles; the active one supplies the
+  // provider fields edited below (PUT /api/ui/config updates it). API keys are
+  // write-only: the Host only returns api_key_set and every key input starts
+  // blank, so no saved key can be echoed back into the page.
+  function providerLabel(provider) {
+    if (!provider) { return ''; }
+    return asText(provider.name) || asText(provider.id);
+  }
+
+  function findProvider(id) {
+    for (var i = 0; i < state.providers.length; i++) {
+      if (state.providers[i] && state.providers[i].id === id) { return state.providers[i]; }
+    }
+    return null;
+  }
+
+  function providerIsActive(provider) {
+    if (!provider) { return false; }
+    if (state.activeProviderId) { return provider.id === state.activeProviderId; }
+    return provider.active === true;
+  }
+
+  function deriveActiveProviderId() {
+    if (state.activeProviderId && findProvider(state.activeProviderId)) { return; }
+    state.activeProviderId = '';
+    for (var i = 0; i < state.providers.length; i++) {
+      if (state.providers[i] && state.providers[i].active) { state.activeProviderId = state.providers[i].id || ''; break; }
+    }
+  }
+
+  function renderProviders() {
+    var list = els.configProvidersList;
+    if (!list) { return; }
+    list.textContent = '';
+    var items = Array.isArray(state.providers) ? state.providers : [];
+    if (els.configProvidersEmpty) { els.configProvidersEmpty.hidden = items.length > 0; }
+    for (var i = 0; i < items.length; i++) {
+      (function (provider) {
+        if (!provider || !provider.id) { return; }
+        var active = providerIsActive(provider);
+        var label = providerLabel(provider);
+        var item = document.createElement('li');
+        item.className = 'provider-item' + (active ? ' active' : '');
+        item.setAttribute('data-provider-id', provider.id);
+        item.setAttribute('data-active', active ? 'true' : 'false');
+        if (active) { item.setAttribute('aria-current', 'true'); }
+        var head = document.createElement('div');
+        head.className = 'provider-item-head';
+        var name = document.createElement('span');
+        name.className = 'provider-name';
+        name.textContent = label;
+        head.appendChild(name);
+        if (active) {
+          var badge = document.createElement('span');
+          badge.className = 'provider-badge';
+          badge.textContent = t('config.providers.active_badge');
+          head.appendChild(badge);
+        }
+        item.appendChild(head);
+        var meta = document.createElement('span');
+        meta.className = 'provider-meta';
+        meta.textContent = (asText(provider.protocol) || 'openai') + ' · ' + asText(provider.model) + ' · ' + asText(provider.base_url);
+        item.appendChild(meta);
+        var key = document.createElement('span');
+        key.className = 'provider-key';
+        key.textContent = provider.api_key_set ? t('config.key_set') : t('config.key_unset');
+        item.appendChild(key);
+        var actions = document.createElement('div');
+        actions.className = 'provider-actions';
+        if (!active) {
+          var use = document.createElement('button');
+          use.type = 'button';
+          use.className = 'btn small provider-activate';
+          use.textContent = t('config.providers.activate');
+          use.setAttribute('data-action', 'activate');
+          use.setAttribute('data-provider-id', provider.id);
+          use.setAttribute('aria-label', t('config.providers.activate') + ' — ' + label);
+          use.disabled = !!state.providerBusy;
+          use.addEventListener('click', function () { activateProvider(provider.id); });
+          actions.appendChild(use);
+        }
+        var del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'btn ghost small provider-delete';
+        del.textContent = state.providerDeleteArmed === provider.id ? t('config.providers.delete_confirm') : t('config.providers.delete');
+        del.setAttribute('data-action', 'delete');
+        del.setAttribute('data-provider-id', provider.id);
+        del.setAttribute('aria-label', t('config.providers.delete') + ' — ' + label);
+        del.disabled = !!state.providerBusy;
+        del.addEventListener('click', function () { handleProviderDelete(provider.id); });
+        actions.appendChild(del);
+        item.appendChild(actions);
+        list.appendChild(item);
+      })(items[i]);
+    }
+  }
+
+  function syncProvidersFromConfig(cfg) {
+    if (!cfg) { return; }
+    state.providersSeq++;
+    if (Array.isArray(cfg.providers)) {
+      state.providers = cfg.providers;
+      state.activeProviderId = cfg.active_provider_id || '';
+    } else if (cfg.active_provider_id !== undefined) {
+      state.activeProviderId = cfg.active_provider_id || '';
+    }
+    deriveActiveProviderId();
+    renderProviders();
+  }
+
+  function setProvidersFromResponse(providers, activeId) {
+    state.providersSeq++;
+    state.providers = Array.isArray(providers) ? providers : [];
+    state.activeProviderId = activeId || '';
+    deriveActiveProviderId();
+    renderProviders();
+  }
+
+  function activeProviderNameOf(cfg) {
+    var list = cfg && Array.isArray(cfg.providers) ? cfg.providers : state.providers;
+    var activeId = cfg && cfg.active_provider_id !== undefined ? (cfg.active_provider_id || '') : state.activeProviderId;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id === activeId) { return asText(list[i].name || ''); }
+    }
+    return '';
+  }
+
+  function loadProviders() {
+    if (state.locked) { return Promise.resolve(null); }
+    var seq = ++state.providersSeq;
+    return api('GET', '/api/ui/providers').then(function (data) {
+      if (seq !== state.providersSeq || state.locked) { return null; }
+      setProvidersFromResponse(data && data.providers, data && data.active_provider_id);
+      return data;
+    }).catch(function (err) {
+      if (seq !== state.providersSeq) { return null; }
+      if (err && err.code === 'HOST_LOCKED') { return null; }
+      showAlert(els.configMessage, 'config.providers.load_failed', { message: formatError(err) });
+      return null;
+    });
+  }
+
+  function clearProviderAddForm() {
+    if (els.providerName) { els.providerName.value = ''; }
+    if (els.providerProtocol) { els.providerProtocol.value = 'openai'; }
+    if (els.providerBaseUrl) { els.providerBaseUrl.value = ''; }
+    if (els.providerModel) { els.providerModel.value = ''; }
+    if (els.providerApiKey) { els.providerApiKey.value = ''; }
+    if (els.providerReasoning) { els.providerReasoning.value = ''; }
+    if (els.providerActivate) { els.providerActivate.checked = true; }
+  }
+
+  function setProviderAddOpen(open) {
+    state.providerAddOpen = !!open;
+    clearProviderAddForm();
+    if (els.providerAddPanel) { els.providerAddPanel.hidden = !state.providerAddOpen; }
+    if (els.providerNew) { els.providerNew.setAttribute('aria-expanded', state.providerAddOpen ? 'true' : 'false'); }
+  }
+
+  function openProviderAdd() {
+    if (state.providerBusy || state.locked) { return; }
+    hideAlert(els.configMessage);
+    state.providerDeleteArmed = '';
+    setProviderAddOpen(true);
+    renderProviders();
+    if (els.providerName && typeof els.providerName.focus === 'function') {
+      try { els.providerName.focus(); } catch (err) {}
+    }
+  }
+
+  // After a provider write the Host response already carries the new list, so
+  // re-read GET config to refill the active provider fields and global settings.
+  function refreshConfigAfterProviderChange(okKey) {
+    var seq = ++state.providerRefreshSeq;
+    return api('GET', '/api/ui/config').then(function (cfg) {
+      if (seq !== state.providerRefreshSeq || state.locked) { return; }
+      state.config = cfg;
+      state.configError = null;
+      syncProvidersFromConfig(cfg);
+      fillConfigForm(cfg);
+      updateConfigMeta();
+      renderConfigSummary();
+      resetModelsUi();
+      if (okKey === 'config.providers.added') { showOk(els.configMessage, 'config.providers.added'); }
+      else if (okKey === 'config.providers.activated') { showOk(els.configMessage, 'config.providers.activated'); }
+      else if (okKey === 'config.providers.deleted') { showOk(els.configMessage, 'config.providers.deleted'); }
+    }).catch(function (err) {
+      if (seq !== state.providerRefreshSeq) { return; }
+      if (err && err.code === 'HOST_LOCKED') { return; }
+      showAlert(els.configMessage, 'config.providers.load_failed', { message: formatError(err) });
+    });
+  }
+
+  function activateProvider(id) {
+    if (state.providerBusy || state.locked || !id) { return; }
+    state.providerBusy = true;
+    state.providerDeleteArmed = '';
+    hideAlert(els.configMessage);
+    renderProviders();
+    api('POST', '/api/ui/providers/' + encodeURIComponent(id) + '/activate').then(function (data) {
+      state.providerBusy = false;
+      setProvidersFromResponse(data && data.providers, data && data.active_provider_id);
+      return refreshConfigAfterProviderChange('config.providers.activated');
+    }).catch(function (err) {
+      state.providerBusy = false;
+      renderProviders();
+      if (err && err.code === 'HOST_LOCKED') { return; }
+      showAlert(els.configMessage, 'config.providers.failed', { message: formatError(err) });
+    });
+  }
+
+  function handleProviderDelete(id) {
+    if (state.providerBusy || state.locked || !id) { return; }
+    if (state.providerDeleteArmed !== id) {
+      state.providerDeleteArmed = id;
+      renderProviders();
+      return;
+    }
+    state.providerDeleteArmed = '';
+    state.providerBusy = true;
+    hideAlert(els.configMessage);
+    renderProviders();
+    api('DELETE', '/api/ui/providers/' + encodeURIComponent(id)).then(function (data) {
+      state.providerBusy = false;
+      setProvidersFromResponse(data && data.providers, data && data.active_provider_id);
+      return refreshConfigAfterProviderChange('config.providers.deleted');
+    }).catch(function (err) {
+      state.providerBusy = false;
+      renderProviders();
+      if (err && err.code === 'HOST_LOCKED') { return; }
+      showAlert(els.configMessage, 'config.providers.failed', { message: formatError(err) });
+    });
+  }
+
+  function handleCreateProvider() {
+    if (state.providerBusy || state.locked) { return; }
+    hideAlert(els.configMessage);
+    var name = els.providerName ? String(els.providerName.value).trim() : '';
+    var protocol = els.providerProtocol ? els.providerProtocol.value : 'openai';
+    var baseURL = els.providerBaseUrl ? String(els.providerBaseUrl.value).trim() : '';
+    var model = els.providerModel ? String(els.providerModel.value).trim() : '';
+    var typedKey = els.providerApiKey ? String(els.providerApiKey.value) : '';
+    var reasoning = els.providerReasoning ? els.providerReasoning.value : '';
+    if (name === '') { showAlert(els.configMessage, 'config.providers.need_name'); return; }
+    if (!validModelBaseURL(baseURL)) { showAlert(els.configMessage, 'config.providers.need_url'); return; }
+    if (model === '') { showAlert(els.configMessage, 'config.providers.need_model'); return; }
+    var body = {
+      name: name,
+      protocol: protocol || 'openai',
+      base_url: baseURL,
+      model: model,
+      reasoning_effort: reasoning
+    };
+    if (typedKey !== '') { body.api_key = typedKey; }
+    if (els.providerActivate && els.providerActivate.checked) { body.activate = true; }
+    state.providerBusy = true;
+    renderProviders();
+    api('POST', '/api/ui/providers', body).then(function (data) {
+      state.providerBusy = false;
+      if (els.providerApiKey) { els.providerApiKey.value = ''; }
+      setProvidersFromResponse(data && data.providers, data && data.active_provider_id);
+      setProviderAddOpen(false);
+      return refreshConfigAfterProviderChange('config.providers.added');
+    }).catch(function (err) {
+      state.providerBusy = false;
+      renderProviders();
+      if (err && err.code === 'HOST_LOCKED') { return; }
+      showAlert(els.configMessage, 'config.providers.failed', { message: redactKeyFromText(formatError(err), typedKey) });
+    });
   }
 
   function updateExportButton() {
@@ -3781,6 +4090,12 @@
     if (els.unlockPassword) { els.unlockPassword.value = ''; }
     if (els.configPanel) { els.configPanel.hidden = true; }
     resetModelsUi();
+    setProviderAddOpen(false);
+    state.providers = [];
+    state.activeProviderId = '';
+    state.providerDeleteArmed = '';
+    state.providerBusy = false;
+    renderProviders();
     hideAlert(els.configMessage);
     hideAlert(els.securityMessage);
     hideAlert(els.lockMessage);
@@ -3952,6 +4267,7 @@
     updateConfigMeta();
     updateModelsFetchUi();
     renderModelsStatus();
+    renderProviders();
     refreshAlert(els.chatError);
     refreshAlert(els.sessionsError);
     refreshAlert(els.configMessage);
@@ -4019,6 +4335,17 @@
     }
     if (els.configModelsFetch) {
       els.configModelsFetch.addEventListener('click', handleFetchModels);
+    }
+    if (els.providerNew) { els.providerNew.addEventListener('click', openProviderAdd); }
+    if (els.providerCreate) { els.providerCreate.addEventListener('click', handleCreateProvider); }
+    if (els.providerCancel) { els.providerCancel.addEventListener('click', function () { setProviderAddOpen(false); }); }
+    if (els.providerAddPanel) {
+      els.providerAddPanel.addEventListener('keydown', function (ev) {
+        if (ev && ev.key === 'Enter' && ev.target && ev.target.tagName !== 'TEXTAREA' && ev.target.tagName !== 'BUTTON') {
+          ev.preventDefault();
+          handleCreateProvider();
+        }
+      });
     }
     els.configPanel.addEventListener('click', function (ev) {
       if (ev.target === els.configPanel) { closeConfig(); }

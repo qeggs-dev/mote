@@ -81,6 +81,12 @@ type api struct {
 	password    string // in-memory only; never persisted, logged or returned
 	passwordSet bool
 
+	// providerMu serializes read-modify-write operations on the persisted
+	// provider profiles and active selection (llm.providers /
+	// llm.active_provider_id). It is independent of stateMu, which callers
+	// hold shared for the duration of a normal request.
+	providerMu sync.Mutex
+
 	turnsMu     sync.Mutex
 	activeTurns map[string]*activeTurn
 
@@ -223,6 +229,15 @@ func (a *api) Handler() http.Handler {
 				return
 			}
 			a.protect(a.handleListModels).ServeHTTP(w, r)
+		case "/api/v1/providers":
+			switch r.Method {
+			case http.MethodGet:
+				a.protect(a.handleListProviders).ServeHTTP(w, r)
+			case http.MethodPost:
+				a.protect(a.handleCreateProvider).ServeHTTP(w, r)
+			default:
+				methodNotAllowed(w, "GET, POST")
+			}
 		case "/api/v1/webui":
 			switch r.Method {
 			case http.MethodGet:
@@ -244,6 +259,10 @@ func (a *api) Handler() http.Handler {
 				methodNotAllowed(w, "GET, POST")
 			}
 		default:
+			if id, sub, ok := providerPath(path); ok {
+				a.routeProvider(w, r, id, sub)
+				return
+			}
 			if id, sub, ok := sessionPath(path); ok {
 				a.routeSession(w, r, id, sub)
 				return
@@ -251,6 +270,47 @@ func (a *api) Handler() http.Handler {
 			writeError(w, http.StatusNotFound, failure.New(failure.NotFound, "no such endpoint: %s", path))
 		}
 	})
+}
+
+// providerPath splits /api/v1/providers/{id}[/activate] into id and sub-path.
+func providerPath(path string) (id, sub string, ok bool) {
+	rest, found := strings.CutPrefix(path, "/api/v1/providers/")
+	if !found || rest == "" {
+		return "", "", false
+	}
+	id, sub, hasSub := strings.Cut(rest, "/")
+	if id == "" {
+		return "", "", false
+	}
+	if !hasSub {
+		return id, "", true
+	}
+	if sub == "" {
+		return "", "", false
+	}
+	return id, sub, true
+}
+
+func (a *api) routeProvider(w http.ResponseWriter, r *http.Request, id, sub string) {
+	switch sub {
+	case "":
+		switch r.Method {
+		case http.MethodPut:
+			a.protect(a.handleUpdateProvider(id)).ServeHTTP(w, r)
+		case http.MethodDelete:
+			a.protect(a.handleDeleteProvider(id)).ServeHTTP(w, r)
+		default:
+			methodNotAllowed(w, "PUT, DELETE")
+		}
+	case "activate":
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		a.protect(a.handleActivateProvider(id)).ServeHTTP(w, r)
+	default:
+		writeError(w, http.StatusNotFound, failure.New(failure.NotFound, "no such endpoint: %s", r.URL.Path))
+	}
 }
 
 // sessionPath splits /api/v1/sessions/{id}[/messages] into id and sub-path.
@@ -396,14 +456,18 @@ const (
 )
 
 type llmConfig struct {
-	BaseURL         string
-	Model           string
-	APIKey          string
-	Protocol        string
-	ReasoningEffort string
-	SystemPrompt    string
-	PasswordSet     bool
-	CLILanguage     string
+	BaseURL          string
+	Model            string
+	APIKey           string
+	Protocol         string
+	ReasoningEffort  string
+	SystemPrompt     string
+	PasswordSet      bool
+	CLILanguage      string
+	ProviderID       string
+	ProviderName     string
+	Providers        []wire.LLMProvider
+	ActiveProviderID string
 }
 
 func validLLMProtocol(v string) bool {
@@ -423,28 +487,29 @@ func validReasoningEffort(v string) bool {
 }
 
 func (a *api) readLLMConfig(ctx context.Context) (llmConfig, error) {
-	base, _, err := a.store.GetSetting(ctx, store.SettingLLMBaseURL)
+	state, err := a.readProviderState(ctx)
 	if err != nil {
 		return llmConfig{}, err
 	}
-	model, _, err := a.store.GetSetting(ctx, store.SettingLLMModel)
-	if err != nil {
-		return llmConfig{}, err
+	// Top-level legacy fields always describe the active provider. With no
+	// active provider they stay empty except the legacy protocol default.
+	cfg := llmConfig{
+		Protocol:         llmProtocolOpenAI,
+		Providers:        redactProviderProfiles(state),
+		ActiveProviderID: state.ActiveID,
 	}
-	key, _, err := a.store.GetSetting(ctx, store.SettingLLMAPIKey)
-	if err != nil {
-		return llmConfig{}, err
-	}
-	protocol, _, err := a.store.GetSetting(ctx, store.SettingLLMProtocol)
-	if err != nil {
-		return llmConfig{}, err
-	}
-	if protocol == "" {
-		protocol = llmProtocolOpenAI
-	}
-	effort, _, err := a.store.GetSetting(ctx, store.SettingLLMReasoningEffort)
-	if err != nil {
-		return llmConfig{}, err
+	if idx := providerIndex(state.Providers, state.ActiveID); idx >= 0 {
+		p := state.Providers[idx]
+		cfg.ProviderID = p.ID
+		cfg.ProviderName = p.Name
+		cfg.BaseURL = p.BaseURL
+		cfg.Model = p.Model
+		cfg.APIKey = p.APIKey
+		cfg.Protocol = strings.ToLower(strings.TrimSpace(p.Protocol))
+		if cfg.Protocol == "" {
+			cfg.Protocol = llmProtocolOpenAI
+		}
+		cfg.ReasoningEffort = p.ReasoningEffort
 	}
 	prompt, _, err := a.store.GetSetting(ctx, store.SettingSystemPrompt)
 	if err != nil {
@@ -454,11 +519,10 @@ func (a *api) readLLMConfig(ctx context.Context) (llmConfig, error) {
 	if err != nil {
 		return llmConfig{}, err
 	}
-	return llmConfig{
-		BaseURL: base, Model: model, APIKey: key,
-		Protocol: protocol, ReasoningEffort: effort, SystemPrompt: prompt,
-		PasswordSet: a.passwordSet, CLILanguage: storedCLILanguage(cliLanguage),
-	}, nil
+	cfg.SystemPrompt = prompt
+	cfg.PasswordSet = a.passwordSet
+	cfg.CLILanguage = storedCLILanguage(cliLanguage)
+	return cfg, nil
 }
 
 func configResponseOf(cfg llmConfig, budget contextBudget) wire.ConfigResponse {
@@ -469,6 +533,7 @@ func configResponseOf(cfg llmConfig, budget contextBudget) wire.ConfigResponse {
 		ContextLimitTokens: budget.ContextLimitTokens, CompactAfterTokens: budget.CompactAfterTokens,
 		KeepRecentMessages: budget.KeepRecentMessages, SendReasoning: budget.SendReasoning, Streaming: budget.Streaming, PasswordSet: cfg.PasswordSet,
 		CLILanguage: cfg.CLILanguage,
+		Providers:   cfg.Providers, ActiveProviderID: cfg.ActiveProviderID,
 	}
 }
 
@@ -511,7 +576,8 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	languageOnly := in.CLILanguage != nil && in.BaseURL == "" && in.Model == "" &&
 		in.APIKey == "" && in.Protocol == "" && in.ReasoningEffort == nil &&
 		in.SystemPrompt == nil && in.ContextLimitTokens == nil && in.CompactAfterTokens == nil &&
-		in.KeepRecentMessages == nil && in.SendReasoning == nil && in.Streaming == nil
+		in.KeepRecentMessages == nil && in.SendReasoning == nil && in.Streaming == nil &&
+		in.ProviderName == nil
 	if languageOnly {
 		cliLanguage, ok := canonicalCLILanguageInput(*in.CLILanguage)
 		if !ok {
@@ -547,25 +613,6 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeFailure(w, err)
 		return
-	}
-	protocol := existing.Protocol
-	if p := strings.ToLower(strings.TrimSpace(in.Protocol)); p != "" {
-		if !validLLMProtocol(p) {
-			writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "protocol must be openai, anthropic or gemini"))
-			return
-		}
-		protocol = p
-	}
-	effort := existing.ReasoningEffort
-	effortChanged := false
-	if in.ReasoningEffort != nil {
-		candidate := strings.ToLower(strings.TrimSpace(*in.ReasoningEffort))
-		if !validReasoningEffort(candidate) {
-			writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "reasoning_effort must be empty, low, medium or high"))
-			return
-		}
-		effort = candidate
-		effortChanged = true
 	}
 	systemPrompt := existing.SystemPrompt
 	if in.SystemPrompt != nil {
@@ -619,29 +666,16 @@ func (a *api) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid context settings: %v", err))
 		return
 	}
-	// All validation passed; apply the update.
-	for _, kv := range []struct{ key, value string }{
-		{store.SettingLLMBaseURL, in.BaseURL},
-		{store.SettingLLMModel, in.Model},
-		{store.SettingLLMProtocol, protocol},
-		{settingCLILanguage, cliLanguage},
-	} {
-		if err := a.store.SetSetting(ctx, kv.key, kv.value); err != nil {
-			writeFailure(w, err)
-			return
-		}
+	// All validation passed. Applying the provider update also validates
+	// protocol/reasoning_effort before writing anything, so a rejected value
+	// leaves both the provider list and the global settings untouched.
+	if err := a.applyConfigUpdateToProviders(ctx, in); err != nil {
+		writeFailure(w, err)
+		return
 	}
-	if in.APIKey != "" {
-		if err := a.store.SetSetting(ctx, store.SettingLLMAPIKey, in.APIKey); err != nil {
-			writeFailure(w, err)
-			return
-		}
-	}
-	if effortChanged {
-		if err := a.store.SetSetting(ctx, store.SettingLLMReasoningEffort, effort); err != nil {
-			writeFailure(w, err)
-			return
-		}
+	if err := a.store.SetSetting(ctx, settingCLILanguage, cliLanguage); err != nil {
+		writeFailure(w, err)
+		return
 	}
 	if in.SystemPrompt != nil {
 		if err := a.store.SetSetting(ctx, store.SettingSystemPrompt, systemPrompt); err != nil {

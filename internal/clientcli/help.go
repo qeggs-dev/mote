@@ -56,6 +56,7 @@ var helpCatalogKeys = []struct {
 	{helpRowSection, "help.section.commands.left", "help.section.commands.desc"},
 	{helpRowNote, "help.note.commands1", ""},
 	{helpRowNote, "help.note.commands2", ""},
+	{helpRowNote, "help.note.config", ""},
 	{helpRowNote, "help.note.commands3", ""},
 	{helpRowNote, "help.note.paging", ""},
 	{helpRowNote, "help.note.chos", ""},

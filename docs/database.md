@@ -60,7 +60,7 @@ BEGIN
 END;
 ```
 
-- `settings`：`llm.base_url`、`llm.model`、`llm.api_key`、`llm.protocol`、`llm.reasoning_effort`、`system.prompt`、`llm.model_context_profiles`、`workspace.sandbox`（阶段 12B，JSON `{mode:"workspace",root}` 或 `{mode:"none"}`：持久化的 Workspace 沙盒同意结果）。未设置 Host 密码时为明文；设置密码并锁定/正常退出后整个数据库文件加密（见 [security.md](security.md)）。
+- `settings`：`llm.providers`（阶段 42+，JSON 数组：多供应商 profile `{id,name,protocol,base_url,model,api_key,reasoning_effort}`）、`llm.active_provider_id`、`llm.base_url`、`llm.model`、`llm.api_key`、`llm.protocol`、`llm.reasoning_effort`（后五项为 active provider 的兼容镜像，读取旧单配置时自动迁移成 id=`default` 的 profile）、`system.prompt`、`llm.model_context_profiles`、`cli.language`、`workspace.sandbox`（阶段 12B，JSON `{mode:"workspace",root}` 或 `{mode:"none"}`：持久化的 Workspace 沙盒同意结果）。未设置 Host 密码时为明文；设置密码并锁定/正常退出后整个数据库文件加密（见 [security.md](security.md)）。
 - `sessions.id` 形如 `ses_<24 hex>`；`session_log` 是完整的 append-only 会话日志（推理、工具调用/结果与模型可见消息都在其中），详见 [session-log.md](session-log.md)。
 - 时间戳为 UTC RFC3339Nano 文本；`Store.AppendLog` 在同一事务中插入一行并更新 `sessions.updated_at`。`Store.UpdateSessionTitle`（`RenameSession` 为兼容别名）以同一 `nowStamp` 格式更新 `sessions.title` 与 `sessions.updated_at`：标题 trim 后须非空、单行无控制字符、≤120 rune，否则 `BAD_REQUEST`；不存在的 session 返回 `NOT_FOUND`。没有修改或删除单条日志的 API（数据库触发器拒绝 UPDATE）；删除整个 session 会级联删除其日志。
 - 旧的 `messages` 表已由 schema v3 移除；模型上下文由 `ListModelMessages` 从日志投影得到。

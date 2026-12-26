@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -63,6 +64,24 @@ type fakeHost struct {
 	approvals       map[string]*wire.ApprovalRequest
 	// webuiURL is the in-memory WebUI registration served by /api/v1/webui.
 	webuiURL string
+
+	// Multi-provider state. baseURL/model/apiKey/protocol/reasoningEffort above
+	// mirror the active provider so the legacy config assertions keep working.
+	providers        []fakeProvider
+	activeProviderID string
+	nextProviderID   int
+}
+
+// fakeProvider is one stored provider profile on the in-memory fake Host. The
+// APIKey never leaves the fake Host; responses only carry api_key_set.
+type fakeProvider struct {
+	ID              string
+	Name            string
+	Protocol        string
+	BaseURL         string
+	Model           string
+	APIKey          string
+	ReasoningEffort string
 }
 
 type fakeModelContext struct {
@@ -101,6 +120,14 @@ func newFakeHost(t *testing.T) *fakeHost {
 		nextID:      1,
 		errors:      map[string]*failure.Error{},
 	}
+	// The legacy single configuration is migrated to the reserved `default`
+	// provider, matching the Host migration contract.
+	f.providers = []fakeProvider{{
+		ID: "default", Name: "Default", Protocol: f.protocol, BaseURL: f.baseURL,
+		Model: f.model, APIKey: f.apiKey, ReasoningEffort: f.reasoningEffort,
+	}}
+	f.activeProviderID = "default"
+	f.nextProviderID = 1
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serveHTTP))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -178,6 +205,101 @@ func (f *fakeHost) configRuntimeSnapshot() (protocol, reasoningEffort, systemPro
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.protocol, f.reasoningEffort, f.systemPrompt, f.password != ""
+}
+
+// activeProviderLocked returns a pointer to the active provider, or nil.
+func (f *fakeHost) activeProviderLocked() *fakeProvider {
+	for i := range f.providers {
+		if f.providers[i].ID == f.activeProviderID {
+			return &f.providers[i]
+		}
+	}
+	return nil
+}
+
+// publicProvidersLocked builds the redacted wire view (never includes APIKey).
+func (f *fakeHost) publicProvidersLocked() []wire.LLMProvider {
+	out := make([]wire.LLMProvider, 0, len(f.providers))
+	for _, p := range f.providers {
+		out = append(out, wire.LLMProvider{
+			ID: p.ID, Name: p.Name, Protocol: p.Protocol, BaseURL: p.BaseURL, Model: p.Model,
+			APIKeySet: p.APIKey != "", ReasoningEffort: p.ReasoningEffort, Active: p.ID == f.activeProviderID,
+		})
+	}
+	return out
+}
+
+func (f *fakeHost) publicProvider(p fakeProvider) wire.LLMProvider {
+	return wire.LLMProvider{
+		ID: p.ID, Name: p.Name, Protocol: p.Protocol, BaseURL: p.BaseURL, Model: p.Model,
+		APIKeySet: p.APIKey != "", ReasoningEffort: p.ReasoningEffort, Active: p.ID == f.activeProviderID,
+	}
+}
+
+// mirrorActiveProviderLocked copies the active profile into the legacy fields
+// read by the config handlers and existing tests.
+func (f *fakeHost) mirrorActiveProviderLocked() {
+	if p := f.activeProviderLocked(); p != nil {
+		f.baseURL, f.model, f.apiKey, f.protocol, f.reasoningEffort = p.BaseURL, p.Model, p.APIKey, p.Protocol, p.ReasoningEffort
+		return
+	}
+	f.baseURL, f.model, f.apiKey, f.protocol, f.reasoningEffort = "", "", "", "openai", ""
+}
+
+func (f *fakeHost) providerIndexLocked(id string) int {
+	for i := range f.providers {
+		if f.providers[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (f *fakeHost) providerNameTakenLocked(name, exceptID string) bool {
+	for _, p := range f.providers {
+		if p.ID != exceptID && strings.EqualFold(p.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// addFakeProvider seeds a provider directly, bypassing HTTP, for tests that
+// need several profiles. An empty ID gets the next generated value.
+func (f *fakeHost) addFakeProvider(p fakeProvider, activate bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p.ID == "" {
+		p.ID = fmt.Sprintf("p_%d", f.nextProviderID)
+		f.nextProviderID++
+	}
+	if p.Protocol == "" {
+		p.Protocol = "openai"
+	}
+	f.providers = append(f.providers, p)
+	if activate || f.activeProviderID == "" {
+		f.activeProviderID = p.ID
+		f.mirrorActiveProviderLocked()
+	}
+}
+
+// deleteFakeProvider removes a provider by id (test helper, no HTTP).
+func (f *fakeHost) deleteFakeProvider(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	idx := f.providerIndexLocked(id)
+	if idx < 0 {
+		return
+	}
+	f.providers = append(f.providers[:idx], f.providers[idx+1:]...)
+	if f.activeProviderID == id {
+		if len(f.providers) > 0 {
+			f.activeProviderID = f.providers[0].ID
+		} else {
+			f.activeProviderID = ""
+		}
+	}
+	f.mirrorActiveProviderLocked()
 }
 
 func (f *fakeHost) setActiveTurn(id string, active bool) {
@@ -266,6 +388,7 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			ContextLimitTokens: ctx.ContextLimitTokens, CompactAfterTokens: ctx.CompactAfterTokens,
 			KeepRecentMessages: ctx.KeepRecentMessages, SendReasoning: ctx.SendReasoning, Streaming: ctx.Streaming,
 			PasswordSet: f.password != "", CLILanguage: f.cliLanguage,
+			Providers: f.publicProvidersLocked(), ActiveProviderID: f.activeProviderID,
 		}
 		f.mu.Unlock()
 		writeTestJSON(w, http.StatusOK, cfg)
@@ -315,17 +438,53 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			in.CLILanguage = &canonical
 		}
 		f.mu.Lock()
-		f.baseURL = in.BaseURL
-		f.model = in.Model
-		if in.APIKey != "" {
-			f.apiKey = in.APIKey
+		var newName string
+		if in.ProviderName != nil {
+			newName = strings.TrimSpace(*in.ProviderName)
+			if newName == "" || len([]rune(newName)) > 80 {
+				f.mu.Unlock()
+				writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "provider name must be 1-80 characters"))
+				return
+			}
+			if f.providerNameTakenLocked(newName, f.activeProviderID) {
+				f.mu.Unlock()
+				writeTestError(w, http.StatusConflict, failure.New(failure.Conflict, "a provider named %q already exists", newName))
+				return
+			}
 		}
-		if in.Protocol != "" {
-			f.protocol = in.Protocol
+		active := f.activeProviderLocked()
+		if active == nil {
+			name := newName
+			if name == "" {
+				name = "Default"
+			}
+			proto := in.Protocol
+			if proto == "" {
+				proto = "openai"
+			}
+			p := fakeProvider{ID: "default", Name: name, Protocol: proto, BaseURL: in.BaseURL, Model: in.Model, APIKey: in.APIKey}
+			if in.ReasoningEffort != nil {
+				p.ReasoningEffort = *in.ReasoningEffort
+			}
+			f.providers = append(f.providers, p)
+			f.activeProviderID = "default"
+		} else {
+			active.BaseURL = in.BaseURL
+			active.Model = in.Model
+			if in.APIKey != "" {
+				active.APIKey = in.APIKey
+			}
+			if in.Protocol != "" {
+				active.Protocol = in.Protocol
+			}
+			if in.ReasoningEffort != nil {
+				active.ReasoningEffort = *in.ReasoningEffort
+			}
+			if newName != "" {
+				active.Name = newName
+			}
 		}
-		if in.ReasoningEffort != nil {
-			f.reasoningEffort = *in.ReasoningEffort
-		}
+		f.mirrorActiveProviderLocked()
 		if in.SystemPrompt != nil {
 			f.systemPrompt = *in.SystemPrompt
 		}
@@ -366,9 +525,12 @@ func (f *fakeHost) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			ContextLimitTokens: ctx.ContextLimitTokens, CompactAfterTokens: ctx.CompactAfterTokens,
 			KeepRecentMessages: ctx.KeepRecentMessages, SendReasoning: ctx.SendReasoning, Streaming: ctx.Streaming,
 			PasswordSet: f.password != "", CLILanguage: f.cliLanguage,
+			Providers: f.publicProvidersLocked(), ActiveProviderID: f.activeProviderID,
 		}
 		f.mu.Unlock()
 		writeTestJSON(w, http.StatusOK, cfg)
+	case strings.HasPrefix(path, "/api/v1/providers"):
+		f.serveProviders(w, r, bodyBytes)
 	case r.Method == http.MethodPost && path == "/api/v1/config/models":
 		var in wire.ModelListRequest
 		if err := json.Unmarshal(bodyBytes, &in); err != nil {
@@ -713,6 +875,179 @@ func testSessionActionPath(path, action string) (string, bool) {
 	}
 	id, tail, ok := strings.Cut(rest, "/")
 	return id, ok && id != "" && tail == action
+}
+
+func normalizeFakeProviderRequest(in wire.ProviderRequest) wire.ProviderRequest {
+	in.Name = strings.TrimSpace(in.Name)
+	in.Protocol = strings.ToLower(strings.TrimSpace(in.Protocol))
+	if in.Protocol == "" {
+		in.Protocol = "openai"
+	}
+	in.BaseURL = strings.TrimSpace(in.BaseURL)
+	in.Model = strings.TrimSpace(in.Model)
+	in.ReasoningEffort = strings.TrimSpace(in.ReasoningEffort)
+	return in
+}
+
+func validateFakeProviderRequest(in wire.ProviderRequest) *failure.Error {
+	if n := len([]rune(in.Name)); n < 1 || n > 80 {
+		return failure.New(failure.BadRequest, "name must be 1-80 characters")
+	}
+	switch in.Protocol {
+	case "openai", "anthropic", "gemini":
+	default:
+		return failure.New(failure.BadRequest, "protocol must be openai, anthropic or gemini")
+	}
+	u, err := url.Parse(in.BaseURL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return failure.New(failure.BadRequest, "base_url must be a valid http(s) URL")
+	}
+	if in.Model == "" {
+		return failure.New(failure.BadRequest, "model is required")
+	}
+	switch in.ReasoningEffort {
+	case "", "low", "medium", "high":
+	default:
+		return failure.New(failure.BadRequest, "reasoning_effort must be empty, low, medium or high")
+	}
+	return nil
+}
+
+// serveProviders implements the Host /api/v1/providers* contract in memory.
+// The in-memory fake never serializes a stored API key.
+func (f *fakeHost) serveProviders(w http.ResponseWriter, r *http.Request, body []byte) {
+	if r.URL.Path == "/api/v1/providers" {
+		switch r.Method {
+		case http.MethodGet:
+			f.mu.Lock()
+			out := wire.ProviderListResponse{Providers: f.publicProvidersLocked(), ActiveProviderID: f.activeProviderID}
+			f.mu.Unlock()
+			writeTestJSON(w, http.StatusOK, out)
+		case http.MethodPost:
+			var in wire.ProviderRequest
+			if err := json.Unmarshal(body, &in); err != nil {
+				writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid JSON request body"))
+				return
+			}
+			in = normalizeFakeProviderRequest(in)
+			if ferr := validateFakeProviderRequest(in); ferr != nil {
+				writeTestError(w, http.StatusBadRequest, ferr)
+				return
+			}
+			f.mu.Lock()
+			if f.providerNameTakenLocked(in.Name, "") {
+				f.mu.Unlock()
+				writeTestError(w, http.StatusConflict, failure.New(failure.Conflict, "a provider named %q already exists", in.Name))
+				return
+			}
+			id := fmt.Sprintf("p_%d", f.nextProviderID)
+			f.nextProviderID++
+			p := fakeProvider{ID: id, Name: in.Name, Protocol: in.Protocol, BaseURL: in.BaseURL, Model: in.Model, APIKey: in.APIKey, ReasoningEffort: in.ReasoningEffort}
+			f.providers = append(f.providers, p)
+			if in.Activate || f.activeProviderID == "" {
+				f.activeProviderID = id
+				f.mirrorActiveProviderLocked()
+			}
+			resp := wire.ProviderResponse{Provider: f.publicProvider(p), Providers: f.publicProvidersLocked(), ActiveProviderID: f.activeProviderID}
+			resp.Provider.Active = resp.Provider.ID == f.activeProviderID
+			f.mu.Unlock()
+			writeTestJSON(w, http.StatusCreated, resp)
+		default:
+			writeTestError(w, http.StatusMethodNotAllowed, failure.New(failure.MethodNotAllowed, "method not allowed"))
+		}
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/providers/")
+	idPart, action, hasAction := strings.Cut(rest, "/")
+	id, err := url.PathUnescape(idPart)
+	if err != nil || id == "" || (hasAction && action != "activate") {
+		writeTestError(w, http.StatusNotFound, failure.New(failure.NotFound, "no such endpoint: %s", r.URL.Path))
+		return
+	}
+	if hasAction {
+		if r.Method != http.MethodPost {
+			writeTestError(w, http.StatusMethodNotAllowed, failure.New(failure.MethodNotAllowed, "method not allowed"))
+			return
+		}
+		f.mu.Lock()
+		idx := f.providerIndexLocked(id)
+		if idx < 0 {
+			f.mu.Unlock()
+			writeTestError(w, http.StatusNotFound, failure.New(failure.NotFound, "provider not found: %s", id))
+			return
+		}
+		f.activeProviderID = id
+		f.mirrorActiveProviderLocked()
+		p := f.providers[idx]
+		resp := wire.ProviderResponse{Provider: f.publicProvider(p), Providers: f.publicProvidersLocked(), ActiveProviderID: f.activeProviderID}
+		f.mu.Unlock()
+		writeTestJSON(w, http.StatusOK, resp)
+		return
+	}
+	switch r.Method {
+	case http.MethodPut:
+		var in wire.ProviderRequest
+		if err := json.Unmarshal(body, &in); err != nil {
+			writeTestError(w, http.StatusBadRequest, failure.New(failure.BadRequest, "invalid JSON request body"))
+			return
+		}
+		in = normalizeFakeProviderRequest(in)
+		if ferr := validateFakeProviderRequest(in); ferr != nil {
+			writeTestError(w, http.StatusBadRequest, ferr)
+			return
+		}
+		f.mu.Lock()
+		idx := f.providerIndexLocked(id)
+		if idx < 0 {
+			f.mu.Unlock()
+			writeTestError(w, http.StatusNotFound, failure.New(failure.NotFound, "provider not found: %s", id))
+			return
+		}
+		if f.providerNameTakenLocked(in.Name, id) {
+			f.mu.Unlock()
+			writeTestError(w, http.StatusConflict, failure.New(failure.Conflict, "a provider named %q already exists", in.Name))
+			return
+		}
+		p := &f.providers[idx]
+		p.Name = in.Name
+		p.Protocol = in.Protocol
+		p.BaseURL = in.BaseURL
+		p.Model = in.Model
+		p.ReasoningEffort = in.ReasoningEffort
+		if in.ClearAPIKey {
+			p.APIKey = ""
+		} else if in.APIKey != "" {
+			p.APIKey = in.APIKey
+		}
+		f.mirrorActiveProviderLocked()
+		stored := *p
+		resp := wire.ProviderResponse{Provider: f.publicProvider(stored), Providers: f.publicProvidersLocked(), ActiveProviderID: f.activeProviderID}
+		f.mu.Unlock()
+		writeTestJSON(w, http.StatusOK, resp)
+	case http.MethodDelete:
+		f.mu.Lock()
+		idx := f.providerIndexLocked(id)
+		if idx < 0 {
+			f.mu.Unlock()
+			writeTestError(w, http.StatusNotFound, failure.New(failure.NotFound, "provider not found: %s", id))
+			return
+		}
+		wasActive := f.activeProviderID == id
+		f.providers = append(f.providers[:idx], f.providers[idx+1:]...)
+		if wasActive {
+			if len(f.providers) > 0 {
+				f.activeProviderID = f.providers[0].ID
+			} else {
+				f.activeProviderID = ""
+			}
+		}
+		f.mirrorActiveProviderLocked()
+		resp := wire.ProviderListResponse{Providers: f.publicProvidersLocked(), ActiveProviderID: f.activeProviderID}
+		f.mu.Unlock()
+		writeTestJSON(w, http.StatusOK, resp)
+	default:
+		writeTestError(w, http.StatusMethodNotAllowed, failure.New(failure.MethodNotAllowed, "method not allowed"))
+	}
 }
 
 func writeTestJSON(w http.ResponseWriter, status int, v any) {

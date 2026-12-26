@@ -3,7 +3,6 @@ package clientcli
 import (
 	"context"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +14,7 @@ import (
 
 // helpText is the English /help body, kept for tests and default callers. The
 // command uses translate(r.lang, "cmd.help") so each locale gets its own text.
-var helpText = translate(DefaultLanguage, "cmd.help")
+var helpText = translate(DefaultLanguage, "cmd.help") + translate(DefaultLanguage, "cmd.config.help")
 
 // splitCommandLine returns the lower-cased command name and its argument
 // text. It is shared by the classic command dispatcher and the TUI command
@@ -39,6 +38,7 @@ func (r *repl) command(line string) (quit bool, err error) {
 	switch cmd {
 	case "/help":
 		fmt.Fprint(r.out, r.t("cmd.help"))
+		fmt.Fprint(r.out, r.t("cmd.config.help"))
 		return false, nil
 	case "/status":
 		st, err := r.api.Status(r.ctx)
@@ -118,114 +118,6 @@ func (r *repl) web() error {
 	}
 	fmt.Fprintf(r.out, r.t("cmd.web.url")+"\n", web.URL)
 	return nil
-}
-
-func (r *repl) config(rest string) error {
-	fields := strings.Fields(rest)
-	if len(fields) == 0 || strings.EqualFold(fields[0], "show") {
-		if len(fields) > 1 {
-			return failure.New(failure.Usage, "%s", r.t("cmd.configUsage"))
-		}
-		cfg, err := r.api.GetConfig(r.ctx)
-		if err != nil {
-			return err
-		}
-		printConfig(r.lang, r.out, cfg)
-		return nil
-	}
-	if !strings.EqualFold(fields[0], "set") {
-		return failure.New(failure.Usage, "%s", r.t("cmd.configUsage"))
-	}
-	args := fields[1:]
-	if len(args) == 0 {
-		return failure.New(failure.Usage, "%s", r.t("cmd.config.missingFields", r.t("cmd.configUsage")))
-	}
-	cur, err := r.api.GetConfig(r.ctx)
-	if err != nil {
-		return err
-	}
-	change := wire.ConfigUpdateRequest{BaseURL: cur.BaseURL, Model: cur.Model}
-	secret := ""
-	languageOnly := false
-	if len(args) == 2 && isConfigField(args[0]) {
-		switch strings.ToLower(args[0]) {
-		case "base_url":
-			change.BaseURL = args[1]
-		case "model":
-			change.Model = args[1]
-		case "api_key":
-			change.APIKey = args[1]
-			secret = args[1]
-		case "streaming":
-			flag, parseErr := strconv.ParseBool(strings.ToLower(args[1]))
-			if parseErr != nil {
-				return failure.New(failure.Usage, "%s", r.t("cmd.config.streamingBool"))
-			}
-			change.Streaming = &flag
-		case "language":
-			code, valid := NormalizeLanguage(args[1])
-			if !valid {
-				return failure.New(failure.Usage, "%s", r.t("cmd.config.invalidLanguage", args[1], LanguageList()))
-			}
-			change.CLILanguage = &code
-			// The Host accepts a language-only update without base_url/model, so
-			// the CLI language can be set before any endpoint is configured.
-			languageOnly = true
-		}
-	} else if len(args) == 2 || len(args) == 3 {
-		change.BaseURL, change.Model = args[0], args[1]
-		if len(args) == 3 {
-			change.APIKey = args[2]
-			secret = args[2]
-		}
-	} else if len(args) == 1 {
-		if isConfigField(args[0]) {
-			name := strings.ToLower(args[0])
-			return failure.New(failure.Usage, "%s", r.t("cmd.config.missingValue", name, name))
-		}
-		return failure.New(failure.Usage, "%s", r.t("cmd.config.missingModel"))
-	} else {
-		return failure.New(failure.Usage, "%s", r.t("cmd.configUsage"))
-	}
-	if !languageOnly && (change.BaseURL == "" || change.Model == "") {
-		missing := "base_url"
-		if change.BaseURL != "" {
-			missing = "model"
-		}
-		return failure.New(failure.Usage, "%s", r.t("cmd.config.missingField", missing))
-	}
-	cfg, err := r.api.UpdateConfig(r.ctx, change)
-	if err != nil {
-		return redactSecret(err, secret)
-	}
-	r.streaming = cfg.Streaming
-	printConfig(r.lang, r.out, cfg)
-	return nil
-}
-
-func isConfigField(s string) bool {
-	switch strings.ToLower(s) {
-	case "base_url", "model", "api_key", "streaming", "language":
-		return true
-	}
-	return false
-}
-
-// redactSecret defensively keeps a submitted API key out of error text even
-// when a Host or proxy echoes the request body back in its error message.
-func redactSecret(err error, secret string) error {
-	if err == nil || secret == "" {
-		return err
-	}
-	fe := failure.As(err)
-	if fe == nil || !strings.Contains(fe.Message, secret) {
-		return err
-	}
-	return failure.New(fe.Code, "%s", strings.ReplaceAll(fe.Message, secret, "[redacted]"))
-}
-
-func printConfig(lang string, w io.Writer, cfg wire.ConfigResponse) {
-	fmt.Fprintf(w, translate(lang, "cmd.config.print"), cfg.BaseURL, cfg.Model, cfg.APIKeySet, cfg.Streaming, languageOrDefault(cfg.CLILanguage))
 }
 
 // sessionPageSize is the fixed number of sessions shown on one /sessions page.

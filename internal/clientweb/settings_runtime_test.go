@@ -400,6 +400,14 @@ function makeService(opts) {
     routes: {}
   };
   if (opts.config) { Object.assign(svc.config, opts.config); }
+  svc.providers = [
+    { id: 'p1', name: 'Primary', protocol: svc.config.protocol || 'openai', base_url: svc.config.base_url, model: svc.config.model, api_key: svc.config.api_key_set === false ? '' : 'sk-provider-primary-secret', reasoning_effort: svc.config.reasoning_effort || '' },
+    { id: 'p2', name: 'Backup', protocol: 'openai', base_url: 'https://backup.example.test/v1', model: 'model-b', api_key: 'sk-provider-backup-secret', reasoning_effort: 'low' }
+  ];
+  svc.activeProviderId = 'p1';
+  svc.nextProviderSeq = 3;
+  if (opts.providers) { svc.providers = opts.providers; }
+  if (opts.activeProviderId !== undefined) { svc.activeProviderId = opts.activeProviderId; }
   if (opts.sessions) { svc.sessions = opts.sessions; }
   if (opts.entries) { svc.entries = opts.entries; }
   function lockedErr() { return { status: 423, body: { error: { code: 'HOST_LOCKED', message: 'host is locked' } } }; }
@@ -409,10 +417,78 @@ function makeService(opts) {
   function effectiveContext(model) {
     return copy(Object.prototype.hasOwnProperty.call(svc.contexts, model) ? svc.contexts[model] : defaultContextValues());
   }
+  function activeProvider() {
+    for (let i = 0; i < svc.providers.length; i++) {
+      if (svc.providers[i].id === svc.activeProviderId) { return svc.providers[i]; }
+    }
+    return null;
+  }
+  function providerById(id) {
+    for (let i = 0; i < svc.providers.length; i++) {
+      if (svc.providers[i].id === id) { return svc.providers[i]; }
+    }
+    return null;
+  }
+  function providerNameTaken(name, exceptId) {
+    const lower = String(name).toLowerCase();
+    for (let i = 0; i < svc.providers.length; i++) {
+      const p = svc.providers[i];
+      if (p.id !== exceptId && String(p.name).toLowerCase() === lower) { return true; }
+    }
+    return false;
+  }
+  function publicProvider(pr) {
+    return { id: pr.id, name: pr.name, protocol: pr.protocol, base_url: pr.base_url, model: pr.model, api_key_set: !!pr.api_key, reasoning_effort: pr.reasoning_effort || '', active: pr.id === svc.activeProviderId };
+  }
+  function providersBody() {
+    return svc.providers.map(function (pr) { return publicProvider(pr); });
+  }
+  function syncConfigFromActive() {
+    const ap = activeProvider();
+    if (!ap) {
+      svc.config.base_url = '';
+      svc.config.model = '';
+      svc.config.protocol = 'openai';
+      svc.config.reasoning_effort = '';
+      svc.config.api_key_set = false;
+      return;
+    }
+    svc.config.base_url = ap.base_url;
+    svc.config.model = ap.model;
+    svc.config.protocol = ap.protocol;
+    svc.config.reasoning_effort = ap.reasoning_effort || '';
+    svc.config.api_key_set = !!ap.api_key;
+  }
+  function validateProviderRequest(b) {
+    b = b || {};
+    const name = String(b.name === undefined || b.name === null ? '' : b.name).trim();
+    if (!name || name.length > 80) { return { error: 'provider name must be 1-80 characters' }; }
+    const protocol = String(b.protocol === undefined || b.protocol === null ? '' : b.protocol).trim().toLowerCase() || 'openai';
+    if (['openai', 'anthropic', 'gemini'].indexOf(protocol) === -1) { return { error: 'protocol must be openai, anthropic or gemini' }; }
+    const baseURL = String(b.base_url === undefined || b.base_url === null ? '' : b.base_url).trim();
+    let parsed = null;
+    try { parsed = new URL(baseURL); } catch (err) { parsed = null; }
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.host) { return { error: 'base_url must be a valid http(s) URL' }; }
+    const model = String(b.model === undefined || b.model === null ? '' : b.model).trim();
+    if (!model) { return { error: 'model is required' }; }
+    const reasoning = String(b.reasoning_effort === undefined || b.reasoning_effort === null ? '' : b.reasoning_effort).trim();
+    if (['', 'low', 'medium', 'high'].indexOf(reasoning) === -1) { return { error: 'reasoning_effort must be empty, low, medium or high' }; }
+    return { error: null, name: name, protocol: protocol, base_url: baseURL, model: model, reasoning_effort: reasoning, api_key: String(b.api_key || '') };
+  }
   function configBody() {
     const cfg = copy(svc.config);
+    const ap = activeProvider();
+    if (ap) {
+      cfg.base_url = ap.base_url;
+      cfg.model = ap.model;
+      cfg.protocol = ap.protocol;
+      cfg.reasoning_effort = ap.reasoning_effort || '';
+      cfg.api_key_set = !!ap.api_key;
+    }
     cfg.password_set = svc.password !== '';
-    Object.assign(cfg, effectiveContext(svc.config.model));
+    cfg.providers = providersBody();
+    cfg.active_provider_id = svc.activeProviderId || '';
+    Object.assign(cfg, effectiveContext(cfg.model));
     return cfg;
   }
   svc.routes = {
@@ -423,14 +499,44 @@ function makeService(opts) {
     'PUT /api/ui/config': function (call) {
       if (svc.locked) { return lockedErr(); }
       const b = call.body || {};
-      svc.config.base_url = b.base_url;
-      svc.config.model = b.model;
-      if (typeof b.protocol === 'string' && b.protocol !== '') { svc.config.protocol = b.protocol; }
+      const baseURL = String(b.base_url === undefined || b.base_url === null ? '' : b.base_url).trim();
+      const model = String(b.model === undefined || b.model === null ? '' : b.model).trim();
+      if (baseURL === '' || model === '') {
+        return { status: 400, body: { error: { code: 'BAD_REQUEST', message: 'base_url and model are required' } } };
+      }
+      if (b.protocol !== undefined && b.protocol !== '' && ['openai', 'anthropic', 'gemini'].indexOf(b.protocol) === -1) {
+        return { status: 400, body: { error: { code: 'BAD_REQUEST', message: 'unsupported protocol' } } };
+      }
+      if (b.reasoning_effort !== undefined && b.reasoning_effort !== null && ['', 'low', 'medium', 'high'].indexOf(b.reasoning_effort) === -1) {
+        return { status: 400, body: { error: { code: 'BAD_REQUEST', message: 'invalid reasoning_effort' } } };
+      }
+      let newName = '';
+      if (b.provider_name !== undefined && b.provider_name !== null) {
+        newName = String(b.provider_name).trim();
+        if (newName === '' || newName.length > 80) {
+          return { status: 400, body: { error: { code: 'BAD_REQUEST', message: 'provider name must be 1-80 characters' } } };
+        }
+        if (providerNameTaken(newName, svc.activeProviderId)) {
+          return { status: 409, body: { error: { code: 'CONFLICT', message: 'provider name already exists' } } };
+        }
+      }
+      let ap = activeProvider();
+      if (!ap) {
+        ap = { id: 'default', name: newName || 'Default', protocol: (typeof b.protocol === 'string' && b.protocol !== '') ? b.protocol : 'openai', base_url: baseURL, model: model, api_key: b.api_key || '', reasoning_effort: b.reasoning_effort || '' };
+        svc.providers.push(ap);
+        svc.activeProviderId = 'default';
+      } else {
+        ap.base_url = baseURL;
+        ap.model = model;
+        if (typeof b.protocol === 'string' && b.protocol !== '') { ap.protocol = b.protocol; }
+        if (b.reasoning_effort !== undefined && b.reasoning_effort !== null) { ap.reasoning_effort = b.reasoning_effort; }
+        if (b.api_key) { ap.api_key = b.api_key; }
+        if (newName !== '') { ap.name = newName; }
+      }
       if (typeof b.cli_language === 'string') { svc.config.cli_language = b.cli_language; }
-      if (b.reasoning_effort !== undefined && b.reasoning_effort !== null) { svc.config.reasoning_effort = b.reasoning_effort; }
       if (b.system_prompt !== undefined && b.system_prompt !== null) { svc.config.system_prompt = b.system_prompt; }
-      if (b.api_key) { svc.config.api_key_set = true; }
-      const ctx = effectiveContext(b.model);
+      syncConfigFromActive();
+      const ctx = effectiveContext(model);
       if (b.context_limit_tokens !== undefined && b.context_limit_tokens !== null) { ctx.context_limit_tokens = b.context_limit_tokens; }
       if (b.compact_after_tokens !== undefined && b.compact_after_tokens !== null) {
         ctx.compact_after_tokens = b.compact_after_tokens === 0 ? Math.floor(ctx.context_limit_tokens * 0.75) : b.compact_after_tokens;
@@ -443,7 +549,7 @@ function makeService(opts) {
       if (ctx.compact_after_tokens > ctx.context_limit_tokens) {
         return { status: 400, body: { error: { code: 'BAD_REQUEST', message: 'compact_after_tokens exceeds context_limit_tokens' } } };
       }
-      svc.contexts[b.model] = ctx;
+      svc.contexts[model] = ctx;
       return { status: 200, body: configBody() };
     },
     'POST /api/ui/config/models': function (call) {
@@ -486,6 +592,71 @@ function makeService(opts) {
       }
       return { status: 401, body: { error: { code: 'UNAUTHORIZED', message: 'incorrect password' } } };
     }
+  };
+  svc.dynamicRoute = function (method, path, call) {
+    if (path === '/api/ui/providers') {
+      if (method === 'GET') {
+        if (svc.locked) { return lockedErr(); }
+        return { status: 200, body: { providers: providersBody(), active_provider_id: svc.activeProviderId || '' } };
+      }
+      if (method === 'POST') {
+        if (svc.locked) { return lockedErr(); }
+        const b = call.body || {};
+        const v = validateProviderRequest(b);
+        if (v.error) { return { status: 400, body: { error: { code: 'BAD_REQUEST', message: v.error } } }; }
+        if (providerNameTaken(v.name, '')) { return { status: 409, body: { error: { code: 'CONFLICT', message: 'provider name already exists' } } }; }
+        const pr = { id: 'p' + svc.nextProviderSeq, name: v.name, protocol: v.protocol, base_url: v.base_url, model: v.model, api_key: v.api_key, reasoning_effort: v.reasoning_effort };
+        svc.nextProviderSeq++;
+        svc.providers.push(pr);
+        if (b.activate === true || !svc.activeProviderId) { svc.activeProviderId = pr.id; syncConfigFromActive(); }
+        return { status: 201, body: { provider: publicProvider(pr), providers: providersBody(), active_provider_id: svc.activeProviderId } };
+      }
+      return { status: 405, body: { error: { code: 'METHOD_NOT_ALLOWED', message: 'method not allowed' } } };
+    }
+    let m = /^\/api\/ui\/providers\/([^/]+)\/activate$/.exec(path);
+    if (m) {
+      if (method !== 'POST') { return { status: 405, body: { error: { code: 'METHOD_NOT_ALLOWED', message: 'method not allowed' } } }; }
+      if (svc.locked) { return lockedErr(); }
+      const id = decodeURIComponent(m[1]);
+      const pr = providerById(id);
+      if (!pr) { return { status: 404, body: { error: { code: 'NOT_FOUND', message: 'provider not found' } } }; }
+      svc.activeProviderId = id;
+      syncConfigFromActive();
+      return { status: 200, body: { provider: publicProvider(pr), providers: providersBody(), active_provider_id: svc.activeProviderId } };
+    }
+    m = /^\/api\/ui\/providers\/([^/]+)$/.exec(path);
+    if (m) {
+      if (svc.locked) { return lockedErr(); }
+      const id = decodeURIComponent(m[1]);
+      const idx = svc.providers.findIndex(function (x) { return x.id === id; });
+      if (method === 'PUT') {
+        if (idx < 0) { return { status: 404, body: { error: { code: 'NOT_FOUND', message: 'provider not found' } } }; }
+        const b = call.body || {};
+        const v = validateProviderRequest(b);
+        if (v.error) { return { status: 400, body: { error: { code: 'BAD_REQUEST', message: v.error } } }; }
+        if (providerNameTaken(v.name, id)) { return { status: 409, body: { error: { code: 'CONFLICT', message: 'provider name already exists' } } }; }
+        const pr = svc.providers[idx];
+        pr.name = v.name;
+        pr.protocol = v.protocol;
+        pr.base_url = v.base_url;
+        pr.model = v.model;
+        pr.reasoning_effort = v.reasoning_effort;
+        if (b.clear_api_key === true) { pr.api_key = ''; }
+        else if (v.api_key !== '') { pr.api_key = v.api_key; }
+        syncConfigFromActive();
+        return { status: 200, body: { provider: publicProvider(pr), providers: providersBody(), active_provider_id: svc.activeProviderId } };
+      }
+      if (method === 'DELETE') {
+        if (idx < 0) { return { status: 404, body: { error: { code: 'NOT_FOUND', message: 'provider not found' } } }; }
+        const wasActive = svc.activeProviderId === id;
+        svc.providers.splice(idx, 1);
+        if (wasActive) { svc.activeProviderId = svc.providers.length > 0 ? svc.providers[0].id : ''; }
+        syncConfigFromActive();
+        return { status: 200, body: { providers: providersBody(), active_provider_id: svc.activeProviderId } };
+      }
+      return { status: 405, body: { error: { code: 'METHOD_NOT_ALLOWED', message: 'method not allowed' } } };
+    }
+    return null;
   };
   if (opts.routes) { Object.assign(svc.routes, opts.routes); }
   return svc;
@@ -584,8 +755,11 @@ function createEnv(svc, options) {
     svc.calls.push(call);
     const key = method + ' ' + path;
     const route = svc.routes[key];
-    if (!route) { return Promise.reject(new Error('unexpected fetch ' + key)); }
-    return Promise.resolve(route(call)).then(function (res) {
+    let result;
+    if (route) { result = route(call); }
+    else if (svc.dynamicRoute) { result = svc.dynamicRoute(method, path, call); }
+    if (result === undefined || result === null) { return Promise.reject(new Error('unexpected fetch ' + key)); }
+    return Promise.resolve(result).then(function (res) {
       if (!res || typeof res.status !== 'number') { throw new Error('bad mocked response for ' + key); }
       if (res.streamController) {
         const sc = res.streamController;
@@ -2899,6 +3073,300 @@ async function testQuoteInsertionDuringSendingSteer() {
   console.log('testQuoteInsertionDuringSendingSteer ok');
 }
 
+function findDeep(node, predicate) {
+  if (!node) { return null; }
+  if (predicate(node)) { return node; }
+  const kids = node.children || [];
+  for (let i = 0; i < kids.length; i++) {
+    const hit = findDeep(kids[i], predicate);
+    if (hit) { return hit; }
+  }
+  return null;
+}
+
+async function testProviderManagement() {
+  const svc = makeService();
+  const env = createEnv(svc);
+  await waitRounds();
+  const els = env.els;
+  const t = env.mote.t;
+  const providerPath = '/api/ui/providers';
+  const STORED_KEYS = ['sk-provider-primary-secret', 'sk-provider-backup-secret'];
+  function rows() { return els.configProvidersList.children || []; }
+  function rowOf(id) {
+    const list = rows();
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].getAttribute('data-provider-id') === id) { return list[i]; }
+    }
+    return null;
+  }
+  function actionOf(id, action) {
+    const row = rowOf(id);
+    if (!row) { return null; }
+    return findDeep(row, function (n) { return n.tagName === 'BUTTON' && n.getAttribute('data-action') === action; });
+  }
+  function providerNamed(name) {
+    const list = env.mote.state.providers || [];
+    for (let i = 0; i < list.length; i++) { if (list[i].name === name) { return list[i]; } }
+    return null;
+  }
+  function assertNoSecretLeak(extraSecrets) {
+    const secrets = STORED_KEYS.concat(extraSecrets || []);
+    const text = env.els.configPanel.textContent + ' ' + JSON.stringify(env.mote.state);
+    for (let i = 0; i < secrets.length; i++) {
+      assert.equal(text.indexOf(secrets[i]), -1, 'provider API key leaked into the DOM/state: ' + secrets[i]);
+    }
+    assert.equal(els.configApiKey.value, '', 'active API key input must stay empty');
+  }
+
+  // Startup loaded providers from GET /api/ui/config and rendered the list.
+  assert.equal(env.mote.state.providers.length, 2);
+  assert.equal(env.mote.state.activeProviderId, 'p1');
+  fire(els.configOpen, 'click');
+  await waitRounds();
+  assert.ok(countCalls(env, 'GET', providerPath) >= 1, 'openConfig must read GET /api/ui/providers');
+  assert.equal(rows().length, 2);
+  assert.equal(hasClass(rows()[0], 'provider-item'), true);
+  assert.equal(hasClass(rows()[0], 'active'), true);
+  assert.ok(rows()[0].textContent.indexOf('Primary') !== -1);
+  assert.ok(rows()[0].textContent.indexOf(t('config.providers.active_badge')) !== -1);
+  assert.equal(hasClass(rows()[1], 'active'), false);
+  assert.ok(rows()[1].textContent.indexOf('Backup') !== -1);
+  assert.ok(rows()[1].textContent.indexOf('model-b') !== -1);
+  assert.ok(rows()[1].textContent.indexOf('https://backup.example.test/v1') !== -1);
+  assert.equal(els.configProvidersEmpty.hidden, true);
+  assert.equal(els.configProviderName.value, 'Primary');
+  assertNoSecretLeak([]);
+
+  // Edit + rename the active provider through PUT /api/ui/config.
+  els.configProviderName.value = 'Primary Renamed';
+  els.configBaseUrl.value = 'https://api.example.test/v2';
+  els.configModel.value = 'model-a2';
+  els.configReasoning.value = 'medium';
+  els.configApiKey.value = '';
+  fire(els.configForm, 'submit');
+  await waitRounds();
+  let put = lastCall(env, 'PUT', '/api/ui/config');
+  assert.ok(put);
+  assert.equal(put.body.provider_name, 'Primary Renamed');
+  assert.equal(put.body.model, 'model-a2');
+  assert.equal(put.body.base_url, 'https://api.example.test/v2');
+  assert.equal(put.body.reasoning_effort, 'medium');
+  assert.equal(Object.prototype.hasOwnProperty.call(put.body, 'api_key'), false, 'blank key must be omitted');
+  assert.equal(env.mote.state.config.model, 'model-a2');
+  assert.equal(providerNamed('Primary Renamed') !== null, true, 'provider list must be refreshed from the save response');
+  assert.equal(rows().length, 2);
+  assert.ok(rowOf('p1').textContent.indexOf('Primary Renamed') !== -1);
+  assert.ok(rowOf('p1').textContent.indexOf(t('config.key_set')) !== -1, 'saved key state must survive a blank-key save');
+  assert.equal(rows()[0], rowOf('p1'));
+  assert.equal(hasClass(rowOf('p1'), 'active'), true);
+  assert.equal(els.configMessage.textContent, t('config.saved'));
+  assertNoSecretLeak([]);
+
+  // Switch the active provider to Backup (p2).
+  const useBtn = actionOf('p2', 'activate');
+  assert.ok(useBtn, 'non-active provider row must offer an activate button');
+  useBtn.click();
+  await waitRounds();
+  const activateCall = lastCall(env, 'POST', providerPath + '/p2/activate');
+  assert.ok(activateCall, 'activate must POST /api/ui/providers/{id}/activate');
+  assert.equal(svc.activeProviderId, 'p2');
+  assert.equal(env.mote.state.activeProviderId, 'p2');
+  assert.equal(env.mote.state.config.model, 'model-b');
+  assert.equal(els.configModel.value, 'model-b');
+  assert.equal(els.configBaseUrl.value, 'https://backup.example.test/v1');
+  assert.equal(els.configProtocol.value, 'openai');
+  assert.equal(els.configReasoning.value, 'low');
+  assert.equal(els.configProviderName.value, 'Backup');
+  assert.equal(hasClass(rowOf('p2'), 'active'), true);
+  assert.equal(hasClass(rowOf('p1'), 'active'), false);
+  assert.equal(actionOf('p2', 'activate'), null, 'the active row must not offer activate');
+  assert.ok(actionOf('p1', 'activate'), 'the former active row must offer activate again');
+  assert.equal(els.configMessage.textContent, t('config.providers.activated'));
+  assert.equal(hasClass(els.configMessage, 'ok'), true);
+  assert.equal(els.configApiKey.value, '');
+  assertNoSecretLeak([]);
+
+  // Add-provider form: local validation messages, no request for invalid input.
+  fire(els.providerNew, 'click');
+  assert.equal(els.providerAddPanel.hidden, false);
+  assert.equal(els.providerNew.getAttribute('aria-expanded'), 'true');
+  const beforeCreate = countCalls(env, 'POST', providerPath);
+  fire(els.providerCreate, 'click');
+  await waitRounds(3);
+  assert.equal(els.configMessage.textContent, t('config.providers.need_name'));
+  els.providerName.value = 'Temp';
+  els.providerBaseUrl.value = 'ftp://bad.example/v1';
+  els.providerModel.value = 'new-model';
+  fire(els.providerCreate, 'click');
+  await waitRounds(3);
+  assert.equal(els.configMessage.textContent, t('config.providers.need_url'));
+  els.providerBaseUrl.value = 'https://new.example.test/v1';
+  els.providerModel.value = '';
+  fire(els.providerCreate, 'click');
+  await waitRounds(3);
+  assert.equal(els.configMessage.textContent, t('config.providers.need_model'));
+  assert.equal(countCalls(env, 'POST', providerPath), beforeCreate, 'invalid add form must not POST');
+
+  // Create with API key and activate:true.
+  const NEW_KEY = 'sk-brand-new-secret-9911';
+  els.providerModel.value = 'new-model';
+  els.providerProtocol.value = 'gemini';
+  els.providerReasoning.value = 'high';
+  els.providerApiKey.value = NEW_KEY;
+  assert.equal(els.providerActivate.checked, true, 'activate defaults to checked');
+  fire(els.providerCreate, 'click');
+  await waitRounds();
+  const createCall = lastCall(env, 'POST', providerPath);
+  assert.ok(createCall);
+  assert.equal(createCall.body.name, 'Temp');
+  assert.equal(createCall.body.protocol, 'gemini');
+  assert.equal(createCall.body.base_url, 'https://new.example.test/v1');
+  assert.equal(createCall.body.model, 'new-model');
+  assert.equal(createCall.body.reasoning_effort, 'high');
+  assert.equal(createCall.body.api_key, NEW_KEY);
+  assert.equal(createCall.body.activate, true);
+  assert.equal(env.mote.state.providers.length, 3);
+  const tempProv = providerNamed('Temp');
+  assert.ok(tempProv, 'created provider must appear in the list');
+  assert.equal(env.mote.state.activeProviderId, tempProv.id);
+  assert.equal(svc.activeProviderId, tempProv.id);
+  assert.equal(env.mote.state.config.model, 'new-model');
+  assert.equal(els.configModel.value, 'new-model');
+  assert.equal(els.configProviderName.value, 'Temp');
+  assert.equal(els.providerApiKey.value, '', 'add-form key input must be cleared after create');
+  assert.equal(els.providerAddPanel.hidden, true);
+  assert.equal(els.providerNew.getAttribute('aria-expanded'), 'false');
+  assert.equal(els.configMessage.textContent, t('config.providers.added'));
+  assert.equal(hasClass(els.configMessage, 'ok'), true);
+  assert.equal(hasClass(rowOf(tempProv.id), 'active'), true);
+  assert.equal(hasClass(rowOf('p2'), 'active'), false);
+  assert.equal(env.els.configPanel.textContent.indexOf(NEW_KEY), -1);
+  assertNoSecretLeak([NEW_KEY]);
+
+  // Create a second provider without activate and without an API key.
+  fire(els.providerNew, 'click');
+  await waitRounds(2);
+  els.providerName.value = 'Spare';
+  els.providerProtocol.value = 'openai';
+  els.providerBaseUrl.value = 'https://spare.example.test/v1';
+  els.providerModel.value = 'spare-model';
+  els.providerReasoning.value = '';
+  els.providerApiKey.value = '';
+  els.providerActivate.checked = false;
+  fire(els.providerCreate, 'click');
+  await waitRounds();
+  const spareCall = lastCall(env, 'POST', providerPath);
+  assert.equal(spareCall.body.name, 'Spare');
+  assert.equal(Object.prototype.hasOwnProperty.call(spareCall.body, 'api_key'), false, 'blank new-provider key must be omitted');
+  assert.equal(Object.prototype.hasOwnProperty.call(spareCall.body, 'activate'), false);
+  assert.equal(env.mote.state.providers.length, 4);
+  const spareProv = providerNamed('Spare');
+  assert.ok(spareProv);
+  assert.equal(env.mote.state.activeProviderId, tempProv.id, 'create without activate must keep the active provider');
+  assert.equal(hasClass(rowOf(spareProv.id), 'active'), false);
+  assert.equal(hasClass(rowOf(tempProv.id), 'active'), true);
+  assert.equal(env.mote.state.config.model, 'new-model');
+  assert.equal(els.providerAddPanel.hidden, true);
+  assertNoSecretLeak([NEW_KEY]);
+
+  // Rename conflict is relayed through the existing config-message alert.
+  els.configProviderName.value = 'Spare';
+  fire(els.configForm, 'submit');
+  await waitRounds();
+  assert.equal(els.configMessage.hidden, false);
+  assert.equal(hasClass(els.configMessage, 'ok'), false);
+  assert.ok(els.configMessage.textContent.indexOf('provider name already exists') !== -1, 'conflict message must be shown: ' + els.configMessage.textContent);
+  assert.equal(providerNamed('Spare') !== null, true);
+  assert.equal(providerNamed('Temp') !== null, true, 'conflicting rename must not change the provider');
+  assert.equal(els.configProviderName.value, 'Spare', 'unsaved name stays in the form for correction');
+  els.configProviderName.value = 'Temp';
+
+  // Failed create with a submitted API key: the relayed error must not echo it.
+  const LEAK_KEY = 'sk-typed-leak-check-123';
+  const originalDynamic = svc.dynamicRoute;
+  svc.dynamicRoute = function (method, path, call) {
+    if (method === 'POST' && path === providerPath) {
+      return { status: 400, body: { error: { code: 'BAD_REQUEST', message: 'upstream rejected key ' + LEAK_KEY } } };
+    }
+    return originalDynamic(method, path, call);
+  };
+  fire(els.providerNew, 'click');
+  els.providerName.value = 'Leaky';
+  els.providerBaseUrl.value = 'https://leak.example.test/v1';
+  els.providerModel.value = 'leak-model';
+  els.providerApiKey.value = LEAK_KEY;
+  fire(els.providerCreate, 'click');
+  await waitRounds();
+  assert.equal(els.providerAddPanel.hidden, false, 'failed create keeps the add form open');
+  assert.equal(hasClass(els.configMessage, 'ok'), false);
+  assert.equal(els.configMessage.textContent.indexOf(LEAK_KEY), -1, 'error text must not echo the submitted key');
+  assert.ok(els.configMessage.textContent.indexOf('[redacted]') !== -1, 'submitted key must be redacted: ' + els.configMessage.textContent);
+  assert.equal(env.mote.state.providers.length, 4);
+  svc.dynamicRoute = originalDynamic;
+  fire(els.providerCancel, 'click');
+  assert.equal(els.providerAddPanel.hidden, true);
+  assert.equal(els.providerApiKey.value, '', 'cancelling the add form clears the typed key');
+  assertNoSecretLeak([NEW_KEY, LEAK_KEY]);
+
+  // Delete a non-active provider: first click arms, second click deletes.
+  let delBtn = actionOf(spareProv.id, 'delete');
+  assert.ok(delBtn);
+  const deletesBefore = countCalls(env, 'DELETE', providerPath + '/' + spareProv.id);
+  delBtn.click();
+  await waitRounds(3);
+  assert.equal(countCalls(env, 'DELETE', providerPath + '/' + spareProv.id), deletesBefore, 'first delete click only arms');
+  assert.ok(rowOf(spareProv.id), 'armed row must stay visible');
+  delBtn = actionOf(spareProv.id, 'delete');
+  assert.equal(delBtn.textContent, t('config.providers.delete_confirm'));
+  delBtn.click();
+  await waitRounds();
+  assert.equal(countCalls(env, 'DELETE', providerPath + '/' + spareProv.id), deletesBefore + 1);
+  assert.equal(env.mote.state.providers.length, 3);
+  assert.equal(rowOf(spareProv.id), null);
+  assert.equal(env.mote.state.activeProviderId, tempProv.id, 'deleting a non-active provider keeps the active one');
+  assert.equal(els.configMessage.textContent, t('config.providers.deleted'));
+  assert.equal(hasClass(els.configMessage, 'ok'), true);
+
+  // Delete the active provider: the Host response's new active (p1) is applied.
+  delBtn = actionOf(tempProv.id, 'delete');
+  delBtn.click();
+  await waitRounds(2);
+  delBtn = actionOf(tempProv.id, 'delete');
+  assert.equal(delBtn.textContent, t('config.providers.delete_confirm'));
+  delBtn.click();
+  await waitRounds();
+  assert.equal(lastCall(env, 'DELETE', providerPath + '/' + tempProv.id) !== null, true);
+  assert.equal(env.mote.state.providers.length, 2);
+  assert.equal(env.mote.state.activeProviderId, 'p1');
+  assert.equal(rowOf(tempProv.id), null);
+  assert.equal(hasClass(rowOf('p1'), 'active'), true);
+  assert.equal(env.mote.state.config.model, 'model-a2');
+  assert.equal(els.configModel.value, 'model-a2');
+  assert.equal(els.configBaseUrl.value, 'https://api.example.test/v2');
+  assert.equal(els.configProviderName.value, 'Primary Renamed');
+  assert.equal(els.configMessage.textContent, t('config.providers.deleted'));
+  assertNoSecretLeak([NEW_KEY, LEAK_KEY]);
+
+  // Delete the remaining providers until none are left: empty state is shown.
+  for (const remainingId of ['p2', 'p1']) {
+    actionOf(remainingId, 'delete').click();
+    await waitRounds(2);
+    actionOf(remainingId, 'delete').click();
+    await waitRounds();
+  }
+  assert.equal(env.mote.state.providers.length, 0);
+  assert.equal(env.mote.state.activeProviderId, '');
+  assert.equal(rows().length, 0);
+  assert.equal(els.configProvidersEmpty.hidden, false);
+  assert.equal(env.mote.state.config.model, '');
+  assert.equal(els.configModel.value, '');
+  assert.equal(els.configProviderName.value, '');
+  assert.equal(els.configApiKey.value, '');
+  assert.equal(svc.providers.length, 0);
+  console.log('testProviderManagement ok');
+}
+
 (async function () {
   try {
     await testStartupSettingsAndTheme();
@@ -2922,7 +3390,8 @@ async function testQuoteInsertionDuringSendingSteer() {
     await testQuoteActionHiddenStatesAndViewportCleanup();
     await testQuoteKeyboardShortcutAndCachedButton();
     await testQuoteInsertionDuringSendingSteer();
-    console.log(JSON.stringify({ ok: true, scenarios: 21 }));
+    await testProviderManagement();
+    console.log(JSON.stringify({ ok: true, scenarios: 22 }));
     process.exit(0);
   } catch (err) {
     console.error(err && err.stack ? err.stack : err);

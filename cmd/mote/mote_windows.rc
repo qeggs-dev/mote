@@ -17,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "mote"
             VALUE "FileDescription", "mote - one binary Agent host"
-            VALUE "FileVersion", "0.2.0-dev.9"
+            VALUE "FileVersion", "0.2.0-dev.10"
             VALUE "InternalName", "mote"
             VALUE "OriginalFilename", "mote.exe"
             VALUE "ProductName", "mote"
-            VALUE "ProductVersion", "0.2.0-dev.9"
+            VALUE "ProductVersion", "0.2.0-dev.10"
         END
     END
     BLOCK "VarFileInfo"

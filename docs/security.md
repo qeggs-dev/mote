@@ -34,6 +34,10 @@ WebUI 的「设置」弹窗或 Host API 可以设置一个可选的 Host 密码�
 
 `GET /api/v1/config` / `PUT /api/v1/config` 与 WebUI `GET/PUT /api/ui/config` 扩展了（旧的 base_url/model/api_key 调用仍兼容）：
 
+多供应商（阶段 42+）：`settings.llm.providers` 保存多个 profile 的 name/protocol/base_url/model/api_key/reasoning_effort，`llm.active_provider_id` 指向当前使用项；旧的 `llm.base_url/model/api_key/protocol/reasoning_effort` 保留为 active 的兼容镜像。供应商 API `GET/POST /api/v1/providers`、`PUT/DELETE /api/v1/providers/{id}`、`POST /api/v1/providers/{id}/activate`（浏览器同源代理 `/api/ui/providers*`）均需鉴权、受 Host 锁定约束；响应/错误只返回 `api_key_set` 或脱敏值，永不回传 API Key。删除 active 自动切换到剩余第一项；无密码时 API Key 与其他配置一样明文落库，设置密码并锁定/正常退出后整库加密。旧单配置自动迁移为 `default`，不丢 key。
+
+以下为原有全局/每模型字段说明（`protocol` 与 `reasoning_effort` 现在存于 active provider profile）：
+
 | 字段 | 说明 |
 |---|---|
 | `protocol` | `openai`（OpenAI 兼容 Chat Completions，默认）/`anthropic`（Messages）/`gemini`（Google Gemini generateContent） |

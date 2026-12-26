@@ -134,7 +134,7 @@ WebUI 的亮色主题以**亮白画布**为底（`#ffffff`），侧栏与低层 
 
 ## 界面语言（i18n）
 
-WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，在页面中先于 app.js 加载）里，支持 **12 种常见语言**：`zh-CN` 简体中文、`zh-TW` 繁體中文、`en` English、`ja` 日本語、`ko` 한국어、`es` Español、`fr` Français、`de` Deutsch、`it` Italiano、`pt-BR` Português (Brasil)、`ru` Русский、`vi` Tiếng Việt。英文是最终 fallback；每个 locale 有同一套 206 个 key，支持 `{name}` 占位符插值、缺失 key 回退英文、显式指定 locale 后立即重绘。新增 key：4 个标签页/模型列表/CLI 默认语言相关 `config.tabs.label`、`config.tab.model`、`config.tab.generation`、`config.models.*`（fetch/fetching/loaded/list_label/need_url/need_key/invalid_url/failed/empty/timeout/hint）与 `config.cli_language` / `config.cli_language_hint`；选区引用相关 `quote.add` / `quote.label` / `quote.title` / `quote.assistant` / `quote.inserted`（12 个 locale 均有）。
+WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，在页面中先于 app.js 加载）里，支持 **12 种常见语言**：`zh-CN` 简体中文、`zh-TW` 繁體中文、`en` English、`ja` 日本語、`ko` 한국어、`es` Español、`fr` Français、`de` Deutsch、`it` Italiano、`pt-BR` Português (Brasil)、`ru` Русский、`vi` Tiếng Việt。英文是最终 fallback；每个 locale 有同一套 232 个 key，支持 `{name}` 占位符插值、缺失 key 回退英文、显式指定 locale 后立即重绘。新增 key：供应商管理相关 `config.section_providers`、`config.providers.*`（hint/empty/active_badge/activate/delete/delete_confirm/new/cancel_new/add_title/add_hint/name/name_placeholder/activate_on_add/create/editing_hint/current_name/need_name/need_url/need_model/added/activated/deleted/load_failed/failed/list_label）；4 个标签页/模型列表/CLI 默认语言相关 `config.tabs.label`、`config.tab.model`、`config.tab.generation`、`config.models.*`（fetch/fetching/loaded/list_label/need_url/need_key/invalid_url/failed/empty/timeout/hint）与 `config.cli_language` / `config.cli_language_hint`；选区引用相关 `quote.add` / `quote.label` / `quote.title` / `quote.assistant` / `quote.inserted`（12 个 locale 均有）。
 
 - **locale 选择优先级**：URL 查询参数 `?lang=…`（允许 `zh`、`zh-Hans`、`zh-Hant`、`zh-HK`、`pt`、`en-US` 等别名）→ 上次选择保存在 `localStorage["mote.locale"]`（只存语言偏好）→ `navigator.languages / navigator.language` → 英文。首次 `/?key=…&lang=ja` 的 key 兑换 303 会只去掉 `key` 并保留 `lang` 等查询参数；加载时与切换后都用 `history.replaceState` 把 `lang` 写入当前 URL（不增加历史项），并同步 `<html lang>`。
 - 顶栏的 `<select id="lang-select">` 用各自 native 名称列出 12 种语言，切换时即时更新状态条、会话列表/空态、消息折叠块的提示与按钮、配置面板、错误与占位文案，以及日期/数字格式（`toLocaleString`），不 reload 页面。页面 HTML 中保留中文 fallback 文本与 `data-i18n` / `data-i18n-placeholder` / `data-i18n-aria-label` 属性，脚本加载后按当前 locale 应用。
@@ -149,9 +149,14 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /api/ui/status` | Host 状态 + WebUI 版本 + **`workspace`** + **`sandbox_mode`**（pending/workspace/none） |
-| `GET /api/ui/config` | 脱敏配置（`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、`context_limit_tokens`、`compact_after_tokens`、`keep_recent_messages`、`send_reasoning`、`streaming`、`password_set`、`cli_language`） |
-| `PUT /api/ui/config` | 配置更新请求代理到 Host `/api/v1/config`（上下文/推理开关、`cli_language` 等指针字段原样转发；省略 `cli_language` 保留原值）；返回新的脱敏生效 config |
+| `GET /api/ui/config` | 脱敏配置：active 供应商的 `base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort` 与全局 `system_prompt`、`context_limit_tokens`、`compact_after_tokens`、`keep_recent_messages`、`send_reasoning`、`streaming`、`password_set`、`cli_language`，以及全部脱敏 `providers` 与 `active_provider_id` |
+| `PUT /api/ui/config` | 配置更新请求代理到 Host `/api/v1/config`（含 `provider_name` 重命名 active；上下文/推理开关、`cli_language` 等指针字段原样转发；省略 `cli_language` 保留原值）；返回新的脱敏生效 config |
 | `POST /api/ui/config/models` | 模型列表发现代理：body `{base_url, protocol, api_key?}` → `{models:[…]}`（排序去重）；**必须带 `X-Mote-Web: 1` + 同源 + cookie**，缺字段/空列表/超时/上游失败映射为 400/502/504 与 Host 错误码；错误与返回模型名对提交 key 再次脱敏；已存 key 复用规则同下节 protocol |
+| `GET /api/ui/providers` | 列出全部供应商与 active id（只含 `api_key_set`，不返回 key） |
+| `POST /api/ui/providers` | 新增供应商代理；body `{name,protocol,base_url,model,api_key?,reasoning_effort,activate?}`；需 `X-Mote-Web:1` + 同源；返回 201 `{provider,providers,active_provider_id}` |
+| `PUT /api/ui/providers/{id}` | 更新供应商代理（空 API key 保留，`clear_api_key:true` 清空）；需 `X-Mote-Web:1` + 同源；返回 `{provider,providers,active_provider_id}` |
+| `DELETE /api/ui/providers/{id}` | 删除供应商代理（active 时自动回退剩余第一项）；需 `X-Mote-Web:1` + 同源；返回新列表 |
+| `POST /api/ui/providers/{id}/activate` | 切换 active 供应商代理；需 `X-Mote-Web:1` + 同源；返回 `{provider,providers,active_provider_id}` |
 | `GET /api/ui/sessions` | `{sessions:[Session...]}` |
 | `POST /api/ui/sessions` | `{title}` → 201 `{session}` |
 | `GET /api/ui/sessions/{id}/messages` | `{session, messages:[...model-visible...], entries:[...完整 session_log...]}` |
@@ -164,7 +169,7 @@ WebUI 的界面文案集中在嵌入的 `/assets/i18n.js`（独立于 app.js，�
 
 错误响应使用与 Host 相同的错误信封（`{"error":{"code":"...","message":"..."}}`）；WebUI Client 转发 Host 错误时会移除 Host bearer 文本。
 
-`/assets/app.js`、`/assets/app.css`、`/assets/i18n.js`、`/assets/vendor/katex.min.js` 与 `/assets/vendor/katex.LICENSE.txt` 是同源、需 cookie 的嵌入静态资源。CSP 仍为 `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`：没有 `unsafe-inline`/`unsafe-eval`，也没有新增 `font-src`（KaTeX 只用 MathML 输出，不加载 webfont）。渲染器把校验过的颜色/字形样式通过 CSSOM `el.style.*` 赋值而不是 `style` 属性，原始 HTML 的 `style` 属性也不会原样写回，因此 `style-src 'self'` 无需放宽。页面只额外加载一个同源 vendored 脚本（`/assets/vendor/katex.min.js`，在 `i18n.js` 之后、`app.js` 之前），没有任何 CDN 或外部字体/图片引用。
+`/assets/app.js`、`/assets/app.css`、`/assets/i18n.js`、`/assets/vendor/katex.min.js`、`/assets/vendor/katex.LICENSE.txt`、`/assets/logo.svg`、`/assets/favicon.ico` 是同源、需 cookie 的嵌入静态资源。CSP 仍为 `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`：没有 `unsafe-inline`/`unsafe-eval`，也没有新增 `font-src`（KaTeX 只用 MathML 输出，不加载 webfont）。渲染器把校验过的颜色/字形样式通过 CSSOM `el.style.*` 赋值而不是 `style` 属性，原始 HTML 的 `style` 属性也不会原样写回，因此 `style-src 'self'` 无需放宽。页面只额外加载一个同源 vendored 脚本（`/assets/vendor/katex.min.js`，在 `i18n.js` 之后、`app.js` 之前），没有任何 CDN 或外部字体/图片引用。
 
 ## 测试
 
@@ -196,3 +201,12 @@ WebUI 注册生命周期测试：`webui_registration_test.go` 覆盖 Run 注册�
 - **LaTeX**：`$…$` / `\(…\)` / `$$…$$` / `\[…\]`；防货币规则、`\$` 转义、代码跨度/围栏/HTML 块不解析；KaTeX 0.19.1 通过 npm `katex@0.19.1` 的 `dist/katex.min.js` vendoring 到 `internal/clientweb/assets/vendor/katex.min.js`（MIT，`katex.LICENSE.txt`、`README.md` 记录来源与 SHA-256），由 `client.go` 的 `go:embed` 打进二进制并由 `/assets/vendor/katex.min.js` 同源提供（同样需要 cookie；`/assets/vendor/katex.LICENSE.txt` 提供许可证文本）；`page.html` 在 `app.js` 前加载。使用 `output:'mathml'`、`throwOnError:true`、`trust:false`、`strict:'ignore'`，不引入 KaTeX CSS/webfont，不需要新增 CSP 指令；非法 TeX 降级为 `.md-math-error` 原文节点，缺少 KaTeX 时降级为 `.md-math-fallback`。
 - **已知限制**：只用 KaTeX 的 MathML 输出，排版质量/字体取决于浏览器原生 MathML 支持（现代 Chromium/Edge、Firefox、Safari 可用；很旧的浏览器可能只显示语义 MathML 文本）；不含 mhchem 等 contrib 扩展；`trust:false` 下 `\href`、`\htmlStyle`、`\includegraphics` 等需要 trust 的宏不可用；HTML 块内不解析 Markdown 与数学；不支持的标签（含 `img`/`video`/`audio`/`form` 控件）被剥离，不能嵌入远程媒体；`style` 仅支持五个属性，`position`/`width`/`background-image`/`font-size`/自定义属性等被忽略；`text-decoration` 仅支持 `none|underline|line-through|overline` 组合；原始 `<math>`/MathML 不被允许（仅 KaTeX 产出的 MathML 进入 DOM）；`$…$` 的闭合规则按 GFM/Pandoc 惯例（闭 `$` 后不能紧跟数字）可能让 `$x$2` 这类文本保持字面量。
 - **测试**：`markdown_test.go` Node harness 14 场景（含 KaTeX）；`TestRichRenderStaticContracts`/`TestVendoredKatexRuntime` 固定静态契约与许可证；`client_test.go` 验证第三个脚本顺序、vendored 资源的 cookie 保护/内容类型/CSP/许可证；`settings_runtime_test.go`（兼 `approval_runtime_test.go` 复用）流式场景覆盖 `<b>`、表格、`$E=mc^2$` 与 `$5` 的 live/final 一致性；`node --check assets/app.js`；`go test ./internal/clientweb -count=1`。**未做真实浏览器截图/像素回归**：本环境 Edge headless 被沙箱阻止启动，MathML 的视觉排版与 CSSOM 样式在真实 Chromium 下的最终观感未自动截图验证；DOM/HTML 语义与 CSP 兼容性由单测与规范依据保证。
+
+
+## 阶段 42–44：多供应商与配置对等
+
+- **多供应商**：Host 保存多个 LLM 供应商 profile（id/name/protocol/base_url/model/api_key/reasoning_effort）与全局 active；旧单一配置第一次读取时自动迁移为 `default`。WebUI 通过同源代理调用 Host `/api/v1/providers*`；表单继续使用 `GET/PUT /api/ui/config`（含 `provider_name`）更新 active profile 及全局设置。旧接口与 legacy settings 镜像保持兼容；API Key 永不回显。协议细节见 [protocol.md](protocol.md#多供应商配置)。
+- **设置中心供应商区**（`#config-panel-model` 顶部）：`#config-providers-list` 展示每个供应商（名称/协议/base_url/model/active 徽标与 api_key_set）；每个非 active 项有「设为当前」，删除为两次点击确认（第一次进入确认态，无 `window.confirm`）；`#provider-new` 展开新增面板（name/protocol/base_url/model/api_key/reasoning_effort + 默认勾选激活），保存后重新拉取配置与列表；错误/成功经 `#config-message` 显示，提交的 key 从错误中脱敏；请求序号防止旧响应覆盖新状态。
+- **当前供应商编辑**：`#config-provider-name` 可重命名 active；主表单仍覆盖全部连接、思考强度、system prompt、context/compact/keep-recent、send_reasoning、streaming、语言等设置；模型列表获取沿用当前表单，密码设置/修改/移除、锁定/解锁与主题保留。所有配置操作与 CLI/TUI `/config ...` 对等（主题为浏览器本地偏好）。
+- **CLI/TUI**：`/config`、`/config set FIELD VALUE`（含 provider_name/protocol/reasoning_effort/system_prompt/context_limit_tokens/compact_after_tokens/keep_recent_messages/send_reasoning/streaming/language）、`/config models`、`/config provider [list|add|use|remove|rename]`、`/config lock|unlock`、`/config password set|remove`；命令和引号/脱敏规则见 [cli.md](cli.md#完整配置命令多供应商与-webui-对等)。
+- **测试**：Go `providers_proxy_test.go`（代理 CRUD、CSRF/方法/错误映射 400/404/409/423、key 脱敏、旧客户端 config 兼容）、`providers_ui_test.go`（markup/CSS/JS 接线、12 locale 文案）；Node DOM `settings_runtime_test.go` 新增供应商管理场景（列表/active/编辑重命名/切换/新增校验/激活与否/409/key 脱敏/两次确认删除/自动回退/空列表），共 22 个场景。`go test ./internal/clientweb -count=1` 通过。

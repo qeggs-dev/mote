@@ -131,7 +131,64 @@
         <button type="button" class="config-tab" id="config-tab-security" role="tab" aria-selected="false" aria-controls="config-panel-security" tabindex="-1" data-i18n="security.title">安全与锁定</button>
       </div>
       <section class="settings-section tab-panel" id="config-panel-model" role="tabpanel" aria-labelledby="config-tab-model" tabindex="0">
+        <h3 class="settings-heading" data-i18n="config.section_providers">供应商</h3>
+        <p class="hint" data-i18n="config.providers.hint">这里列出 Host 保存的全部供应商。标记为「当前」的供应商用于新的对话回合；切换、新增或删除后会重新读取配置。</p>
+        <ul class="provider-list" id="config-providers-list" aria-label="供应商列表" data-i18n-aria-label="config.providers.list_label"></ul>
+        <p class="hint" id="config-providers-empty" data-i18n="config.providers.empty" hidden>尚未保存供应商。填写下方当前供应商字段并保存配置，即可创建默认供应商。</p>
+        <div class="provider-toolbar">
+          <button type="button" class="btn small" id="provider-new" aria-controls="provider-add-panel" aria-expanded="false" data-i18n="config.providers.new">新增供应商</button>
+        </div>
+        <div class="provider-add" id="provider-add-panel" hidden>
+          <h4 class="provider-add-title" data-i18n="config.providers.add_title">新增供应商</h4>
+          <p class="hint" data-i18n="config.providers.add_hint">填写新供应商的连接信息。API Key 可以留空，保存后不会再次显示。</p>
+          <label class="field">
+            <span data-i18n="config.providers.name">供应商名称</span>
+            <input type="text" id="provider-name" name="new_provider_name" maxlength="80" placeholder="My provider" data-i18n-placeholder="config.providers.name_placeholder" spellcheck="false">
+          </label>
+          <label class="field">
+            <span data-i18n="config.protocol">API 协议</span>
+            <select id="provider-protocol" name="new_provider_protocol">
+              <option value="openai" data-i18n="protocol.openai">OpenAI 兼容</option>
+              <option value="anthropic" data-i18n="protocol.anthropic">Anthropic</option>
+              <option value="gemini" data-i18n="protocol.gemini">Google Gemini</option>
+            </select>
+          </label>
+          <label class="field">
+            <span data-i18n="config.base_url">Base URL</span>
+            <input type="text" id="provider-base-url" name="new_provider_base_url" placeholder="https://api.example.com/v1" spellcheck="false">
+          </label>
+          <label class="field">
+            <span data-i18n="config.model">模型</span>
+            <input type="text" id="provider-model" name="new_provider_model" placeholder="gpt-4o-mini" spellcheck="false">
+          </label>
+          <label class="field">
+            <span data-i18n="config.api_key">API Key</span>
+            <input type="password" id="provider-api-key" name="new_provider_api_key" value="" autocomplete="new-password" spellcheck="false">
+          </label>
+          <label class="field">
+            <span data-i18n="config.reasoning">思考强度</span>
+            <select id="provider-reasoning" name="new_provider_reasoning_effort">
+              <option value="" data-i18n="reasoning.default">默认</option>
+              <option value="low" data-i18n="reasoning.low">低</option>
+              <option value="medium" data-i18n="reasoning.medium">中</option>
+              <option value="high" data-i18n="reasoning.high">高</option>
+            </select>
+          </label>
+          <label class="field toggle-field">
+            <span class="toggle-copy"><span data-i18n="config.providers.activate_on_add">新增后设为当前供应商</span></span>
+            <input type="checkbox" id="provider-activate" name="new_provider_activate" checked>
+          </label>
+          <div class="provider-add-actions">
+            <button type="button" class="btn ghost small" id="provider-cancel" data-i18n="config.providers.cancel_new">取消</button>
+            <button type="button" class="btn primary small" id="provider-create" data-i18n="config.providers.create">保存新供应商</button>
+          </div>
+        </div>
         <h3 class="settings-heading" data-i18n="config.section_llm">LLM 配置</h3>
+        <p class="hint" data-i18n="config.providers.editing_hint">下方字段编辑当前生效的供应商和全局设置；修改名称即可重命名当前供应商。</p>
+        <label class="field">
+          <span data-i18n="config.providers.current_name">当前供应商名称</span>
+          <input type="text" id="config-provider-name" name="provider_name" maxlength="80" spellcheck="false">
+        </label>
         <label class="field">
           <span data-i18n="config.protocol">API 协议</span>
           <select id="config-protocol" name="protocol">

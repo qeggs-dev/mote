@@ -177,10 +177,12 @@ func TestBrowserAPIFlow(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &rawCfg); err != nil {
 		t.Fatal(err)
 	}
-	if len(rawCfg) != 13 {
-		t.Errorf("GET config fields = %v, want exactly the 13 redacted config fields", rawCfg)
+	// The multi-provider contract adds the redacted providers list and the
+	// active provider id to the 13 legacy fields (see wire.ConfigResponse).
+	if len(rawCfg) != 15 {
+		t.Errorf("GET config fields = %v, want the 13 legacy fields plus providers and active_provider_id", rawCfg)
 	}
-	for _, k := range []string{"base_url", "model", "api_key_set", "protocol", "reasoning_effort", "system_prompt", "context_limit_tokens", "compact_after_tokens", "keep_recent_messages", "send_reasoning", "streaming", "password_set", "cli_language"} {
+	for _, k := range []string{"base_url", "model", "api_key_set", "protocol", "reasoning_effort", "system_prompt", "context_limit_tokens", "compact_after_tokens", "keep_recent_messages", "send_reasoning", "streaming", "password_set", "cli_language", "providers", "active_provider_id"} {
 		if _, ok := rawCfg[k]; !ok {
 			t.Errorf("GET config missing %q", k)
 		}
@@ -198,6 +200,12 @@ func TestBrowserAPIFlow(t *testing.T) {
 	}
 	if cfg.ContextLimitTokens != 128000 || cfg.CompactAfterTokens != 96000 || cfg.KeepRecentMessages != 100 || cfg.SendReasoning {
 		t.Errorf("GET config context defaults = %+v, want 128000/96000/100/false", cfg)
+	}
+	if cfg.ActiveProviderID != "default" || len(cfg.Providers) != 1 || !cfg.Providers[0].Active || !cfg.Providers[0].APIKeySet {
+		t.Errorf("GET config provider mirror = active=%q providers=%+v", cfg.ActiveProviderID, cfg.Providers)
+	}
+	if strings.Contains(w.Body.String(), `"api_key"`) {
+		t.Error("GET config providers must never expose an api_key field")
 	}
 
 	// --- Sessions and messages --------------------------------------------

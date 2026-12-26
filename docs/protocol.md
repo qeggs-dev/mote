@@ -26,9 +26,14 @@ Host 绑定 `127.0.0.1:0`，实际地址由内核分配并通过就绪消息交�
 | `GET /version` | 无 | 可读版本与协议三元组；也是就绪探针 |
 | `GET /api/v1/status` | 是 | Host 状态：PID、启动时间、版本、协议、schema 版本、`locked`、**`workspace`**（基/候选路径；锁定时仍可用）、**`sandbox_mode`**（`pending` | `workspace` | `none`） |
 | `POST /api/v1/shutdown` | 是 | 请求 Host 优雅关停，返回 202 与 `{"status":"shutting_down"}` |
-| `GET /api/v1/config` | 是 | 脱敏配置：`base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`、`system_prompt`、当前模型生效的 `context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning` / `streaming`、`password_set`、全局 `cli_language` |
-| `PUT /api/v1/config` | 是 | 写入模型/协议/思考强度/初始提示词/全局 `cli_language` 及该模型的上下文/推理回传/流式设置；`api_key` 为空时保留原 key；`cli_language` 省略时保留原值 |
+| `GET /api/v1/config` | 是 | 脱敏配置：active 供应商的 `base_url`、`model`、`api_key_set`、`protocol`、`reasoning_effort`，全局 `system_prompt`、当前模型生效的 `context_limit_tokens` / `compact_after_tokens` / `keep_recent_messages` / `send_reasoning` / `streaming`、`password_set`、全局 `cli_language`；另返回全部脱敏供应商 `providers` 与 `active_provider_id` |
+| `PUT /api/v1/config` | 是 | 兼容旧客户端的 active 供应商更新：写入 active 的 base_url/model/protocol/reasoning_effort/api_key/`provider_name` 与全局提示词/`cli_language`/上下文/回传/流式设置；`api_key` 为空保留原 key、`cli_language`/`provider_name` 省略保持；无供应商时用合法 base_url+model 创建 `default` 并激活 |
 | `POST /api/v1/config/models` | 是 | 模型列表发现：body `{base_url, protocol?, api_key?}` → `{models:[…]}`（排序去重）。未填 key 时仅当 base_url（忽略尾斜杠）与协议匹配已保存配置才复用已存 key；错误码 `MODEL_LIST_FAILED` / `MODEL_LIST_TIMEOUT` / `MODEL_LIST_EMPTY`；key 永不出现在响应/错误中 |
+| `GET /api/v1/providers` | 是 | 列出全部供应商（脱敏 `wire.LLMProvider`：id/name/protocol/base_url/model/api_key_set/reasoning_effort/active）与 `active_provider_id`；无 provider 时 `providers: []` |
+| `POST /api/v1/providers` | 是 | 新增供应商，body `wire.ProviderRequest`（name/protocol/base_url/model/api_key/reasoning_effort/activate?）；返回 201 `{provider,providers,active_provider_id}`；首个供应商或 `activate:true` 成为 active；重名 409、非法 400 |
+| `PUT /api/v1/providers/{id}` | 是 | 全量更新供应商非密钥字段 + 可选 `api_key`（空保留、`clear_api_key:true` 清空）；不改 active；返回 `{provider,providers,active_provider_id}`；未知 id 404 |
+| `DELETE /api/v1/providers/{id}` | 是 | 删除供应商并返回新列表；删除 active 时自动激活剩余列表第一项，删空则 active 为空且清理 legacy 镜像 |
+| `POST /api/v1/providers/{id}/activate` | 是 | 切换并持久化 active，返回 `{provider,providers,active_provider_id}` |
 | `GET /api/v1/webui` | 是 | 读取当前 Host 实例内存中注册的 WebUI 浏览器登录链接：`{"available":true,"url":"http://127.0.0.1:<port>/?key=<browser-key>"}` 或 `{"available":false,"url":""}`；锁定时仍可用；`Cache-Control: no-store` |
 | `PUT /api/v1/webui` | 是 | 注册/替换当前 WebUI 链接；body `{"url":"http://127.0.0.1:<port>/?key=<browser-key>"}`；严格校验（见「WebUI 链接注册」）；成功 200 返回 `{"available":true,"url":"…"}`，非法 URL 400 `BAD_REQUEST`；锁定时仍可用 |
 | `DELETE /api/v1/webui` | 是 | compare-and-delete：body `{"url":"…"}` 必须与当前注册 URL 完全相等才清空，否则成功但保留当前链接（旧 WebUI 退出不会误删新注册）；body 非法 400；200 返回操作后的 `{"available","url"}`；锁定时仍可用 |
@@ -95,7 +100,17 @@ X-Mote-Protocol: 0.2.0
 - 上下文、推理回传与流式设置是**每模型**一份，存在 `settings` 的 `llm.model_context_profiles` JSON map 中；新值写入本次生效的 `model` 名下。`context_limit_tokens`（默认 128000，范围 1..4,000,000）、`compact_after_tokens`（默认 limit 的 75%=96000；`0` 表示自动 75%，必须 `<= context_limit_tokens`）、`keep_recent_messages`（默认 100，范围 0..1000）、`send_reasoning`（默认 false）、`streaming`（默认 **true**，per-model 布尔开关）。这些字段在 `ConfigUpdateRequest` 中是指针：省略或 JSON `null` 保留目标模型原值；旧客户端不发送它们不会清除 per-model 值。
 - 上下文解析优先级：该模型显式字段 > 环境变量回退（仅未显式设置的 limit/threshold）> built-in 默认。`PUT` 在写任何设置前校验字段及合并后的 `compact_after_tokens <= context_limit_tokens`，非法返回 400 `BAD_REQUEST` 且不产生部分写入。`GET` 返回当前模型生效的合并值。详见 [context-compaction.md](context-compaction.md)；`send_reasoning` 的 Provider 支持与限制见 [llm.md](llm.md)。
 - 配置存入 SQLite 的 `settings`；设置密码并锁定/正常退出后数据库整体加密，未设置密码则保持明文。未配置时对话返回 400 `CONFIG_REQUIRED`。
-- 锁定状态：除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock`、`POST /api/v1/shutdown` 与 `GET/PUT/DELETE /api/v1/webui` 之外的受保护端点返回 423 `HOST_LOCKED`。
+- 锁定状态：除 `GET /api/v1/status`、`POST /api/v1/unlock`、`POST /api/v1/lock`、`POST /api/v1/shutdown` 与 `GET/PUT/DELETE /api/v1/webui` 之外的受保护端点返回 423 `HOST_LOCKED`；`/api/v1/providers*` 同样受保护。
+- 旧 `GET/PUT /api/v1/config` 字段继续兼容；多供应商时顶层 base_url/model/api_key_set/protocol/reasoning_effort 是 active provider 的镜像，`providers` 始终不含 API key（仅 `api_key_set`）。
+
+### 多供应商配置
+
+- Host 在 `settings` 中保存 `llm.providers`（profile 数组：id/name/protocol/base_url/model/api_key/reasoning_effort）与 `llm.active_provider_id`；旧 `llm.base_url/model/api_key/protocol/reasoning_effort` 仅保留为 active 镜像。读取时若没有 provider 而旧 base_url 或 model 非空，自动迁移为 id=`default`、name=`Default` 的供应商并激活；旧配置为空不创建。每次变更同步 mirror；无 active 时清空 mirror。
+- `name` trim 后 1–80 字符、大小写不敏感唯一；`protocol` 为空默认 `openai`，合法 `openai|anthropic|gemini`；`base_url` 必填合法 http(s)；`model` 必填；`reasoning_effort` 合法 `""|low|medium|high`；非法参数 400、重名 409、未知 id 404。新供应商 id 由 Host 用 crypto/rand 生成 `p_<32 hex>`（`default` 保留给迁移）。
+- `ProviderRequest`：`name/protocol/base_url/model/reasoning_effort/activate?`，`api_key` 可空；更新时空 `api_key` 保留原值、`clear_api_key:true` 清空、非空覆盖；任何响应/错误都不回显 key。新建时无 active 或 `activate:true` 才成为 active；PUT provider 忽略 `activate`；删除 active 自动选第一个剩余项，删除全部则 active 为空。
+- 运行时 `buildAgent`/`readLLMConfig` 使用 active profile 的协议/base_url/model/api_key/reasoning_effort；`system_prompt`、per-model `llm.model_context_profiles`（按模型名，含 context limit/compact/keep_recent/send_reasoning/streaming）、全局 `cli_language`、安全密码保持原语义。并发读取/变更由 Host provider 锁串行化，legacy mirror 与 profile 在同一写路径更新。
+- `PUT /api/v1/config` 新增可选指针字段 `provider_name`：带合法 base_url/model 时可重命名 active provider（空/超长 400、重名 409）；仅 `provider_name` 不可能绕过 base_url/model 校验（纯 `cli_language` 仍可不带 endpoint）。无 provider 时带 `provider_name` 可命名新建的 `default`。
+- CLI/TUI 的 `/config ...` 与 WebUI 设置中心都覆盖供应商 CRUD/active 切换、全字段配置、模型列表、密码与锁定/解锁；命令语法见 [cli.md](cli.md#完整配置命令多供应商与-webui-对等)，WebUI 界面/代理见 [webui.md](webui.md)。
 
 ### 模型列表发现
 
@@ -243,4 +258,6 @@ WebUI Client 另有一组自有同源接口 `/api/ui/*`（cookie 鉴权，写请
 
 Host 的 `/api/v1/webui` 注册表不属于浏览器 API：`/api/ui/*` 不暴露也不代理它；CLI `/web` 直接通过受 Host bearer 保护的 Host API 读取链接。
 
-模型列表发现代理：`POST /api/ui/config/models`（cookie + `X-Mote-Web: 1` + 同源校验）把 `{base_url, protocol, api_key?}` 转发给 Host `POST /api/v1/config/models`，返回 `{models:[…]}`；Host 错误码/状态原样映射（`MODEL_LIST_FAILED`/`MODEL_LIST_EMPTY`→502、`MODEL_LIST_TIMEOUT`→504、`BAD_REQUEST`→400），Host bearer 与提交的 API key 都会从错误消息和返回的模型名中脱敏。`GET/PUT /api/ui/config` 的字段包含 `cli_language`（PUT 转发可选指针字段）。详见 [webui.md](webui.md)。
+模型列表发现代理：`POST /api/ui/config/models`（cookie + `X-Mote-Web: 1` + 同源校验）把 `{base_url, protocol, api_key?}` 转发给 Host `POST /api/v1/config/models`，返回 `{models:[…]}`；Host 错误码/状态原样映射（`MODEL_LIST_FAILED`/`MODEL_LIST_EMPTY`→502、`MODEL_LIST_TIMEOUT`→504、`BAD_REQUEST`→400），Host bearer 与提交的 API key 都会从错误消息和返回的模型名中脱敏。`GET/PUT /api/ui/config` 的字段包含 `cli_language` 与 `provider_name`（PUT 转发可选指针字段）。
+
+供应商管理代理：`GET/POST /api/ui/providers`、`PUT/DELETE /api/ui/providers/{id}`、`POST /api/ui/providers/{id}/activate`（cookie 鉴权；写请求要求 `X-Mote-Web: 1` + 同源校验）一一转发到 Host `/api/v1/providers*`，透传 201/200/400/404/409/423 与错误信封；Host bearer 留在服务端，提交的 API key 从错误消息中再次脱敏。`GET /api/ui/config` 也透传 Host 返回的 `providers` 与 `active_provider_id`。详见 [webui.md](webui.md)。

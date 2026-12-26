@@ -119,7 +119,7 @@ func TestQuoteStaticContracts(t *testing.T) {
 			t.Errorf("quote scenario %q must be defined and invoked by the DOM harness", name)
 		}
 	}
-	if !strings.Contains(settingsDOMHarness, `scenarios: 21`) {
+	if !strings.Contains(settingsDOMHarness, `scenarios: 22`) {
 		t.Error("DOM harness scenario count must include the five quote scenarios")
 	}
 }
