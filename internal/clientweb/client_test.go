@@ -88,6 +88,13 @@ func TestHandlerRequiresBrowserKeyAndHidesHostToken(t *testing.T) {
 	if !strings.Contains(body, `<link rel="stylesheet" href="/assets/app.css">`) {
 		t.Errorf("page should load the same-origin stylesheet")
 	}
+	if !strings.Contains(body, `<link rel="icon" type="image/svg+xml" href="/assets/logo.svg">`) ||
+		!strings.Contains(body, `<link rel="alternate icon" type="image/x-icon" href="/assets/favicon.ico">`) {
+		t.Errorf("page should declare the same-origin Foldwing favicon (SVG and ICO fallback)")
+	}
+	if !strings.Contains(body, `<img class="brand-logo" src="/assets/logo.svg" width="30" height="30" alt="" aria-hidden="true">`) {
+		t.Errorf("WebUI header should show the same-origin Foldwing brand logo")
+	}
 	for _, inline := range []string{"style=", "onclick=", "onerror=", "javascript:"} {
 		if strings.Contains(body, inline) {
 			t.Errorf("page must not contain inline %q", inline)
@@ -143,7 +150,7 @@ func TestHandlerRequiresBrowserKeyAndHidesHostToken(t *testing.T) {
 	}
 
 	// Static assets are cookie-protected like every other route.
-	for _, asset := range []string{"/assets/app.js", "/assets/i18n.js", "/assets/app.css", "/assets/vendor/katex.min.js", "/assets/vendor/katex.LICENSE.txt"} {
+	for _, asset := range []string{"/assets/app.js", "/assets/i18n.js", "/assets/app.css", "/assets/logo.svg", "/assets/favicon.ico", "/assets/vendor/katex.min.js", "/assets/vendor/katex.LICENSE.txt"} {
 		if w := get(asset, nil); w.Code != http.StatusForbidden {
 			t.Errorf("anonymous %s = %d, want 403", asset, w.Code)
 		}
@@ -223,7 +230,39 @@ func TestStaticAssetsReachableAndSafe(t *testing.T) {
 		t.Error("vendored KaTeX license text is missing or truncated")
 	}
 
-	if appJS == "" || appCSS == "" || i18nJS == "" || katexJS == "" || katexLicense == "" {
+	logoResp := c.get("/assets/logo.svg")
+	if logoResp.Code != http.StatusOK {
+		t.Fatalf("logo.svg = %d", logoResp.Code)
+	}
+	if ct := logoResp.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/svg+xml") {
+		t.Errorf("logo.svg content-type = %q", ct)
+	}
+	if logoResp.Body.String() != logoAsset || logoAsset == "" {
+		t.Error("served logo.svg differs from the embedded asset or is empty")
+	}
+	for _, want := range []string{"<svg", "viewBox=\"0 0 1024 1024\"", "#FBF5E9", "#FF8A5B", "clipPath"} {
+		if !strings.Contains(logoAsset, want) {
+			t.Errorf("logo.svg missing %q", want)
+		}
+	}
+	if strings.Contains(logoAsset, "<script") || strings.Contains(logoAsset, "href=\"http") {
+		t.Error("logo.svg must stay a static self-contained image")
+	}
+	if csp := logoResp.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") {
+		t.Errorf("logo.svg response missing CSP: %q", csp)
+	}
+	favResp := c.get("/assets/favicon.ico")
+	if favResp.Code != http.StatusOK {
+		t.Fatalf("favicon.ico = %d", favResp.Code)
+	}
+	if ct := favResp.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/x-icon") {
+		t.Errorf("favicon.ico content-type = %q", ct)
+	}
+	if len(faviconAsset) < 4 || string(faviconAsset[:4]) != "\x00\x00\x01\x00" || favResp.Body.Len() != len(faviconAsset) {
+		t.Error("served favicon.ico is not a valid ICO or differs from the embedded bytes")
+	}
+
+	if appJS == "" || appCSS == "" || i18nJS == "" || katexJS == "" || katexLicense == "" || logoAsset == "" || len(faviconAsset) == 0 {
 		t.Fatal("embedded assets are empty")
 	}
 	// No HTML injection sinks, no eval-like dynamic code. Approval polling uses

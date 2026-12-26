@@ -26,6 +26,15 @@ var pageHTML string
 //go:embed assets/app.css
 var appCSS string
 
+// Foldwing brand mark (original mote artwork) and browser tab icon. The SVG
+// is also the source for the PNG/ICO assets embedded in the Windows binary.
+//
+//go:embed assets/logo.svg
+var logoAsset string
+
+//go:embed assets/favicon.ico
+var faviconAsset []byte
+
 //go:embed assets/app.js
 var appJS string
 
@@ -220,6 +229,10 @@ func (h *webHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		serveAsset(w, r, "text/javascript; charset=utf-8", i18nJS)
 	case path == "/assets/app.css":
 		serveAsset(w, r, "text/css; charset=utf-8", appCSS)
+	case path == "/assets/logo.svg":
+		serveAsset(w, r, "image/svg+xml; charset=utf-8", logoAsset)
+	case path == "/assets/favicon.ico":
+		serveAsset(w, r, "image/x-icon", string(faviconAsset))
 	case path == "/assets/vendor/katex.min.js":
 		serveAsset(w, r, "text/javascript; charset=utf-8", katexJS)
 	case path == "/assets/vendor/katex.LICENSE.txt":

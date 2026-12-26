@@ -153,7 +153,8 @@ button { -webkit-tap-highlight-color: transparent; }
   border-bottom: 1px solid var(--line);
   flex: none;
 }
-.brand { display: flex; align-items: center; gap: 10px; }
+.brand { display: flex; align-items: center; gap: 9px; }
+.brand-logo { display: block; flex: none; width: 30px; height: 30px; }
 .brand h1 { margin: 0; font-size: 20px; line-height: 1.2; font-weight: 650; letter-spacing: -0.015em; }
 .tagline { color: var(--muted); font-size: 12px; }
 .hostbar { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; }
@@ -560,6 +561,7 @@ pre {
   .composer-wrap { padding: 8px 12px 12px; }
   .stats-bar { gap: 4px 14px; padding-left: 2px; padding-right: 2px; font-size: 11px; }
   .composer { border-radius: 16px; padding-left: 14px; }
+  .brand-logo { width: 27px; height: 27px; }
   .brand h1 { font-size: 19px; }
   .msg { max-width: 100%; }
   .sidebar-head { padding: 10px 12px 8px; }
