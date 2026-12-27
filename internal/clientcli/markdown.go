@@ -31,6 +31,11 @@ type mdStyle struct {
 	fg             mdColor
 	bg             mdColor
 	underlineColor mdColor
+	// link is the sanitized URL target for runs inside an anchor/link. It is
+	// metadata only: SGR generation ignores it, while rendering records the
+	// display-cell regions so Ctrl+click and /openlink can hit-test links even
+	// when the visible label is not the URL.
+	link string
 }
 
 type mdSpan struct {
@@ -452,6 +457,7 @@ func parseMarkdownInlineRunes(s []rune, base mdStyle, depth int) []mdSpan {
 			linkStyle := base
 			linkStyle.underline = true
 			linkStyle.color = 36
+			linkStyle.link = url
 			plainText := string(s[open+1 : textEnd])
 			inner := parseMarkdownInlineRunes(s[open+1:textEnd], linkStyle, depth+1)
 			if len(inner) == 0 && url != "" {
@@ -471,6 +477,7 @@ func parseMarkdownInlineRunes(s []rune, base mdStyle, depth int) []mdSpan {
 					st := base
 					st.underline = true
 					st.color = 36
+					st.link = inner
 					addMarkdownSpan(&spans, inner, st)
 					i = j + 1
 					continue
@@ -590,6 +597,7 @@ func renderMarkdownLine(line mdLine, width int, useColor bool) []renderedLog {
 	}
 	var out []renderedLog
 	var plainB, styledB strings.Builder
+	var links []renderedLink
 	curW := 0
 	styleActive := false
 	curStyle := mdStyle{}
@@ -598,7 +606,12 @@ func renderMarkdownLine(line mdLine, width int, useColor bool) []renderedLog {
 			styledB.WriteString("\x1b[0m")
 			styleActive = false
 		}
-		out = append(out, renderedLog{text: plainB.String(), styled: styledB.String()})
+		row := renderedLog{text: plainB.String(), styled: styledB.String()}
+		if len(links) > 0 {
+			row.links = links
+			links = nil
+		}
+		out = append(out, row)
 		plainB.Reset()
 		styledB.Reset()
 		curW = 0
@@ -621,6 +634,13 @@ func renderMarkdownLine(line mdLine, width int, useColor bool) []renderedLog {
 					styleActive = false
 				}
 				curStyle = sp.style
+			}
+			if sp.style.link != "" && rw > 0 {
+				if n := len(links); n > 0 && links[n-1].url == sp.style.link && links[n-1].col+links[n-1].width == curW {
+					links[n-1].width += rw
+				} else {
+					links = append(links, renderedLink{col: curW, width: rw, url: sp.style.link})
+				}
 			}
 			plainB.WriteRune(r)
 			styledB.WriteRune(r)

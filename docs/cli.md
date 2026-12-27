@@ -316,7 +316,9 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
 - 鼠标事件通过 SGR 1006 解码：`ESC[<64;列;行M` 滚轮向上、`65` 向下；Shift/Alt/Ctrl
   修饰位（4/8/16）仍按滚轮方向滚动。左键 `ESC[<0;列;行M` = 按下、`ESC[<32;列;行M`
   （motion 位） = 按住拖动、`ESC[<0;列;行m` = 松开，三者携带 1-based 列/行并用于
-  transcript 拖选（修饰键不改变绑定；是否把带修饰键的拖动交给终端自己处理由终端决定）。
+  transcript 拖选；Ctrl 修饰位（16）在按下/拖动/松开中保留：**Ctrl+左键点击链接**按渲染行
+  保存的链接列范围直接交给系统默认程序打开（即使链接标签不是 URL 也能命中），不开始选区、
+  不设置待引用、不影响已有草稿。终端是否上报 Ctrl 修饰位取决于终端设置。
   中键/右键、无按键 motion（button 3 或 35）、横向滚轮、扩展按钮与畸形坐标一律忽略，
   不会误当输入或关闭面板。旧式 X10 协议（`ESC[M` 后三字节）仍只最小兼容滚轮，不支持拖选。
 - 滚轮步长：聊天 transcript 与帮助面板每格 3 行（上滚看历史，下滚回底部；到边界夹紧）；
@@ -324,11 +326,13 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
   期间滚轮与 PageUp/PageDown 一样被安全忽略。斜杠候选菜单每格 3 项（输入变化时
   重置偏移，滚到边界不会穿透滚动 transcript）；帮助面板滚轮不会触发“任意键关闭”。
   带待引用时滚轮只滚动，不清除引用；选区按 transcript 内容行保存，滚动后高亮仍跟着原文。
-- `/sessions` 的 TUI 列表与 `/chos` 选择器也支持滚轮（见对应小节：前者原地翻页，
-  后者移动高亮并自动滚动窗口）。
+- `/sessions` 的 TUI 列表与交互选择器（`/chos`、`/openlink` 多链接选择等）也支持滚轮（见对应
+  小节：前者原地翻页，选择器移动高亮并自动滚动窗口）。`/chos` 与 `/openlink` 共用抽象选择器
+  框架（`pickerModel` / `pickerView`：选中与滚动、分页、键位与鼠标命中、标题/页脚/极小终端布局）；
+  左键点击选中项即选中并确认（切换会话/打开链接），点击标题、页脚或空白处只被吞掉、不改变选择。
 - **不改变方向键与 PageUp/PageDown 语义**：↑/↓ 仍只用于输入框移动/历史（方向键
-  选择仅新增在 `/chos` 选择器内部）；PageUp/PageDown 仍按原整页步长滚动 transcript
-  （帮助面板与 `/chos` 中的对应行为分别沿用/新增，不影响聊天键位）；`/sessions`
+  选择仅新增在交互选择器内部）；PageUp/PageDown 仍按原整页步长滚动 transcript
+  （帮助面板与选择器中的对应行为分别沿用/新增，不影响聊天键位）；`/sessions`
   的滚轮翻页也不会改变 PageUp/PageDown。Tab 补全与候选菜单的键盘逻辑保持不变。
 - 终端支持：需要终端支持 xterm 鼠标跟踪与 SGR 1006（现代 Windows Terminal、Linux
   xterm 兼容终端、多数 SSH 终端等）。若终端不上报鼠标，则收不到滚轮/拖选事件，可继续用
@@ -352,7 +356,7 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
 ## 斜杠命令与补全
 
 - 所有原有命令继续工作：/status、/version、/config [show]、/config set ...、
-  /sessions [page|next|prev]、/chos、/new [title]、/use SESSION-ID | INDEX、/history、/export [file]、/web、
+  /sessions [page|next|prev]、/chos、/openlink、/new [title]、/use SESSION-ID | INDEX、/history、/export [file]、/web、
   /help、/quit、/exit。
   /help 仍打印命令表和交互快捷键摘要；未知命令仍返回错误行。
   /export 是新增命令，与 NORMAL 的 :export 走同一条 apiclient.ExportSession 路径。
@@ -360,7 +364,7 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
 - 在同一个输入框里：提交前 TrimSpace，然后**首字符是 /** 就调用
   repl.command（不会发给 Agent）；其他文本一律走 repl.chat（即使文本中间或换行后
   出现 /status）。仅 "/" 不会提交，会提示继续输入命令名。
-- 输入 / 后出现候选（最多显示全部 13 个命令，终端较矮时用 "还有 N 个" 折叠）。
+- 输入 / 后出现候选（最多显示全部 14 个命令，终端较矮时用 "还有 N 个" 折叠）。
   候选超出一屏时可用鼠标滚轮上下翻看全部候选（每格 3 项，滚到边界夹住且不会滚动
   下方 transcript；输入文本变化（含 Tab 补全）后偏移重置）；Tab 补全与轮换逻辑不变。
   候选只在输入仍是一个 / 开头且不含空白/换行的命令名前缀时显示。
@@ -423,14 +427,36 @@ MOTE_CLI_LANG=fr ./mote             # 环境变量（未显式给 flag 时）
   `*` 始终标当前会话，行内包含 ID、全局序号、标题与更新时间；标题行显示总会话数，
   页脚显示当前窗口范围（例如 `5–22 of 25`）。列表超过可视行数时随选择自动滚动窗口。
 - 按键（仅在选择器打开时生效）：↑/↓ 逐项移动；PageUp/PageDown 按页移动（重叠 1 行）；
-  鼠标滚轮每格移动 3 项并自动滚动窗口；Enter 切换；Esc 或 Ctrl+C 取消。其他按键被
-  忽略，不会编辑草稿。方向键语义的改变仅限此选择器内部。
+  鼠标滚轮每格移动 3 项并自动滚动窗口；Enter 切换；Esc 或 Ctrl+C 取消；左键点击某一行
+  选中该项并立即切换（与 Enter 相同），点击标题/页脚不触发。其他按键被忽略，不会编辑草稿。
+  方向键语义的改变仅限此选择器内部。`/chos` 与 `/openlink` 共用抽象选择器框架与上述鼠标操作。
 - Enter 复用 `/use <完整会话 ID>`（不走当前页编号，避免编号错位）：关闭选择器后由
   既有 `/use` 逻辑更新 `r.current`、在 transcript 写入 `current session: ...` 并刷新
   当前会话状态；聊天草稿（包括 NORMAL 下 `:chos` 的草稿与模式）完整保留。
 - 经典逐行、非 TTY 管道与 `--cli-mode=ansi` 不会进入选择器或等待方向键：`/chos`
   立即打印本地化提示，请在那些模式用 `/sessions` 列出会话 + `/use <SESSION-ID|INDEX>`
   切换。`/chos` 已加入斜杠补全、`/help` 命令表、`?` 快捷键面板，12 个 locale 文案齐全。
+
+### /openlink 与 Ctrl+点击：用系统默认程序打开链接（TUI）
+
+- 链接目标只来自 Markdown/安全 HTML 渲染时记录在每一行上的链接元数据（显示列区间 + 经过
+  allowlist 的 URL）。因此按住 Ctrl 左键点击链接的**标签文字**即可跳转，即使该链接不显示
+  协议或网址（例如 `[user@example.test](mailto:user@example.test)`）也一样；支持折行、列表/
+  引用前缀、表格单元格、图片 alt 链接、`http://`、`https://`、`mailto:`（危险协议、行内代码
+  和普通文本不会变成链接）。仅在 TUI 的 SGR 1006 鼠标事件中启用；Ctrl+点击不会启动选区。
+- `/openlink`（TUI 输入或 NORMAL `:openlink`）读取当前 transcript 选区（鼠标拖选或 NORMAL
+  `v`）：选区包含 0 个链接时提示未找到；只有 1 个不同链接时**立即打开**；有多个链接时打开
+  共用选择器的交互列表，按阅读顺序逐项显示 URL，↑/↓、PageUp/PageDown、鼠标滚轮、Enter、
+  左键点击（点击某项即打开）与 Esc/Ctrl+C 取消。同一 URL 重复出现去重；选区与链接区域只要
+  有一个单元格重叠就算选中，跨行、折行与表格同样适用。
+- 真正打开时校验只允许 `http://`、`https://`、`mailto:`：Windows 使用 `rundll32.exe`
+  `url.dll,FileProtocolHandler`（隐藏控制台、无 shell 重解析），macOS 使用 `open`，
+  Linux/其他 Unix 使用 `xdg-open`；后台启动并回收子进程，不阻塞 TUI。打开失败在 transcript
+  写入本地化错误并显示状态提示；测试注入 `vimUI.openURL` 断言调用，不会真的弹出浏览器。
+- `runCommand` 拦截 `/openlink`；经典逐行 / ANSI / 管道不接收选区，打印本地化提示
+  （`cmd.openlink.classic`）。`/openlink` 已加入斜杠补全、`/help` 命令表、`?` 快捷键面板，
+  所有新增文案（`slash.openlink`、`cmd.openlink.*`、`picker.link*`、`help.openLink*`）覆盖
+  12 个 locale。`/chos` 与 `/openlink` 共用抽象选择器框架（状态、导航、鼠标命中、渲染）。
 
 ## NORMAL 的 “:” 命令
 
@@ -443,6 +469,7 @@ Ctrl+A/E/K/U/W/Y 也可编辑。命令名不区分大小写；输入里前导的
 | --- | --- |
 | `:sessions [page\|next\|prev]` | 分页列出会话（每页 10 条，当前会话带 *；无参重显当前页，见「会话分页与 /use 索引」） |
 | `:chos` | TUI 中打开交互式会话选择器（↑/↓、滚轮/PgUp/PgDn、Enter 切换、Esc 取消；见「/chos：交互式会话选择器」） |
+| `:openlink` | 用系统默认程序打开当前选区中的链接（单个立即打开，多个弹出交互选择器；见「/openlink 与 Ctrl+点击」） |
 | `:new [title]` | 新建并选中会话 |
 | `:use SESSION-ID \| #N` | 切换到现有会话：完整 SID，或当前页第 N 个（1-based；`N`/`#N` 均可） |
 | `:history` | 用 WebUI 式 transcript 重放当前会话（工具条目折叠；重复执行按 call id 复用编号与展开状态）。交互 TUI 中的 `/history` 也走同一套 Markdown 渲染路径；经典逐行 / ANSI 的 `/history` 仍保留纯文本摘要格式 |
@@ -458,8 +485,8 @@ Ctrl+A/E/K/U/W/Y 也可编辑。命令名不区分大小写；输入里前导的
 | `:toggle <N\|all>` | 翻转编号 N（或 all）的展开状态 |
 
 - 以上命令映射到现有能力：/sessions、/chos、/new、/use、/config、/status、/version、/help、
-  /quit 与新增 /export、/web 仍走 repl.command（TUI 的 `/chos` 与 `/sessions` 由 `runCommand`
-  分别打开选择器、启用滚轮翻页，`/history` 也由 `runCommand` 转入下面的 Markdown 感知回放，
+  /quit 与新增 /export、/web 仍走 repl.command（TUI 的 `/chos`、`/openlink` 与 `/sessions` 由 `runCommand`
+  分别打开选择器、打开选区链接、启用滚轮翻页，`/history` 也由 `runCommand` 转入下面的 Markdown 感知回放，
   其余仍直接走 repl.command）；`:history` 与 TUI `/history` 通过现有 ListMessages 能力渲染
   WebUI 式折叠 transcript（已出现过的工具按 call id 复用条目与展开状态）；
   `expand/collapse/toggle/tools` 由交互 UI 本地处理。未知的 `:` 名称仍交给
@@ -612,7 +639,7 @@ blockquote 附在下一条普通聊天消息前面。只改交互 TUI；经典�
 ### 选区范围与高亮
 
 - 选区只覆盖 transcript 的可见渲染行（已提交 log + 正在流式的 live 区块），不选输入框、
-  分隔线、状态栏、斜杠候选、帮助面板、`/chos` 选择器或审批卡片。帮助/选择器/审批等
+  分隔线、状态栏、斜杠候选、帮助面板、交互选择器（`/chos`、`/openlink`）或审批卡片。帮助/选择器/审批等
   模态下鼠标按下与拖动不开始选区（帮助仍按原有「任意键关闭」语义关闭）；busy 流式期间
   可以拖选已显示的内容。
 - 按终端显示列选择：CJK/emoji 等双宽字符按 2 列计，零宽组合符跟随基字符，ANSI SGR 不计宽。
@@ -666,7 +693,7 @@ blockquote 附在下一条普通聊天消息前面。只改交互 TUI；经典�
 - 确认后选区高亮保持，输入区上方出现待引用预览：一行标题（英文 `Quote pending · Esc
   clears · Enter sends`，各 locale 本地化）加实际将发送的 Markdown 引用文本（按当前宽度
   折行）。预览与输入框共享输入区高度：最多 4 行（标题 + 最多 3 行引用），随终端高度收缩；
-  很小终端只显示标题；帮助 / `/chos` / 审批卡片期间隐藏预览但不清除引用。
+  很小终端只显示标题；帮助 / `/chos` / `/openlink` 选择器 / 审批卡片期间隐藏预览但不清除引用。
 - 清除方式：**有待引用时 Esc 先清除引用与高亮**并保留草稿（INSERT 中仍留在 INSERT，再按
   Esc 才按原语义进入 NORMAL；NORMAL 中 Esc 只清引用、留在 NORMAL）；INSERT 空输入时
   Backspace 也清除引用；在 transcript 内单击或在其他 chrome 上按下左键也清除。没有待引用
@@ -784,7 +811,7 @@ CLI 启动时从 `GET /api/v1/config` 读取 `streaming`（默认 true）存入 
   NORMAL 选区模式。选区只覆盖当前渲染出的 transcript 可见行：resize 重排、流式文本改写或
   重新渲染 `/history` 后高亮会失效（已确认的待引用文本作为快照保留，不会被悄悄改写）；
   拖到 transcript 可见区外时夹到最上/最下行，不自动滚动；不选输入框、状态栏、帮助、`/chos`
-  选择器或审批卡片。另不支持剪贴板图片、行内图片、
+  或 `/openlink` 选择器、审批卡片。另不支持剪贴板图片、行内图片、
   语言级代码语法高亮（Markdown 代码块只做整体着色）；不提供 /terminal-setup。
   CLI 交互 Markdown 已支持 GFM 表格、内联/块级安全 HTML 与完整 ANSI SGR 颜色/形状（见「Markdown 渲染」与「GFM 表格」）；仍未实现脚注、引用式链接、LaTeX 数学、外部图片加载（图片降级为 alt/链接）、CSS 布局/动画或 OSC 8。
 - 不使用任何外部 TUI 库；交互终端控制仍只用标准库和 golang.org/x/sys
@@ -808,6 +835,10 @@ CLI 启动时从 `GET /api/v1/config` 读取 `streaming`（默认 true）存入 
   验证 screenEnter/screenLeave 中 1000+1002+1006 的启用/关闭顺序及 ANSI/经典/管道不启用鼠标；
   `chos_test` 覆盖默认当前项、列表滚动与自动跟随、↑/↓、滚轮/PgUp/PgDn、Enter 切换并更新
   `r.current`、草稿保留、Esc/Ctrl+C、轮询刷新/过期结果、空列表/加载失败与 12 locale 文案。
+  `openlink_test.go` 覆盖链接区域元数据（标签/显示 URL/mailto 隐藏目标/折行/列表前缀/表格/流式）、
+  Ctrl+点击不启动选区、SGR Ctrl 修饰位、`/openlink` 单链接立即打开、多链接选择器（键盘/滚轮/
+  点击打开/取消/去重）、无选区与无链接提示、抽象选择器（分页/点击命中/极小终端）与 `/chos`
+  点击切换、`:openlink`/经典提示/12 locale 及跨平台启动参数与危险协议拒绝。
 
 - 流式 Markdown/终端增量测试：`stream_markdown_test.go`（逐 rune/byte/chunk parity、稳定前缀解析计数/字节复用、宽度/颜色缓存键、rollback、开放表格增宽整表回写、setext/围栏/HTML/列表/引用/链接引用定义、live 与最终 `logView` 逐行收敛、step/tool/rollback/interrupt 失效、已提交 transcript 缓存不被流式帧重解析、未闭合语法字面显示与闭合后样式）；`frame_diff_test.go`（首帧全量、后续只发变化行、未变化行不出现、CJK/SGR、光标 hide/show、resize/invalidate/语言全量、缩尾清行、流式只发尾部变化行、表格列宽变化重发旧行、强调/行内代码/链接/setext/围栏开头/表格分隔行/列表标记/HTML/引用等回写旧行、选区+引用预览 diff）；`frame_scheduler_test.go`（假时钟下 200 个高频 delta 合并成 1 帧、delta 期间零渲染零写出、最终合并态、done 强制 flush、空闲/无变化零字节、本地输入立即 flush、慢帧自适应降频/恢复）。
 - `/web` 测试：`web_test.go` 覆盖有 URL 时精确输出（并校验 apiclient 的 GET 请求/头部）、12 locale 不可用提示、Host 错误传播、TUI transcript 捕获与 NORMAL `:web` 映射、经典/ANSI 输出、斜杠补全、`/help`、`?` 命令表与 12 locale 文案；`web_integration_test.go` 用真实 Host + WebUI Client + CLI 验证注册、`/web` 输出同一带 key URL、浏览器可登录、退出后 compare-and-delete 清空；Host 路由/校验/锁定时可用/并发测试见 `internal/host/webui_test.go`，apiclient 方法测试见 `internal/apiclient/webui_test.go`，WebUI 注册生命周期测试见 `internal/clientweb/webui_registration_test.go`。

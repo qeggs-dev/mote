@@ -79,6 +79,12 @@ type vimUI struct {
 	// pages in place.
 	sessionChooser *chosPicker
 	sessionPager   *sessionPager
+	// linkChooser is the /openlink multi-link picker, sharing pickerModel with
+	// the session chooser.
+	linkChooser *linkChooser
+	// openURL launches a link with the OS default handler. Tests replace it
+	// to observe calls without spawning a real browser.
+	openURL func(string) error
 
 	hist         []string
 	histIdx      int // -1 while editing the live draft
@@ -172,6 +178,7 @@ func newVimUI(width, height int, log *logView) *vimUI {
 		now:              time.Now,
 		approvalResolved: map[string]bool{},
 		selGoalX:         -1,
+		openURL:          openExternalURL,
 	}
 }
 
@@ -203,6 +210,9 @@ func (u *vimUI) contentWidth() int {
 func (u *vimUI) handleKey(ev keyEvent) cliEffect {
 	if u.sessionChooser != nil {
 		return u.handleChosKey(ev)
+	}
+	if u.linkChooser != nil {
+		return u.handleLinkChooserKey(ev)
 	}
 	if u.showHelp {
 		u.handleHelpKey(ev)

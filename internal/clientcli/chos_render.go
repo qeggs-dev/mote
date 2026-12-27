@@ -10,33 +10,12 @@ func (u *vimUI) renderChosLines(lay frameLayout, inner int) []string {
 	if p == nil || lay.logRows <= 0 {
 		return nil
 	}
-	u.clampChosWindow(lay.logRows)
-	lines := make([]string, 0, lay.logRows)
-	if lay.logRows <= 2 {
-		for i := p.scroll; i < len(p.sessions) && len(lines) < lay.logRows; i++ {
-			lines = append(lines, u.chosRowStyled(i, inner))
-		}
-	} else {
-		header := truncateDisplay(u.t("picker.header", len(p.sessions)), inner)
-		lines = append(lines, ansi(ansiBold+ansiCyan, header))
-		visible := chosVisibleRows(lay.logRows)
-		end := p.scroll + visible
-		if end > len(p.sessions) {
-			end = len(p.sessions)
-		}
-		for i := p.scroll; i < end; i++ {
-			lines = append(lines, u.chosRowStyled(i, inner))
-		}
-		footer := truncateDisplay(u.t("picker.range", p.scroll+1, end, len(p.sessions)), inner)
-		lines = append(lines, ansi(ansiDim, footer))
-	}
-	for len(lines) < lay.logRows {
-		lines = append(lines, "")
-	}
-	if len(lines) > lay.logRows {
-		lines = lines[:lay.logRows]
-	}
-	return lines
+	return p.render(lay.logRows, inner, pickerView{
+		header:     func(total int) string { return u.t("picker.header", total) },
+		hint:       func() string { return u.t("picker.hint") },
+		rangeLabel: func(start, end, total int) string { return u.t("picker.range", start, end, total) },
+		row:        func(i int, selected bool, width int) string { return u.chosRowStyled(i, width) },
+	})
 }
 
 // chosRowStyled formats one session row with the standard /sessions item
@@ -65,8 +44,5 @@ func (u *vimUI) chosRowStyled(i, width int) string {
 // chosStatusLine replaces the normal prompt status while the picker is open.
 // It shows the localized key hint; extra width is erased by the frame writer.
 func (u *vimUI) chosStatusLine(width int) string {
-	if width < 1 {
-		return ""
-	}
-	return ansi(ansiBold+ansiYellow, truncateDisplay(u.t("picker.hint"), width))
+	return pickerStatusLine(u.t("picker.hint"), width)
 }

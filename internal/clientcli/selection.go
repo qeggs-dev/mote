@@ -545,6 +545,12 @@ func (u *vimUI) handleMouseKey(ev keyEvent) {
 			u.pressOutsideTranscript()
 			return
 		}
+		if ev.ctrl {
+			if url, ok := renderedLinkAt(lines[line], col); ok {
+				u.openLinkURL(url)
+				return
+			}
+		}
 		// Drop the old highlight/visual mode but keep the pending quote text
 		// (and its preview rows) until release replaces or clears it. Keeping the
 		// preview during the drag also keeps the transcript layout stable.

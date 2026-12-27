@@ -448,6 +448,9 @@ func (r *mdHTMLRenderer) walkInline(n *mdHTMLNode, base mdStyle, depth int, b *m
 				if st.fg.kind == mdColorNone && st.color == 0 {
 					st.fg = mdBasicColor(6)
 				}
+				if safe, ok := safeMarkdownHref(src); ok {
+					st.link = safe
+				}
 			}
 			b.addText(alt, st)
 			if src != "" {
@@ -490,6 +493,9 @@ func (r *mdHTMLRenderer) walkInline(n *mdHTMLNode, base mdStyle, depth int, b *m
 				st.underline = true
 				if st.fg.kind == mdColorNone && st.color == 0 {
 					st.fg = mdBasicColor(6)
+				}
+				if safe, ok := safeMarkdownHref(href); ok {
+					st.link = safe
 				}
 			}
 		}
@@ -540,6 +546,7 @@ func prefixMarkdownRenderedRows(rows []renderedLog, prefix string, prefixStyle m
 			row.styled = prefix + row.styled
 		}
 		row.text = prefix + row.text
+		shiftRenderedLinks(row, displayWidth(prefix))
 	}
 	return rows
 }
@@ -563,6 +570,7 @@ func prefixMarkdownItemRows(rows []renderedLog, firstPrefix, contPrefix string, 
 				row.styled = firstPrefix + row.styled
 			}
 			row.text = firstPrefix + row.text
+			shiftRenderedLinks(row, displayWidth(firstPrefix))
 			continue
 		}
 		if contPrefix != "" {
@@ -570,9 +578,24 @@ func prefixMarkdownItemRows(rows []renderedLog, firstPrefix, contPrefix string, 
 			if row.styled != "" {
 				row.styled = contPrefix + row.styled
 			}
+			shiftRenderedLinks(row, displayWidth(contPrefix))
 		}
 	}
 	return rows
+}
+
+// shiftRenderedLinks moves a row's clickable regions right by delta display
+// cells. The slice is cloned so prefixed copies never mutate cached rows.
+func shiftRenderedLinks(row *renderedLog, delta int) {
+	if len(row.links) == 0 || delta == 0 {
+		return
+	}
+	shifted := make([]renderedLink, len(row.links))
+	for i, l := range row.links {
+		l.col += delta
+		shifted[i] = l
+	}
+	row.links = shifted
 }
 
 func markdownMarkerOnlyRow(prefix string, markerStyle mdStyle, useColor bool) renderedLog {

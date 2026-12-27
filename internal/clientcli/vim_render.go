@@ -126,7 +126,7 @@ func (u *vimUI) layout() frameLayout {
 	}
 
 	sug := 0
-	if !approvalMode && !u.showHelp && !u.colon && u.sessionChooser == nil {
+	if !approvalMode && !u.showHelp && !u.colon && u.sessionChooser == nil && u.linkChooser == nil {
 		matches := len(u.suggestionMatches())
 		maxSug := h/2 - 1
 		if maxSug > len(slashCommands) {
@@ -207,7 +207,7 @@ func (u *vimUI) layout() frameLayout {
 	// for the prompt); help, the chooser and approval cards hide it so their
 	// layout is untouched, while the quote itself stays pending.
 	var quoteLines []string
-	if !approvalMode && !u.showHelp && u.sessionChooser == nil && u.pendingQuote != "" {
+	if !approvalMode && !u.showHelp && u.sessionChooser == nil && u.linkChooser == nil && u.pendingQuote != "" {
 		all := u.quotePreviewRows(cw)
 		budget := maxInput - 1
 		if budget > 4 {
@@ -326,6 +326,8 @@ func (u *vimUI) frameContent() ([]string, frameCursor) {
 
 	if u.sessionChooser != nil {
 		lines = append(lines, u.renderChosLines(lay, inner)...)
+	} else if u.linkChooser != nil {
+		lines = append(lines, u.renderLinkChooserLines(lay, inner)...)
 	} else if u.showHelp {
 		all := buildHelpLinesLang(u.lang, inner)
 		maxScroll := len(all) - lay.logRows
@@ -477,7 +479,7 @@ func (u *vimUI) frameContent() ([]string, frameCursor) {
 		empty := len(buf.text) == 0
 		placeholder := ""
 		switch {
-		case u.sessionChooser != nil:
+		case u.sessionChooser != nil || u.linkChooser != nil:
 			// The picker owns input; do not show the normal typing hint under it.
 			placeholder = ""
 		case u.busy:
@@ -562,7 +564,7 @@ func (u *vimUI) frameContent() ([]string, frameCursor) {
 	cur := frameCursor{
 		row:    rowOnScreen,
 		col:    colOnScreen,
-		hidden: (u.busy && u.approval == nil) || u.showHelp || u.sessionChooser != nil || u.visual,
+		hidden: (u.busy && u.approval == nil) || u.showHelp || u.sessionChooser != nil || u.linkChooser != nil || u.visual,
 	}
 	return lines, cur
 }
@@ -582,6 +584,9 @@ func (u *vimUI) statusLine(w int) string {
 	}
 	if u.sessionChooser != nil {
 		return u.chosStatusLine(w)
+	}
+	if u.linkChooser != nil {
+		return u.linkStatusLine(w)
 	}
 	if u.approval != nil {
 		return u.approvalStatusLine(w)

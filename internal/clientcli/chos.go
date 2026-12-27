@@ -15,9 +15,8 @@ const chosPollInterval = time.Second
 // sessions (the highlighted row); scroll is the first visible row. Neither the
 // prompt buffer nor its mode is touched while the picker is open.
 type chosPicker struct {
+	pickerModel
 	sessions    []store.Session
-	selected    int
-	scroll      int
 	currentID   string
 	lastRefresh time.Time
 }
@@ -48,6 +47,7 @@ func findSessionIndex(sessions []store.Session, id string) int {
 func newChosPicker(sessions []store.Session, currentID string) *chosPicker {
 	p := &chosPicker{
 		sessions:    append([]store.Session(nil), sessions...),
+		pickerModel: newPickerModel(len(sessions)),
 		currentID:   currentID,
 		lastRefresh: time.Now(),
 	}
@@ -88,13 +88,7 @@ func (u *vimUI) startChos(sessions []store.Session, currentID string) {
 // least three transcript rows there is a title above and a range footer below;
 // tiny terminals show rows only so the selected entry stays visible.
 func chosVisibleRows(logRows int) int {
-	if logRows <= 0 {
-		return 1
-	}
-	if logRows <= 2 {
-		return logRows
-	}
-	return logRows - 2
+	return pickerVisibleRows(logRows)
 }
 
 // clampChosWindow keeps the selected row inside the visible list window and
@@ -104,38 +98,8 @@ func (u *vimUI) clampChosWindow(logRows int) {
 	if p == nil {
 		return
 	}
-	n := len(p.sessions)
-	if n == 0 {
-		p.selected = 0
-		p.scroll = 0
-		return
-	}
-	if p.selected < 0 {
-		p.selected = 0
-	}
-	if p.selected >= n {
-		p.selected = n - 1
-	}
-	visible := chosVisibleRows(logRows)
-	if visible < 1 {
-		visible = 1
-	}
-	if p.selected < p.scroll {
-		p.scroll = p.selected
-	}
-	if p.selected >= p.scroll+visible {
-		p.scroll = p.selected - visible + 1
-	}
-	maxScroll := n - visible
-	if maxScroll < 0 {
-		maxScroll = 0
-	}
-	if p.scroll > maxScroll {
-		p.scroll = maxScroll
-	}
-	if p.scroll < 0 {
-		p.scroll = 0
-	}
+	p.count = len(p.sessions)
+	p.clamp(logRows)
 }
 
 func (u *vimUI) chosEnsureVisible() {
@@ -148,11 +112,11 @@ func (u *vimUI) chosEnsureVisible() {
 // chosPageStep is one page of picker rows, matching the help panel's convention
 // of leaving one overlapping row so context is not lost between pages.
 func (u *vimUI) chosPageStep() int {
-	n := chosVisibleRows(u.layout().logRows) - 1
-	if n < 1 {
-		n = 1
+	p := u.sessionChooser
+	if p == nil {
+		return 1
 	}
-	return n
+	return p.pageStep(u.layout().logRows)
 }
 
 func (u *vimUI) chosMove(delta int) {
@@ -160,14 +124,7 @@ func (u *vimUI) chosMove(delta int) {
 	if p == nil || len(p.sessions) == 0 || delta == 0 {
 		return
 	}
-	p.selected += delta
-	if p.selected < 0 {
-		p.selected = 0
-	}
-	if p.selected >= len(p.sessions) {
-		p.selected = len(p.sessions) - 1
-	}
-	u.chosEnsureVisible()
+	p.move(delta, u.layout().logRows)
 }
 
 // handleChosKey owns all keys while the picker is open; other keys are
@@ -180,31 +137,15 @@ func (u *vimUI) handleChosKey(ev keyEvent) cliEffect {
 	if p == nil {
 		return cliEffect{}
 	}
-	switch ev.kind {
-	case keyEsc:
+	res := p.handleKey(ev, u.layout().logRows)
+	if res.cancel {
 		u.sessionChooser = nil
-	case keyCtrl:
-		if ev.r == 'c' {
-			u.sessionChooser = nil
-		}
-	case keyUp:
-		u.chosMove(-1)
-	case keyDown:
-		u.chosMove(1)
-	case keyPageUp:
-		u.chosMove(-u.chosPageStep())
-	case keyPageDown:
-		u.chosMove(u.chosPageStep())
-	case keyWheelUp:
-		u.chosMove(-wheelScrollStep)
-	case keyWheelDown:
-		u.chosMove(wheelScrollStep)
-	case keyEnter:
-		if p.selected >= 0 && p.selected < len(p.sessions) {
-			id := p.sessions[p.selected].ID
-			u.sessionChooser = nil
-			return cliEffect{kind: effectCommand, text: "/use " + id}
-		}
+		return cliEffect{}
+	}
+	if res.activate && p.selected >= 0 && p.selected < len(p.sessions) {
+		id := p.sessions[p.selected].ID
+		u.sessionChooser = nil
+		return cliEffect{kind: effectCommand, text: "/use " + id}
 	}
 	return cliEffect{}
 }
@@ -223,6 +164,7 @@ func (u *vimUI) applyChosSessions(sessions []store.Session) bool {
 		selectedID = p.sessions[p.selected].ID
 	}
 	p.sessions = append([]store.Session(nil), sessions...)
+	p.count = len(p.sessions)
 	idx := findSessionIndex(p.sessions, selectedID)
 	if idx < 0 {
 		idx = findSessionIndex(p.sessions, p.currentID)

@@ -396,11 +396,22 @@ func wrapMarkdownCell(spans []mdSpan, width int) [][]mdSpan {
 // alignment. The plain and styled strings have identical visible text.
 func renderMarkdownCell(spans []mdSpan, width int, align mdTableAlign, useColor bool) (plain, styled string) {
 	plain = markdownSpansPlain(spans)
+	left, right := markdownCellPadding(spans, width, align)
+	plain = strings.Repeat(" ", left) + plain + strings.Repeat(" ", right)
+	styled = strings.Repeat(" ", left) + markdownSpansStyled(spans, useColor) + strings.Repeat(" ", right)
+	return plain, styled
+}
+
+// markdownCellPadding returns the left/right padding that aligns one wrapped
+// cell line inside width display cells. Rendering and link hit regions share
+// this calculation so their columns cannot drift apart.
+func markdownCellPadding(spans []mdSpan, width int, align mdTableAlign) (left, right int) {
+	plain := markdownSpansPlain(spans)
 	pad := width - displayWidth(plain)
 	if pad < 0 {
 		pad = 0
 	}
-	left, right := 0, pad
+	left, right = 0, pad
 	switch align {
 	case mdAlignRight:
 		left, right = pad, 0
@@ -408,9 +419,31 @@ func renderMarkdownCell(spans []mdSpan, width int, align mdTableAlign, useColor 
 		left = pad / 2
 		right = pad - left
 	}
-	plain = strings.Repeat(" ", left) + plain + strings.Repeat(" ", right)
-	styled = strings.Repeat(" ", left) + markdownSpansStyled(spans, useColor) + strings.Repeat(" ", right)
-	return plain, styled
+	return left, right
+}
+
+// markdownSpanLinkRanges projects link-styled spans onto display cells starting
+// at startCol. Adjacent runs of the same URL merge into one clickable region.
+func markdownSpanLinkRanges(spans []mdSpan, startCol int) []renderedLink {
+	var links []renderedLink
+	cell := startCol
+	for _, sp := range spans {
+		for _, r := range sp.text {
+			rw := runeCellWidth(r)
+			if rw <= 0 {
+				continue
+			}
+			if sp.style.link != "" {
+				if n := len(links); n > 0 && links[n-1].url == sp.style.link && links[n-1].col+links[n-1].width == cell {
+					links[n-1].width += rw
+				} else {
+					links = append(links, renderedLink{col: cell, width: rw, url: sp.style.link})
+				}
+			}
+			cell += rw
+		}
+	}
+	return links
 }
 
 func markdownBorderStyled(s string, useColor bool) string {
@@ -457,6 +490,8 @@ func renderMarkdownTableRow(cells []mdTableCell, widths []int, aligns []mdTableA
 	out := make([]renderedLog, 0, height)
 	for lineIdx := 0; lineIdx < height; lineIdx++ {
 		var plain, styled strings.Builder
+		var links []renderedLink
+		col := 0
 		for c := 0; c < n; c++ {
 			var spans []mdSpan
 			if lineIdx < len(wrapped[c]) {
@@ -466,16 +501,21 @@ func renderMarkdownTableRow(cells []mdTableCell, widths []int, aligns []mdTableA
 			if c == 0 {
 				plain.WriteString("│ ")
 				styled.WriteString(markdownBorderStyled("│ ", useColor))
+				col += displayWidth("│ ")
 			} else {
 				plain.WriteString(" │ ")
 				styled.WriteString(markdownBorderStyled(" │ ", useColor))
+				col += displayWidth(" │ ")
 			}
+			left, _ := markdownCellPadding(spans, widths[c], aligns[c])
+			links = append(links, markdownSpanLinkRanges(spans, col+left)...)
 			plain.WriteString(p)
 			styled.WriteString(s)
+			col += displayWidth(p)
 		}
 		plain.WriteString(" │")
 		styled.WriteString(markdownBorderStyled(" │", useColor))
-		out = append(out, renderedLog{text: plain.String(), styled: styled.String()})
+		out = append(out, renderedLog{text: plain.String(), styled: styled.String(), links: links})
 	}
 	return out
 }

@@ -241,6 +241,8 @@ func (u *vimUI) runCommand(r *repl, line string) (quit bool) {
 	switch cmd {
 	case "/chos":
 		u.openChos(r)
+	case "/openlink":
+		u.runOpenLink()
 	case "/history":
 		u.runHistory(r)
 	case "/sessions":

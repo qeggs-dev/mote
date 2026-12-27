@@ -12,7 +12,7 @@ type slashCommand struct {
 // each name comes from the selected CLI language catalog (see slashCommandsFor).
 var slashCommandNames = []string{
 	"/status", "/version", "/config", "/sessions", "/chos", "/new", "/use",
-	"/history", "/export", "/help", "/web", "/quit", "/exit",
+	"/history", "/export", "/help", "/web", "/openlink", "/quit", "/exit",
 }
 
 // slashSummaryKey maps a slash command name to its locale message key.
@@ -22,6 +22,7 @@ var slashSummaryKey = map[string]string{
 	"/config":   "slash.config",
 	"/sessions": "slash.sessions",
 	"/chos":     "slash.chos",
+	"/openlink": "slash.openlink",
 	"/new":      "slash.new",
 	"/use":      "slash.use",
 	"/history":  "slash.history",

@@ -214,6 +214,13 @@ func appendMarkdownStreamRows(out, rows []renderedLog) []renderedLog {
 	return res
 }
 
+// renderedLogEmpty reports whether row carries no visible text, styling or
+// link metadata. It replaces struct equality now that renderedLog holds a
+// slice and is no longer comparable.
+func renderedLogEmpty(row renderedLog) bool {
+	return row.text == "" && row.styled == "" && row.kind == logPlain && len(row.links) == 0
+}
+
 func (c *markdownStreamCache) resetLocked() {
 	c.stableLen = 0
 	c.stableSrc = ""
@@ -292,7 +299,7 @@ func (c *markdownStreamCache) render(source string, width int, useColor bool) []
 		// placeholder (for example a partial "#" or an empty fence). When a
 		// frozen prefix exists the full document renders no such row, so drop
 		// it instead of inserting a blank separator plus an empty row.
-		if c.stableLen > 0 && len(tailRows) == 1 && tailRows[0] == (renderedLog{}) {
+		if c.stableLen > 0 && len(tailRows) == 1 && renderedLogEmpty(tailRows[0]) {
 			tailRows = nil
 		}
 		rows = appendMarkdownStreamRows(c.stableRows, tailRows)

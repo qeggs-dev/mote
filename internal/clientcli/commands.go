@@ -71,6 +71,11 @@ func (r *repl) command(line string) (quit bool, err error) {
 		// they get a one-line hint pointing at /sessions and /use instead.
 		fmt.Fprintln(r.out, r.t("cmd.chos.classic"))
 		return false, nil
+	case "/openlink":
+		// Link activation needs the TUI transcript selection and mouse/OS
+		// integration; line-oriented modes get a short hint instead.
+		fmt.Fprintln(r.out, r.t("cmd.openlink.classic"))
+		return false, nil
 	case "/history":
 		return false, r.history()
 	case "/export":

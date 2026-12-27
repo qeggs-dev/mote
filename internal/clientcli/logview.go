@@ -108,6 +108,17 @@ type renderedLog struct {
 	text   string // plain visible text (no ANSI); widths are computed from this
 	styled string // optional renderer-generated SGR-ANSI version of text
 	kind   logKind
+	// links records clickable URL regions in display cells. col is a 0-based
+	// cell offset into text and width counts display cells, so a wide rune or
+	// wrapped URL can still be hit-tested precisely.
+	links []renderedLink
+}
+
+// renderedLink is one clickable link region on a rendered transcript row.
+type renderedLink struct {
+	col   int
+	width int
+	url   string
 }
 
 func (l *logView) renderLines(width int) []renderedLog {

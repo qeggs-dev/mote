@@ -101,7 +101,7 @@ WebUI Client 在回环监听与随机 key 就绪后，把完整浏览器登录�
 
 ### CLI Client
 
-CLI 的交互式 Markdown 走 goldmark GFM → HTML 字符串 → x/net/html 解析/安全 allowlist 清理 → ANSI SGR（含完整实用 SGR 字符格式与颜色/形状），并支持 TUI 鼠标滚轮（聊天、帮助命令表、斜杠候选、`/sessions` 翻页）与 `/chos` 交互式会话选择器。`/web`（NORMAL `:web`）通过 `apiclient.GetWebUI` 读取 Host 注册表并原样打印 `mote web: <URL>`（未运行 WebUI 时打印本地化提示），只输出浏览器登录 URL，绝不输出 Host bearer；详见 [cli.md](cli.md)。
+CLI 的交互式 Markdown 走 goldmark GFM → HTML 字符串 → x/net/html 解析/安全 allowlist 清理 → ANSI SGR（含完整实用 SGR 字符格式与颜色/形状），渲染行同时保留链接显示列区间与目标元数据，用于 Ctrl+点击与 `/openlink` 打开系统默认程序。支持 TUI 鼠标滚轮（聊天、帮助命令表、斜杠候选、`/sessions` 翻页）、可复用抽象选择器框架（`/chos` 与 `/openlink` 共用列表导航、滚动、键盘与鼠标点击命中、布局）及跨平台外链启动（Windows `rundll32.exe` / macOS `open` / Linux `xdg-open`）。`/web`（NORMAL `:web`）通过 `apiclient.GetWebUI` 读取 Host 注册表并原样打印 `mote web: <URL>`（未运行 WebUI 时打印本地化提示），只输出浏览器登录 URL，绝不输出 Host bearer；详见 [cli.md](cli.md)。
 
 ### 配置与存储
 

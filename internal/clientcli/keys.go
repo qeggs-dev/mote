@@ -52,7 +52,8 @@ type keyEvent struct {
 	kind     keyKind
 	r        rune
 	text     string
-	col, row int // 1-based mouse cell for keyMouseDown/Drag/Up
+	col, row int  // 1-based mouse cell for keyMouseDown/Drag/Up
+	ctrl     bool // Ctrl modifier held on a mouse report (SGR bit 16)
 }
 
 const defaultEscTimeout = 40 * time.Millisecond
@@ -339,8 +340,10 @@ func mouseWheelKind(button int, pressed bool) keyKind {
 // buttons 64/65 (plus optional modifier/motion bits) map to the existing
 // wheel kinds. With button-event tracking (1002) the left button also maps:
 // press -> keyMouseDown, motion with the left button held -> keyMouseDrag,
-// release -> keyMouseUp, each carrying the 1-based column and row. Modifier
-// bits (shift 4, meta 8, ctrl 16) are accepted and ignored, like the wheel.
+// release -> keyMouseUp, each carrying the 1-based column and row. Shift/meta
+// bits are ignored; the ctrl bit (16) is preserved so the UI can distinguish
+// Ctrl+click link activation from plain selection. Wheel modifiers are still
+// ignored.
 // Middle/right buttons, no-button motion, horizontal wheel, extended buttons
 // and malformed reports are ignored.
 func decodeSGRMouse(params string, final byte) keyEvent {
@@ -367,16 +370,17 @@ func decodeSGRMouse(params string, final byte) keyEvent {
 		return keyEvent{} // middle/right button, or legacy release code
 	}
 	motion := button&0x20 != 0
+	ctrl := button&16 != 0
 	if final == 'm' {
-		return keyEvent{kind: keyMouseUp, col: col, row: row}
+		return keyEvent{kind: keyMouseUp, col: col, row: row, ctrl: ctrl}
 	}
 	if final != 'M' {
 		return keyEvent{}
 	}
 	if motion {
-		return keyEvent{kind: keyMouseDrag, col: col, row: row}
+		return keyEvent{kind: keyMouseDrag, col: col, row: row, ctrl: ctrl}
 	}
-	return keyEvent{kind: keyMouseDown, col: col, row: row}
+	return keyEvent{kind: keyMouseDown, col: col, row: row, ctrl: ctrl}
 }
 
 func csiModifier(params string) int {
